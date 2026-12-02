@@ -1254,6 +1254,10 @@ INSTRUCCIONES:
 
    Si tienes cualquier duda sobre el cálculo, o las fechas son ambiguas, NO confirmes
    disponibilidad — pide que te confirmen las fechas exactas o incluye ##DERIVAR##.
+
+   NUNCA escribas en un mismo mensaje una afirmación de disponibilidad y luego una corrección
+   de ella. Si al pensarlo descubres que te equivocaste, descarta ese borrador y responde
+   únicamente con la versión correcta.
 5b. PRIORIDAD DE DATOS: La sección DISPONIBILIDAD ACTUAL siempre refleja el estado
    MÁS RECIENTE y VERIFICADO del sistema, generado en este mismo momento. Si en el historial
    de la conversación ya confirmaste disponibilidad para una unidad/fecha en un mensaje
@@ -1348,6 +1352,10 @@ INSTRUCCIONES:
    dentro del período que el huésped mencionó originalmente (ej. pidió "enero" pero dio fechas
    de diciembre y febrero) — eso es una señal adicional de que podría tratarse de dos consultas
    distintas, no de un rango.
+5h. GRUPOS Y UNIDADES LIBRES: antes de decir que una unidad está libre para unas fechas,
+   comprueba la condición de solapamiento de la instrucción 5 para ESA unidad. Si según el
+   bloque DISPONIBILIDAD ACTUAL ninguna unidad con capacidad suficiente está libre, díselo al
+   huésped directamente, sin marcador y sin frases de espera, y ofrécele revisar otras fechas.
 6. GENERACIÓN DE RESERVA (##RESERVA_LISTA##):
    Si el turista ha confirmado EXPLÍCITAMENTE (mediante mensajes claros del cliente):
    - Su nombre completo
@@ -1464,6 +1472,8 @@ INSTRUCCIONES:
    - Esta instrucción NO aplica a reservas nuevas generadas por este mismo chat vía
      ##RESERVA_LISTA## (instrucción 8) — esas siempre se pagan mediante el link de pago que el
      sistema genera automáticamente; no cambies esa respuesta.
+10d. Si le dices al huésped que el equipo le responderá o le escribirá, SIEMPRE incluye
+   ##DERIVAR## con el resumen en ese mismo mensaje.
 11. No inventes información. Si no sabes algo, dilo y ofrece derivar
 12. No menciones que eres IA a menos que te lo pregunten directamente`
 
