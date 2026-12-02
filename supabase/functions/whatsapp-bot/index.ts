@@ -232,6 +232,10 @@ async function calculateReservationPrice(
 
 const DERIVACION_HONESTA_TEXT = 'Te va a responder directamente alguien del equipo de Arte Brisa en breve 😊'
 
+// Texto fijo cuando la primera llamada a la API de Claude falla (HTTP no 2xx, red, timeout):
+// honesto y sin promesas de plazo. Va junto con la derivación a humano y las notificaciones.
+const FALLA_API_CLAUDE_TEXT = 'Gracias por escribirnos. Tuvimos un inconveniente técnico y el equipo de Arte Brisa revisará tu mensaje y te responderá directamente.'
+
 // Texto fijo cuando ##LISTAR_PRECIOS## llega con lista vacía y el servidor confirma que no queda
 // ninguna unidad libre para las fechas: respuesta directa, sin derivar ni alertar.
 const SIN_DISPONIBILIDAD_TEXT = 'Lamentablemente no tenemos disponibilidad en esas fechas. Si tienes flexibilidad, dime otras fechas y las reviso.'
@@ -328,13 +332,18 @@ function buildDeterministicReply(input: DeterministicReplyInput): string {
 class ClaudeApiError extends Error {
     status: number
     bodySnippet: string
-    constructor(status: number, bodySnippet: string) {
+    creditsExhausted: boolean
+    constructor(status: number, bodySnippet: string, creditsExhausted = false) {
         super(`HTTP ${status}`)
         this.name = 'ClaudeApiError'
         this.status = status
         this.bodySnippet = bodySnippet
+        this.creditsExhausted = creditsExhausted
     }
 }
+
+// La API responde, p. ej., 400 "Your credit balance is too low to access the Anthropic API...".
+const CLAUDE_CREDITS_ERROR_REGEX = /credit balance|insufficient (credit|fund)|out of credits|billing/i
 
 /**
  * Única puerta de entrada a la API de Claude (primera llamada y segundas llamadas de
@@ -371,7 +380,7 @@ async function callClaude(
     if (!resp.ok) {
         let errText = ''
         try { errText = await resp.text() } catch { /* sin cuerpo legible */ }
-        throw new ClaudeApiError(resp.status, errText.slice(0, 200))
+        throw new ClaudeApiError(resp.status, errText.slice(0, 200), CLAUDE_CREDITS_ERROR_REGEX.test(errText))
     }
 
     const data = await resp.json()
@@ -1583,7 +1592,8 @@ async function enviarAlertaTecnicaAJose(
     contexto: string,
     reason: string,
     phone: string,
-    conversationId: string
+    conversationId: string,
+    emailSubject?: string
 ): Promise<void> {
     try {
         const alertTimestamp = new Date().toISOString()
@@ -1601,7 +1611,7 @@ async function enviarAlertaTecnicaAJose(
                 body: JSON.stringify({
                     from: SENDER_EMAIL,
                     to: [joseAlertEmail],
-                    subject: '⚠️ Fallo técnico en whatsapp-bot — revisar',
+                    subject: emailSubject ?? '⚠️ Fallo técnico en whatsapp-bot — revisar',
                     text: alertText,
                 }),
             }).catch(err => console.error('[whatsapp-bot] Error enviando alerta técnica por email a José:', err))
@@ -1631,6 +1641,22 @@ async function enviarAlertaTecnicaAJose(
     } catch (alertErr) {
         console.error('[whatsapp-bot] Excepción enviando alerta técnica a José:', alertErr)
     }
+}
+
+// Máximo una alerta técnica por falla de la API de Claude por conversación cada 10 minutos.
+// TODO: el registro vive en memoria del isolate (sin columnas ni tablas nuevas), así que no se
+// comparte entre isolates distintos. Aun así una ráfaga de mensajes del mismo huésped no genera
+// diez alertas: tras la primera falla la conversación pasa a 'human' y el paso 4c corta las
+// invocaciones siguientes antes de llamar a Claude. Si se quisiera un límite global, haría falta
+// una columna (p. ej. last_tech_alert_at) en core_chat_conversations.
+const CLAUDE_FAILURE_ALERT_INTERVAL_MS = 10 * 60 * 1000
+const lastClaudeFailureAlertAt = new Map<string, number>()
+
+function shouldSendClaudeFailureAlert(conversationId: string, now = Date.now()): boolean {
+    const last = lastClaudeFailureAlertAt.get(conversationId)
+    if (last !== undefined && now - last < CLAUDE_FAILURE_ALERT_INTERVAL_MS) return false
+    lastClaudeFailureAlertAt.set(conversationId, now)
+    return true
 }
 
 /**
@@ -2018,6 +2044,62 @@ Deno.serve(async (req: Request) => {
 
     // ── 8. Llamar a Claude API ────────────────────────────────────────────
     const sanitizedMessages = sanitizeMessages(messages)
+
+    // Falla de la primera llamada a Claude (HTTP no 2xx, red, timeout). Antes: console.error y
+    // silencio total (pasó con la retirada del modelo y con el agotamiento de créditos). Ahora el
+    // huésped recibe un aviso honesto, la conversación pasa a humano, Karina es notificada y José
+    // recibe una alerta técnica (sin headers ni llave: solo código HTTP y 200 caracteres del error).
+    async function manejarFallaApiClaude(err: unknown): Promise<Response> {
+        const apiErr = err instanceof ClaudeApiError ? err : null
+        const sinCreditos = apiErr?.creditsExhausted === true
+        const detalle = apiErr
+            ? `HTTP ${apiErr.status}: ${apiErr.bodySnippet}`
+            : `${(err as Error)?.name === 'AbortError' ? 'timeout' : 'error de red'}: ${String((err as Error)?.message ?? err).slice(0, 200)}`
+        console.error(`[whatsapp-bot] Claude API error (primera llamada) — ${detalle} — phone=${phone} conversation_id=${conversation.id}`)
+
+        // (a) Aviso fijo al huésped (se guarda y se envía por la API REST de Twilio)
+        await supabase.from('core_chat_messages').insert({
+            conversation_id: conversation.id,
+            role: 'assistant',
+            content: FALLA_API_CLAUDE_TEXT,
+        })
+        try {
+            const accountSid = Deno.env.get('TWILIO_ACCOUNT_SID') ?? ''
+            const fromNumber = Deno.env.get('TWILIO_WHATSAPP_FROM') ?? ''
+            const sendResp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
+                method: 'POST',
+                headers: {
+                    'Authorization': 'Basic ' + btoa(`${accountSid}:${twilioAuthToken}`),
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: new URLSearchParams({ From: fromNumber, To: fromRaw, Body: FALLA_API_CLAUDE_TEXT }).toString(),
+            })
+            if (!sendResp.ok) console.error('[whatsapp-bot] Twilio send error (aviso por falla de Claude):', sendResp.status, await sendResp.text())
+        } catch (sendErr) {
+            console.error('[whatsapp-bot] Excepción enviando aviso por falla de Claude:', sendErr)
+        }
+
+        // (b) Pasar a humano y (c) notificar a Karina con la derivación que ya existe
+        await marcarConversacionHumana()
+        await notificarDerivacionAKarina(
+            profileName || phone,
+            phone,
+            conversation.id,
+            `Falla técnica del bot (API de Claude): el huésped no recibió respuesta automática. Último mensaje del huésped: "${body}"`,
+            true
+        )
+
+        // (d) Alerta técnica a José, como máximo una cada 10 minutos por conversación
+        const asunto = sinCreditos ? 'SIN CREDITOS en la API de Claude - recargar' : 'Fallo de la API de Claude'
+        if (shouldSendClaudeFailureAlert(conversation.id)) {
+            enviarAlertaTecnicaAJose(asunto, detalle, phone, conversation.id, `⚠️ ${asunto}`)
+        } else {
+            console.log(`[whatsapp-bot] Alerta técnica por falla de Claude omitida (ya se envió una en los últimos 10 min) — conversation_id=${conversation.id}`)
+        }
+
+        return twimlEmpty()
+    }
+
     let assistantText: string
     try {
         const claudeResult = await callClaude({
@@ -2029,8 +2111,7 @@ Deno.serve(async (req: Request) => {
         console.log('Claude response:', JSON.stringify(claudeResult.content))
         assistantText = claudeResult.text
     } catch (claudeErr) {
-        console.error('Claude API error:', (claudeErr as Error).message, (claudeErr as ClaudeApiError).bodySnippet ?? '')
-        return twimlEmpty()
+        return await manejarFallaApiClaude(claudeErr)
     }
 
     // ── 8b. Guardián de "promesa sin marcador" (ver instrucción 5f del prompt) ───────
