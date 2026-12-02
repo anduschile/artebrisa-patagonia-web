@@ -22,7 +22,7 @@ import { createHmac } from 'node:crypto'
 
 const RECIPIENT_EMAIL = 'reservasartebrisa@gmail.com'
 const SENDER_EMAIL    = 'Arte Brisa Patagonia <reservas@artebrisapatagonia.com>'
-const CLAUDE_MODEL    = 'claude-sonnet-4-5'
+const CLAUDE_MODEL    = Deno.env.get('CLAUDE_MODEL') ?? 'claude-sonnet-5-5'
 const CLAUDE_API_URL  = 'https://api.anthropic.com/v1/messages'
 const CLAUDE_RETRY_TIMEOUT_MS = 15000
 const TWILIO_WEBHOOK_URL = 'https://khryuvmashcqwsuhhsdd.supabase.co/functions/v1/whatsapp-bot'
@@ -31,6 +31,8 @@ const TWILIO_WEBHOOK_URL = 'https://khryuvmashcqwsuhhsdd.supabase.co/functions/v
 // que arman cada una su propio system prompt y responden sin saber de la otra.
 const CONVERSATION_LOCK_SECONDS = 45
 const CONVERSATION_LOCK_RETRY_DELAY_MS = 2000
+// Reintento único de la primera llamada a Claude ante 429 / 5xx (sobrecarga transitoria).
+const CLAUDE_FIRST_CALL_RETRY_DELAY_MS = 1500
 
 // ContentSid de la plantilla de WhatsApp 'derivacion_humano_v1' (aprobada por Meta),
 // requerida para notificar a Karina fuera de la ventana de 24h (mismo patrón que
@@ -232,6 +234,14 @@ async function calculateReservationPrice(
 
 const DERIVACION_HONESTA_TEXT = 'Te va a responder directamente alguien del equipo de Arte Brisa en breve 😊'
 
+// Texto fijo cuando la primera llamada a la API de Claude falla (HTTP no 2xx, red, timeout):
+// honesto y sin promesas de plazo. Va junto con la derivación a humano y las notificaciones.
+const FALLA_API_CLAUDE_TEXT = 'Gracias por escribirnos. Tuvimos un inconveniente técnico y el equipo de Arte Brisa revisará tu mensaje y te responderá directamente.'
+
+// Texto fijo cuando ##LISTAR_PRECIOS## llega con lista vacía y el servidor confirma que no queda
+// ninguna unidad libre para las fechas: respuesta directa, sin derivar ni alertar.
+const SIN_DISPONIBILIDAD_TEXT = 'Lamentablemente no tenemos disponibilidad en esas fechas. Si tienes flexibilidad, dime otras fechas y las reviso.'
+
 // Fechas inválidas vienen casi siempre de un año mal inferido por el modelo: se le pide al
 // huésped que las confirme en vez de derivar.
 const PEDIR_FECHAS_TEXT = '¿Me confirmas las fechas exactas de llegada y salida, con el año? Así reviso la disponibilidad al tiro 😊'
@@ -316,6 +326,100 @@ function buildDeterministicReply(input: DeterministicReplyInput): string {
     }
 }
 
+/**
+ * Error de la API de Claude (HTTP no 2xx). message = 'HTTP <status>' (formato que ya
+ * usaban las segundas llamadas). bodySnippet son los primeros 200 caracteres del cuerpo
+ * del error: nunca incluye headers ni la llave.
+ */
+class ClaudeApiError extends Error {
+    status: number
+    bodySnippet: string
+    creditsExhausted: boolean
+    constructor(status: number, bodySnippet: string, creditsExhausted = false) {
+        super(`HTTP ${status}`)
+        this.name = 'ClaudeApiError'
+        this.status = status
+        this.bodySnippet = bodySnippet
+        this.creditsExhausted = creditsExhausted
+    }
+}
+
+// La API responde, p. ej., 400 "Your credit balance is too low to access the Anthropic API...".
+const CLAUDE_CREDITS_ERROR_REGEX = /credit balance|insufficient (credit|fund)|out of credits|billing/i
+
+/**
+ * Única puerta de entrada a la API de Claude (primera llamada y segundas llamadas de
+ * COTIZAR / LISTAR_PRECIOS / ENVIAR_FOTOS / VERIFICAR_DISPONIBILIDAD). Reemplaza al wrapper
+ * de fetch que estaba pegado a mano en el panel de Supabase: fuerza razonamiento
+ * (thinking), esfuerzo medio y un max_tokens mínimo de 2048 para que el razonamiento no
+ * consuma el espacio de la respuesta.
+ *
+ * Devuelve el texto uniendo SOLO los bloques de content con type === 'text': con el modelo
+ * nuevo el primer bloque puede ser de razonamiento, así que content[0].text no sirve.
+ * Lanza ClaudeApiError si la respuesta no es 2xx; los errores de red / timeout (signal)
+ * se propagan tal cual.
+ */
+async function callClaude(
+    body: Record<string, unknown>,
+    signal?: AbortSignal
+): Promise<{ text: string; content: unknown }> {
+    const resp = await fetch(CLAUDE_API_URL, {
+        method: 'POST',
+        headers: {
+            'x-api-key': Deno.env.get('ANTHROPIC_API_KEY') ?? '',
+            'anthropic-version': '2023-06-01',
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+            ...body,
+            thinking: { type: 'between_tools' },
+            output_config: { effort: 'medium' },
+            max_tokens: Math.max(Number(body.max_tokens) || 0, 2048),
+        }),
+        ...(signal ? { signal } : {}),
+    })
+
+    if (!resp.ok) {
+        let errText = ''
+        try { errText = await resp.text() } catch { /* sin cuerpo legible */ }
+        throw new ClaudeApiError(resp.status, errText.slice(0, 200), CLAUDE_CREDITS_ERROR_REGEX.test(errText))
+    }
+
+    const data = await resp.json()
+    const content = data?.content
+    const text = Array.isArray(content)
+        ? content
+            .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+            .map((b: any) => b.text)
+            .join('')
+        : ''
+    return { text, content }
+}
+
+/**
+ * Detecta si el texto FINAL para el huésped promete que el equipo le responderá / escribirá /
+ * contactará ("te escribirán a la brevedad", "el equipo te responderá", "pasaré tu consulta al
+ * equipo"...). Es la base del guardián de "promesa de equipo sin ##DERIVAR##" (caso Alejandra,
+ * 1/dic/2026: el bot prometió que le escribirían, nadie fue avisado y la huésped esperó 5 horas).
+ *
+ * Trabaja sobre el texto sin tildes y en minúsculas. Reglas:
+ *  - palabra de equipo ("equipo" o "Karina") + verbo de promesa en futuro/“-remos” dirigido al huésped, o
+ *  - frase de traspaso ("pase tu consulta", "pasarlo al equipo", "se pondrá en contacto"), o
+ *  - promesa en plural ("te escribirán", "te contactarán"...) acompañada de "a la brevedad"/"en breve"/"pronto",
+ *    aunque no diga "equipo".
+ * No se activa con ofertas en subjuntivo ("¿quieres que el equipo te contacte?") ni con simples menciones
+ * al equipo sin promesa. La exclusión de ##DERIVAR## y de los textos fijos de derivación la hace el llamador.
+ */
+function detectaPromesaDeEquipo(text: string): boolean {
+    const t = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    const hayEquipo = /\b(equipo|karina)\b/.test(t)
+    const promesaDirigida = /\b(te|le) (escribira|escribiran|contactara|contactaran|respondera|responderan|llamara|llamaran|avisara|avisaran|confirmara|confirmaran|contactaremos|escribiremos|responderemos|llamaremos|avisaremos)\b/.test(t)
+    const traspaso = /\bpase (tu|su|la) (consulta|solicitud|mensaje)\b|\bpas(ar|are|o|aremos)(lo|la|te)? (tu |su |la )?(consulta |solicitud |mensaje )?al equipo\b|\bse pondra(n)? en contacto\b|\bderivar(lo|la|te)? (tu |su |la )?(consulta )?al equipo\b/.test(t)
+    const promesaPlural = /\b(te|le) (escribiran|contactaran|responderan|llamaran|avisaran)\b/.test(t)
+    const urgenciaVaga = /\ba la brevedad\b|\ben breve\b|\bpronto\b/.test(t)
+    return (hayEquipo && (promesaDirigida || traspaso)) || (promesaPlural && urgenciaVaga)
+}
+
 function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'timeout' | 'error' {
     if ((e as Error)?.name === 'AbortError') return 'timeout'
     if ((e as Error)?.message === 'respuesta vacía') return 'segunda_llamada_vacia'
@@ -375,6 +479,10 @@ function parseCotizar(text: string):
  * Igual que parseCotizar, pero para precios reales de VARIAS unidades candidatas
  * (fechas confirmadas, unidad aún sin elegir). Un fallo de parseo aquí no deriva
  * a humano ni dispara email — simplemente no se activa el flujo de precios reales.
+ *
+ * unit_codes puede venir VACÍO: es lo que emite el modelo cuando concluye que ninguna unidad
+ * sirve para el grupo/fechas. No es una forma inválida; processListarPreciosMarker decide qué
+ * hacer con ella calculando las unidades libres en el servidor.
  */
 function parseListarPrecios(text: string):
     | { success: true; data: { check_in: string; check_out: string; unit_codes: string[] } }
@@ -391,7 +499,6 @@ function parseListarPrecios(text: string):
             typeof data.check_in === 'string' &&
             typeof data.check_out === 'string' &&
             Array.isArray(data.unit_codes) &&
-            data.unit_codes.length > 0 &&
             data.unit_codes.every((c: unknown) => typeof c === 'string')
 
         if (!validShape) {
@@ -1149,6 +1256,10 @@ INSTRUCCIONES:
 
    Si tienes cualquier duda sobre el cálculo, o las fechas son ambiguas, NO confirmes
    disponibilidad — pide que te confirmen las fechas exactas o incluye ##DERIVAR##.
+
+   NUNCA escribas en un mismo mensaje una afirmación de disponibilidad y luego una corrección
+   de ella. Si al pensarlo descubres que te equivocaste, descarta ese borrador y responde
+   únicamente con la versión correcta.
 5b. PRIORIDAD DE DATOS: La sección DISPONIBILIDAD ACTUAL siempre refleja el estado
    MÁS RECIENTE y VERIFICADO del sistema, generado en este mismo momento. Si en el historial
    de la conversación ya confirmaste disponibilidad para una unidad/fecha en un mensaje
@@ -1243,6 +1354,10 @@ INSTRUCCIONES:
    dentro del período que el huésped mencionó originalmente (ej. pidió "enero" pero dio fechas
    de diciembre y febrero) — eso es una señal adicional de que podría tratarse de dos consultas
    distintas, no de un rango.
+5h. GRUPOS Y UNIDADES LIBRES: antes de decir que una unidad está libre para unas fechas,
+   comprueba la condición de solapamiento de la instrucción 5 para ESA unidad. Si según el
+   bloque DISPONIBILIDAD ACTUAL ninguna unidad con capacidad suficiente está libre, díselo al
+   huésped directamente, sin marcador y sin frases de espera, y ofrécele revisar otras fechas.
 6. GENERACIÓN DE RESERVA (##RESERVA_LISTA##):
    Si el turista ha confirmado EXPLÍCITAMENTE (mediante mensajes claros del cliente):
    - Su nombre completo
@@ -1359,6 +1474,8 @@ INSTRUCCIONES:
    - Esta instrucción NO aplica a reservas nuevas generadas por este mismo chat vía
      ##RESERVA_LISTA## (instrucción 8) — esas siempre se pagan mediante el link de pago que el
      sistema genera automáticamente; no cambies esa respuesta.
+10d. Si le dices al huésped que el equipo le responderá o le escribirá, SIEMPRE incluye
+   ##DERIVAR## con el resumen en ese mismo mensaje.
 11. No inventes información. Si no sabes algo, dilo y ofrece derivar
 12. No menciones que eres IA a menos que te lo pregunten directamente`
 
@@ -1511,7 +1628,8 @@ async function enviarAlertaTecnicaAJose(
     contexto: string,
     reason: string,
     phone: string,
-    conversationId: string
+    conversationId: string,
+    emailSubject?: string
 ): Promise<void> {
     try {
         const alertTimestamp = new Date().toISOString()
@@ -1529,7 +1647,7 @@ async function enviarAlertaTecnicaAJose(
                 body: JSON.stringify({
                     from: SENDER_EMAIL,
                     to: [joseAlertEmail],
-                    subject: '⚠️ Fallo técnico en whatsapp-bot — revisar',
+                    subject: emailSubject ?? '⚠️ Fallo técnico en whatsapp-bot — revisar',
                     text: alertText,
                 }),
             }).catch(err => console.error('[whatsapp-bot] Error enviando alerta técnica por email a José:', err))
@@ -1559,6 +1677,22 @@ async function enviarAlertaTecnicaAJose(
     } catch (alertErr) {
         console.error('[whatsapp-bot] Excepción enviando alerta técnica a José:', alertErr)
     }
+}
+
+// Máximo una alerta técnica por falla de la API de Claude por conversación cada 10 minutos.
+// TODO: el registro vive en memoria del isolate (sin columnas ni tablas nuevas), así que no se
+// comparte entre isolates distintos. Aun así una ráfaga de mensajes del mismo huésped no genera
+// diez alertas: tras la primera falla la conversación pasa a 'human' y el paso 4c corta las
+// invocaciones siguientes antes de llamar a Claude. Si se quisiera un límite global, haría falta
+// una columna (p. ej. last_tech_alert_at) en core_chat_conversations.
+const CLAUDE_FAILURE_ALERT_INTERVAL_MS = 10 * 60 * 1000
+const lastClaudeFailureAlertAt = new Map<string, number>()
+
+function shouldSendClaudeFailureAlert(conversationId: string, now = Date.now()): boolean {
+    const last = lastClaudeFailureAlertAt.get(conversationId)
+    if (last !== undefined && now - last < CLAUDE_FAILURE_ALERT_INTERVAL_MS) return false
+    lastClaudeFailureAlertAt.set(conversationId, now)
+    return true
 }
 
 /**
@@ -1834,6 +1968,41 @@ Deno.serve(async (req: Request) => {
 
     try {
 
+    // ── 4c. Relectura del estado tras adquirir el lock ────────────────────
+    // El estado de la conversación solo se leyó al inicio (paso 1). Si otra invocación la derivó
+    // a humano (o un operador la cerró) mientras esta esperaba el lock, no debe responder:
+    // caso real Freddy, 1/dic/2026. El mensaje del huésped ya está guardado (paso 4).
+    // Fail-open: si la lectura falla se sigue como 'bot' (comportamiento previo).
+    async function leerEstadoConversacion(): Promise<string | null> {
+        const { data, error } = await supabase
+            .from('core_chat_conversations')
+            .select('status')
+            .eq('id', conversation.id)
+            .maybeSingle()
+        if (error) {
+            console.error(`[whatsapp-bot] Error releyendo estado de la conversación: ${error.message} conversation_id=${conversation.id}`)
+            return null
+        }
+        return data?.status ?? null
+    }
+
+    // true si ESTE turno pasó la conversación a 'human' (derivación propia): el chequeo previo al
+    // envío (paso 12d) solo debe cortar cuando el cambio vino de otra invocación u operador.
+    let humanSetByThisTurn = false
+    async function marcarConversacionHumana(): Promise<void> {
+        humanSetByThisTurn = true
+        await supabase
+            .from('core_chat_conversations')
+            .update({ status: 'human' })
+            .eq('id', conversation.id)
+    }
+
+    const statusAfterLock = await leerEstadoConversacion()
+    if (statusAfterLock === 'human' || statusAfterLock === 'closed') {
+        console.log(`[whatsapp-bot] Conversación pasó a '${statusAfterLock}' mientras esperaba el lock: no se responde — phone=${phone} conversation_id=${conversation.id}`)
+        return twimlEmpty()
+    }
+
     // ── 5. Cargar historial (últimos 10 mensajes, con corte por gap de 2h) ──
     const { data: history } = await supabase
         .from('core_chat_messages')
@@ -1910,32 +2079,88 @@ Deno.serve(async (req: Request) => {
     console.log('[whatsapp-bot] === FIN SYSTEM PROMPT ===')
 
     // ── 8. Llamar a Claude API ────────────────────────────────────────────
-    const anthropicKey = Deno.env.get('ANTHROPIC_API_KEY') ?? ''
     const sanitizedMessages = sanitizeMessages(messages)
-    const claudeResp = await fetch(CLAUDE_API_URL, {
-        method: 'POST',
-        headers: {
-            'x-api-key': anthropicKey,
-            'anthropic-version': '2023-06-01',
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+
+    // Falla de la primera llamada a Claude (HTTP no 2xx, red, timeout). Antes: console.error y
+    // silencio total (pasó con la retirada del modelo y con el agotamiento de créditos). Ahora el
+    // huésped recibe un aviso honesto, la conversación pasa a humano, Karina es notificada y José
+    // recibe una alerta técnica (sin headers ni llave: solo código HTTP y 200 caracteres del error).
+    async function manejarFallaApiClaude(err: unknown): Promise<Response> {
+        const apiErr = err instanceof ClaudeApiError ? err : null
+        const sinCreditos = apiErr?.creditsExhausted === true
+        const detalle = apiErr
+            ? `HTTP ${apiErr.status}: ${apiErr.bodySnippet}`
+            : `${(err as Error)?.name === 'AbortError' ? 'timeout' : 'error de red'}: ${String((err as Error)?.message ?? err).slice(0, 200)}`
+        console.error(`[whatsapp-bot] Claude API error (primera llamada) — ${detalle} — phone=${phone} conversation_id=${conversation.id}`)
+
+        // (a) Aviso fijo al huésped (se guarda y se envía por la API REST de Twilio)
+        await supabase.from('core_chat_messages').insert({
+            conversation_id: conversation.id,
+            role: 'assistant',
+            content: FALLA_API_CLAUDE_TEXT,
+        })
+        try {
+            const accountSid = Deno.env.get('TWILIO_ACCOUNT_SID') ?? ''
+            const fromNumber = Deno.env.get('TWILIO_WHATSAPP_FROM') ?? ''
+            const sendResp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
+                method: 'POST',
+                headers: {
+                    'Authorization': 'Basic ' + btoa(`${accountSid}:${twilioAuthToken}`),
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: new URLSearchParams({ From: fromNumber, To: fromRaw, Body: FALLA_API_CLAUDE_TEXT }).toString(),
+            })
+            if (!sendResp.ok) console.error('[whatsapp-bot] Twilio send error (aviso por falla de Claude):', sendResp.status, await sendResp.text())
+        } catch (sendErr) {
+            console.error('[whatsapp-bot] Excepción enviando aviso por falla de Claude:', sendErr)
+        }
+
+        // (b) Pasar a humano y (c) notificar a Karina con la derivación que ya existe
+        await marcarConversacionHumana()
+        await notificarDerivacionAKarina(
+            profileName || phone,
+            phone,
+            conversation.id,
+            `Falla técnica del bot (API de Claude): el huésped no recibió respuesta automática. Último mensaje del huésped: "${body}"`,
+            true
+        )
+
+        // (d) Alerta técnica a José, como máximo una cada 10 minutos por conversación
+        const asunto = sinCreditos ? 'SIN CREDITOS en la API de Claude - recargar' : 'Fallo de la API de Claude'
+        if (shouldSendClaudeFailureAlert(conversation.id)) {
+            enviarAlertaTecnicaAJose(asunto, detalle, phone, conversation.id, `⚠️ ${asunto}`)
+        } else {
+            console.log(`[whatsapp-bot] Alerta técnica por falla de Claude omitida (ya se envió una en los últimos 10 min) — conversation_id=${conversation.id}`)
+        }
+
+        return twimlEmpty()
+    }
+
+    let assistantText: string
+    try {
+        const firstCallBody = {
             model: CLAUDE_MODEL,
             max_tokens: 1024,
             system: systemPrompt,
             messages: sanitizedMessages,
-        }),
-    })
-
-    if (!claudeResp.ok) {
-        const errText = await claudeResp.text()
-        console.error('Claude API error:', claudeResp.status, errText)
-        return twimlEmpty()
+        }
+        let claudeResult: { text: string; content: unknown }
+        try {
+            claudeResult = await callClaude(firstCallBody)
+        } catch (firstErr) {
+            // Un solo reintento, solo ante 429 o 5xx. Errores 4xx (créditos, llave, formato),
+            // de red y timeout no se reintentan: siguen directo al flujo de falla.
+            const st = firstErr instanceof ClaudeApiError ? firstErr.status : 0
+            if (st !== 429 && !(st >= 500 && st <= 599)) throw firstErr
+            console.warn(`[whatsapp-bot] Claude HTTP ${st} en la primera llamada, reintento único en ${CLAUDE_FIRST_CALL_RETRY_DELAY_MS} ms — conversation_id=${conversation.id}`)
+            await new Promise(resolve => setTimeout(resolve, CLAUDE_FIRST_CALL_RETRY_DELAY_MS))
+            claudeResult = await callClaude(firstCallBody)
+        }
+        console.log('Claude response:', JSON.stringify(claudeResult.content))
+        assistantText = claudeResult.text
+    } catch (claudeErr) {
+        return await manejarFallaApiClaude(claudeErr)
     }
-
-    const claudeData = await claudeResp.json()
-    console.log('Claude response:', JSON.stringify(claudeData?.content))
-    let assistantText: string = claudeData?.content?.[0]?.text ?? ''
 
     // ── 8b. Guardián de "promesa sin marcador" (ver instrucción 5f del prompt) ───────
     // El modelo a veces promete una acción futura ("déjame verificar...", "voy a
@@ -1957,28 +2182,12 @@ Deno.serve(async (req: Request) => {
         const promiseTimeoutId = setTimeout(() => promiseController.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const promiseResp = await fetch(CLAUDE_API_URL, {
-                method: 'POST',
-                headers: {
-                    'x-api-key': anthropicKey,
-                    'anthropic-version': '2023-06-01',
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    model: CLAUDE_MODEL,
-                    max_tokens: 1024,
-                    system: `${systemPrompt}\n\n${promiseNote}`,
-                    messages: sanitizedMessages,
-                }),
-                signal: promiseController.signal,
-            })
-
-            if (!promiseResp.ok) {
-                throw new Error(`HTTP ${promiseResp.status}`)
-            }
-
-            const promiseData = await promiseResp.json()
-            const promiseCorrectedText: string = promiseData?.content?.[0]?.text ?? ''
+            const { text: promiseCorrectedText } = await callClaude({
+                model: CLAUDE_MODEL,
+                max_tokens: 1024,
+                system: `${systemPrompt}\n\n${promiseNote}`,
+                messages: sanitizedMessages,
+            }, promiseController.signal)
 
             if (!promiseCorrectedText.trim()) {
                 throw new Error('respuesta_vacia')
@@ -2017,10 +2226,7 @@ Deno.serve(async (req: Request) => {
     ): Promise<{ text: string; usedFallback: boolean }> {
         console.error(`[whatsapp-bot] derivación determinística a humano (tipo=${tipo}, motivo=${motivo}) — phone=${phone} conversation_id=${conversation.id}`)
 
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         await notificarDerivacionAKarina(
             profileName || phone,
@@ -2102,34 +2308,18 @@ Deno.serve(async (req: Request) => {
             const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
             try {
-                const secondResp = await fetch(CLAUDE_API_URL, {
-                    method: 'POST',
-                    headers: {
-                        'x-api-key': anthropicKey,
-                        'anthropic-version': '2023-06-01',
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        model: CLAUDE_MODEL,
-                        max_tokens: 1024,
-                        // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                        // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
-                        // respuesta legítima. stop_sequences corta la generación ahí si el
-                        // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                        // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                        stop_sequences: ['##'],
-                        system: `${systemPrompt}\n\n${priceNote}`,
-                        messages: sanitizedMessages,
-                    }),
-                    signal: controller.signal,
-                })
-
-                if (!secondResp.ok) {
-                    throw new Error(`HTTP ${secondResp.status}`)
-                }
-
-                const secondData = await secondResp.json()
-                const secondText: string = secondData?.content?.[0]?.text ?? ''
+                const { text: secondText } = await callClaude({
+                    model: CLAUDE_MODEL,
+                    max_tokens: 1024,
+                    // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
+                    // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
+                    // respuesta legítima. stop_sequences corta la generación ahí si el
+                    // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
+                    // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
+                    stop_sequences: ['##'],
+                    system: `${systemPrompt}\n\n${priceNote}`,
+                    messages: sanitizedMessages,
+                }, controller.signal)
 
                 if (!secondText.trim()) {
                     throw new Error('respuesta vacía')
@@ -2182,7 +2372,10 @@ Deno.serve(async (req: Request) => {
         const uniqueCodes = [...new Set(unit_codes)]
         const resolved = uniqueCodes.map(code => ({ code, unit: activeUnits.find(u => u.code === code) ?? null }))
         const unknownCodes = resolved.filter(r => r.unit === null).map(r => r.code)
-        const knownUnits = resolved.map(r => r.unit).filter((u): u is Unit => u !== null)
+        let knownUnits = resolved.map(r => r.unit).filter((u): u is Unit => u !== null)
+        // Lista vacía: el modelo concluyó que ninguna unidad sirve. No se usa su lista: el
+        // servidor calcula qué unidades están realmente libres (ver más abajo).
+        const listaVacia = uniqueCodes.length === 0
 
         if (unknownCodes.length > 0) {
             // unit_code(s) inválidos generados por el LLM: señal de que algo no cuadra, amerita revisión humana
@@ -2200,6 +2393,20 @@ Deno.serve(async (req: Request) => {
         }
 
         const occupiedResult = await getOccupiedUnitIds(supabase, check_in, check_out)
+
+        if (listaVacia) {
+            if (occupiedResult.error) {
+                // Sin lista del modelo y sin poder verificar disponibilidad: no hay nada seguro que ofrecer.
+                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'lista_vacia_disponibilidad_no_verificada')
+            }
+            // Todas las unidades activas libres para esas fechas, SIN filtrar por capacidad
+            // (la capacidad la revisa el modelo en la segunda llamada, ver capacityNote).
+            knownUnits = activeUnits.filter(u => !occupiedResult.occupied.has(u.id))
+            console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## lista_vacia: libres_calculadas_en_servidor=${knownUnits.map(u => u.code).join(',')}`)
+            if (knownUnits.length === 0) {
+                return { text: SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
+            }
+        }
 
         // Fail-open: si getOccupiedUnitIds falla, se cotiza sin filtrar (comportamiento previo)
         let unitsToPrice = knownUnits
@@ -2257,40 +2464,28 @@ Deno.serve(async (req: Request) => {
             ? `\n\nEstas unidades NO están disponibles para esas fechas, no las ofrezcas: ${removedOccupiedCodes.join(', ')}.`
             : ''
 
-        const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}`
+        const capacityNote = listaVacia
+            ? '\n\nOfrece solo las unidades en cuya capacidad real quepa el grupo (revisa ESTABLECIMIENTOS y las Tiny Houses de 2 personas); si ninguna cabe, dile con calidez que no tenemos disponibilidad para el grupo en esas fechas.'
+            : ''
+
+        const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}${capacityNote}`
 
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const secondResp = await fetch(CLAUDE_API_URL, {
-                method: 'POST',
-                headers: {
-                    'x-api-key': anthropicKey,
-                    'anthropic-version': '2023-06-01',
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    model: CLAUDE_MODEL,
-                    max_tokens: 1024,
-                    // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                    // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
-                    // respuesta legítima. stop_sequences corta la generación ahí si el
-                    // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                    // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                    stop_sequences: ['##'],
-                    system: `${systemPrompt}\n\n${priceNote}`,
-                    messages: sanitizedMessages,
-                }),
-                signal: controller.signal,
-            })
-
-            if (!secondResp.ok) {
-                throw new Error(`HTTP ${secondResp.status}`)
-            }
-
-            const secondData = await secondResp.json()
-            const secondText: string = secondData?.content?.[0]?.text ?? ''
+            const { text: secondText } = await callClaude({
+                model: CLAUDE_MODEL,
+                max_tokens: 1024,
+                // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
+                // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
+                // respuesta legítima. stop_sequences corta la generación ahí si el
+                // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
+                // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
+                stop_sequences: ['##'],
+                system: `${systemPrompt}\n\n${priceNote}`,
+                messages: sanitizedMessages,
+            }, controller.signal)
 
             if (!secondText.trim()) {
                 throw new Error('respuesta vacía')
@@ -2304,6 +2499,11 @@ Deno.serve(async (req: Request) => {
             const motivo = fallbackReasonFromError(e)
             if (!availabilityVerified) {
                 return await derivarAHumanoDeterministico('LISTAR_PRECIOS', `disponibilidad_no_verificada_${motivo}`)
+            }
+            if (listaVacia) {
+                // La plantilla determinística listaría unidades libres sin revisar la capacidad
+                // del grupo (eso lo hacía el modelo): no se arriesga a ofrecer una que no cabe.
+                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', `lista_vacia_capacidad_no_verificada_${motivo}`)
             }
 
             const verified = await Promise.all(
@@ -2517,34 +2717,18 @@ Deno.serve(async (req: Request) => {
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const secondResp = await fetch(CLAUDE_API_URL, {
-                method: 'POST',
-                headers: {
-                    'x-api-key': anthropicKey,
-                    'anthropic-version': '2023-06-01',
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    model: CLAUDE_MODEL,
-                    max_tokens: 1024,
-                    // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                    // marcador (ver availNote arriba) — "##" nunca debería aparecer en una
-                    // respuesta legítima. stop_sequences corta la generación ahí si el
-                    // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                    // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                    stop_sequences: ['##'],
-                    system: `${systemPrompt}\n\n${availNote}`,
-                    messages: sanitizedMessages,
-                }),
-                signal: controller.signal,
-            })
-
-            if (!secondResp.ok) {
-                throw new Error(`HTTP ${secondResp.status}`)
-            }
-
-            const secondData = await secondResp.json()
-            const secondText: string = secondData?.content?.[0]?.text ?? ''
+            const { text: secondText } = await callClaude({
+                model: CLAUDE_MODEL,
+                max_tokens: 1024,
+                // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
+                // marcador (ver availNote arriba) — "##" nunca debería aparecer en una
+                // respuesta legítima. stop_sequences corta la generación ahí si el
+                // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
+                // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
+                stop_sequences: ['##'],
+                system: `${systemPrompt}\n\n${availNote}`,
+                messages: sanitizedMessages,
+            }, controller.signal)
 
             if (!secondText.trim()) {
                 throw new Error('respuesta vacía')
@@ -2628,10 +2812,7 @@ Deno.serve(async (req: Request) => {
             assistantText += `\n\n⚠️ No pudimos procesar tu reserva en este momento. Nuestro equipo se pondrá en contacto contigo para ayudarte.`
 
             // Derivar a humano
-            await supabase
-                .from('core_chat_conversations')
-                .update({ status: 'human' })
-                .eq('id', conversation.id)
+            await marcarConversacionHumana()
 
             // Email específico con detalles del fallo
             const resendKey = Deno.env.get('RESEND_API_KEY') ?? ''
@@ -2670,10 +2851,7 @@ Deno.serve(async (req: Request) => {
         assistantText += `\n\n⚠️ No pudimos procesar tu solicitud. Nuestro equipo se pondrá en contacto contigo.`
 
         // Derivar a humano
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         // Email específico para JSON malformado
         const resendKey = Deno.env.get('RESEND_API_KEY') ?? ''
@@ -2722,10 +2900,7 @@ Deno.serve(async (req: Request) => {
 
         assistantText = assistantText.replace(DERIVAR_MARKER_REGEX, '').trim()
 
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         const displayName = profileName || phone
 
@@ -2840,10 +3015,7 @@ Deno.serve(async (req: Request) => {
 
         enviarAlertaTecnicaAJose('Fallo: marcador crudo sin procesar llegó al guard 12b', `marcador sin procesar: ${rawMarker}`, phone, conversation.id)
 
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         if (!shouldDerive) {
             await notificarDerivacionAKarina(
@@ -2879,6 +3051,9 @@ Deno.serve(async (req: Request) => {
                 }
             }
         } else if (markerName === 'LISTAR_PRECIOS') {
+            // Mismo reprocesamiento que la primera pasada, incluida la lista vacía: parseListarPrecios
+            // la acepta y processListarPreciosMarker calcula las unidades libres en el servidor
+            // (allKnown es true para una lista vacía), sin derivar a humano por un marcador legítimo.
             const retry = parseListarPrecios(originalRawText)
             const allKnown = retry.success && retry.data.unit_codes.every(code => activeUnits.some(u => u.code === code))
 
@@ -2944,6 +3119,28 @@ Deno.serve(async (req: Request) => {
         } else {
             assistantText = (await derivarAHumanoDeterministico('VACIO_FINAL', 'texto_vacio')).text
         }
+    }
+
+    // ── 12c-bis. Guardián de "promesa de equipo sin ##DERIVAR##" (ver instrucción 10d del prompt) ──
+    // Si el texto final le promete al huésped que el equipo le responderá, pero en este turno
+    // nadie fue avisado (sin ##DERIVAR## y la conversación no pasó a 'human'), el huésped queda
+    // esperando una respuesta que nunca se pidió. Se ejecuta la misma derivación determinística de
+    // siempre (status 'human', correo y WhatsApp a Karina) y se CONSERVA el texto del bot.
+    // No corre si el turno ya derivó: ##DERIVAR## (shouldDerive), derivaciones propias del turno
+    // y textos fijos de derivación (humanSetByThisTurn) ya dejaron la conversación en 'human'.
+    if (!shouldDerive && !humanSetByThisTurn && detectaPromesaDeEquipo(assistantText)) {
+        console.log(`[whatsapp-bot] Guardián de promesa de equipo sin ##DERIVAR## activado — phone=${phone} conversation_id=${conversation.id} texto="${assistantText.slice(0, 300).replace(/\s+/g, ' ')}"`)
+        await derivarAHumanoDeterministico('PROMESA_EQUIPO', 'promesa_equipo_sin_derivar')
+    }
+
+    // ── 12d. Relectura del estado justo antes de guardar y enviar ──────────
+    // Claude y las segundas llamadas tardan segundos: si durante el turno otra invocación u
+    // operador pasó la conversación a 'human' / 'closed', la respuesta del bot ya no corresponde.
+    // Si el cambio lo hizo este mismo turno (derivación propia) la respuesta sí se envía.
+    const statusBeforeSend = await leerEstadoConversacion()
+    if (statusBeforeSend === 'closed' || (statusBeforeSend === 'human' && !humanSetByThisTurn)) {
+        console.log(`[whatsapp-bot] Conversación pasó a '${statusBeforeSend}' durante el turno: se descarta la respuesta del bot, no se guarda ni se envía — phone=${phone} conversation_id=${conversation.id} respuesta_descartada="${assistantText.slice(0, 500).replace(/\s+/g, ' ')}"`)
+        return twimlEmpty()
     }
 
     // ── 13. Guardar respuesta del asistente ───────────────────────────────
