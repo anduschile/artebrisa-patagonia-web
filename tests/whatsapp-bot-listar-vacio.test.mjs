@@ -1,0 +1,104 @@
+// whatsapp-bot — PASO 2: ##LISTAR_PRECIOS## con unit_codes vacío.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { loadBot, claudeOk, ymdFromToday } from './helpers/bot-harness.mjs'
+
+const IN = ymdFromToday(30), OUT = ymdFromToday(33)
+const listar = (obj) => `##LISTAR_PRECIOS##${JSON.stringify(obj)}`
+const SIN_DISPO = 'Lamentablemente no tenemos disponibilidad en esas fechas. Si tienes flexibilidad, dime otras fechas y las reviso.'
+const occupy = (bot, unitId) => bot.db.reservations.push({ unit_id: unitId, check_in: IN, check_out: OUT, status: 'confirmed', created_at: new Date().toISOString(), notes: null })
+
+test('lista vacía y TODAS las unidades ocupadas: texto fijo, sin segunda llamada, sin derivar ni alertar', async () => {
+    const bot = await loadBot()
+    ;['u1', 'u2', 'u3'].forEach(u => occupy(bot, u))
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })))
+    await bot.send('Somos 8 personas')
+    assert.equal(bot.claude.calls.length, 1)
+    assert.deepEqual(bot.guestMessages(), [SIN_DISPO])
+    assert.equal(bot.conv().status, 'bot')
+    assert.equal(bot.joseAlerts().length, 0)
+    assert.equal(bot.karinaNotices().length, 0)
+    bot.restore()
+})
+
+test('lista vacía con unidades libres: ignora al modelo, cotiza las libres y agrega la nota de capacidad', async () => {
+    const bot = await loadBot()
+    occupy(bot, 'u1') // CAB1 ocupada; CAB2 y TINY1 libres
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })), claudeOk('Tenemos la Cabaña 2 libre.'))
+    await bot.send('Somos 4 personas')
+    assert.equal(bot.claude.calls.length, 2)
+    const sys = bot.claude.calls[1].body.system
+    assert.match(sys, /- CAB2: \$/)
+    assert.match(sys, /- TINY1: \$/)
+    assert.doesNotMatch(sys, /- CAB1: \$/)
+    assert.match(sys, /Ofrece solo las unidades en cuya capacidad real quepa el grupo \(revisa ESTABLECIMIENTOS y las Tiny Houses de 2 personas\); si ninguna cabe, dile con calidez que no tenemos disponibilidad para el grupo en esas fechas\./)
+    assert.deepEqual(bot.claude.calls[1].body.stop_sequences, ['##'])
+    assert.deepEqual(bot.guestMessages(), ['Tenemos la Cabaña 2 libre.'])
+    assert.equal(bot.conv().status, 'bot')
+    assert.equal(bot.joseAlerts().length, 0)
+    bot.restore()
+})
+
+test('lista NO vacía: sin nota de capacidad y comportamiento previo (filtra ocupadas)', async () => {
+    const bot = await loadBot()
+    occupy(bot, 'u1')
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'] })), claudeOk('Solo la 2.'))
+    await bot.send('hola')
+    const sys = bot.claude.calls[1].body.system
+    assert.doesNotMatch(sys, /Ofrece solo las unidades en cuya capacidad real/)
+    assert.match(sys, /no las ofrezcas: CAB1/)
+    assert.match(sys, /- CAB2: \$/)
+    assert.doesNotMatch(sys, /- TINY1: \$/)
+    bot.restore()
+})
+
+test('lista vacía con fechas pasadas: se piden las fechas (validación intacta)', async () => {
+    const bot = await loadBot()
+    bot.claude.queue.push(claudeOk(listar({ check_in: ymdFromToday(-10), check_out: ymdFromToday(-7), unit_codes: [] })))
+    await bot.send('hola')
+    assert.equal(bot.claude.calls.length, 1)
+    assert.match(bot.guestMessages()[0], /¿Me confirmas las fechas exactas/)
+    assert.equal(bot.conv().status, 'bot')
+    bot.restore()
+})
+
+test('unit_code desconocido: sigue derivando a humano con alerta (validación intacta)', async () => {
+    const bot = await loadBot()
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['NOEXISTE'] })))
+    await bot.send('hola')
+    assert.equal(bot.conv().status, 'human')
+    assert.equal(bot.joseAlerts().length, 1)
+    bot.restore()
+})
+
+test('formas inválidas se siguen rechazando (marcador crudo → Guard 12b deriva a humano)', async () => {
+    for (const bad of [
+        '##LISTAR_PRECIOS##{"check_in":"%IN%","check_out":"%OUT%"}',               // falta unit_codes
+        '##LISTAR_PRECIOS##{"check_in":"%IN%","unit_codes":[]}',                    // falta check_out
+        '##LISTAR_PRECIOS##{"check_in":"%IN%","check_out":"%OUT%","unit_codes":"CAB1"}', // tipo incorrecto
+        '##LISTAR_PRECIOS##{"check_in":"%IN%","check_out":"%OUT%","unit_codes":[1,2]}',  // elementos no string
+        '##LISTAR_PRECIOS##{"check_in":20260101,"check_out":"%OUT%","unit_codes":[]}',   // fecha no string
+    ]) {
+        const bot = await loadBot()
+        bot.claude.queue.push(claudeOk(bad.replace('%IN%', IN).replace('%OUT%', OUT)))
+        await bot.send('hola')
+        assert.equal(bot.claude.calls.length, 1, bad)
+        assert.equal(bot.conv().status, 'human', bad)
+        bot.restore()
+    }
+})
+
+test('Guard 12b: marcador LISTAR_PRECIOS vacío filtrado en una segunda llamada se reprocesa con la misma lógica', async () => {
+    const bot = await loadBot()
+    ;['u1', 'u2', 'u3'].forEach(u => occupy(bot, u))
+    // Primera llamada: VERIFICAR_DISPONIBILIDAD; su segunda llamada "filtra" un LISTAR_PRECIOS vacío crudo.
+    bot.claude.queue.push(
+        claudeOk(`##VERIFICAR_DISPONIBILIDAD##${JSON.stringify({ unit_code: 'CAB1', check_in: IN, check_out: OUT })}`),
+        claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })),
+    )
+    await bot.send('hola')
+    assert.deepEqual(bot.guestMessages(), [SIN_DISPO])
+    assert.equal(bot.conv().status, 'bot')
+    assert.equal(bot.joseAlerts().length, 0)
+    bot.restore()
+})

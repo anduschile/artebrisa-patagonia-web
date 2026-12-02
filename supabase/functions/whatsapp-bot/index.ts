@@ -232,6 +232,10 @@ async function calculateReservationPrice(
 
 const DERIVACION_HONESTA_TEXT = 'Te va a responder directamente alguien del equipo de Arte Brisa en breve 😊'
 
+// Texto fijo cuando ##LISTAR_PRECIOS## llega con lista vacía y el servidor confirma que no queda
+// ninguna unidad libre para las fechas: respuesta directa, sin derivar ni alertar.
+const SIN_DISPONIBILIDAD_TEXT = 'Lamentablemente no tenemos disponibilidad en esas fechas. Si tienes flexibilidad, dime otras fechas y las reviso.'
+
 // Fechas inválidas vienen casi siempre de un año mal inferido por el modelo: se le pide al
 // huésped que las confirme en vez de derivar.
 const PEDIR_FECHAS_TEXT = '¿Me confirmas las fechas exactas de llegada y salida, con el año? Así reviso la disponibilidad al tiro 😊'
@@ -440,6 +444,10 @@ function parseCotizar(text: string):
  * Igual que parseCotizar, pero para precios reales de VARIAS unidades candidatas
  * (fechas confirmadas, unidad aún sin elegir). Un fallo de parseo aquí no deriva
  * a humano ni dispara email — simplemente no se activa el flujo de precios reales.
+ *
+ * unit_codes puede venir VACÍO: es lo que emite el modelo cuando concluye que ninguna unidad
+ * sirve para el grupo/fechas. No es una forma inválida; processListarPreciosMarker decide qué
+ * hacer con ella calculando las unidades libres en el servidor.
  */
 function parseListarPrecios(text: string):
     | { success: true; data: { check_in: string; check_out: string; unit_codes: string[] } }
@@ -456,7 +464,6 @@ function parseListarPrecios(text: string):
             typeof data.check_in === 'string' &&
             typeof data.check_out === 'string' &&
             Array.isArray(data.unit_codes) &&
-            data.unit_codes.length > 0 &&
             data.unit_codes.every((c: unknown) => typeof c === 'string')
 
         if (!validShape) {
@@ -2204,7 +2211,10 @@ Deno.serve(async (req: Request) => {
         const uniqueCodes = [...new Set(unit_codes)]
         const resolved = uniqueCodes.map(code => ({ code, unit: activeUnits.find(u => u.code === code) ?? null }))
         const unknownCodes = resolved.filter(r => r.unit === null).map(r => r.code)
-        const knownUnits = resolved.map(r => r.unit).filter((u): u is Unit => u !== null)
+        let knownUnits = resolved.map(r => r.unit).filter((u): u is Unit => u !== null)
+        // Lista vacía: el modelo concluyó que ninguna unidad sirve. No se usa su lista: el
+        // servidor calcula qué unidades están realmente libres (ver más abajo).
+        const listaVacia = uniqueCodes.length === 0
 
         if (unknownCodes.length > 0) {
             // unit_code(s) inválidos generados por el LLM: señal de que algo no cuadra, amerita revisión humana
@@ -2222,6 +2232,20 @@ Deno.serve(async (req: Request) => {
         }
 
         const occupiedResult = await getOccupiedUnitIds(supabase, check_in, check_out)
+
+        if (listaVacia) {
+            if (occupiedResult.error) {
+                // Sin lista del modelo y sin poder verificar disponibilidad: no hay nada seguro que ofrecer.
+                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'lista_vacia_disponibilidad_no_verificada')
+            }
+            // Todas las unidades activas libres para esas fechas, SIN filtrar por capacidad
+            // (la capacidad la revisa el modelo en la segunda llamada, ver capacityNote).
+            knownUnits = activeUnits.filter(u => !occupiedResult.occupied.has(u.id))
+            console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## lista_vacia: libres_calculadas_en_servidor=${knownUnits.map(u => u.code).join(',')}`)
+            if (knownUnits.length === 0) {
+                return { text: SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
+            }
+        }
 
         // Fail-open: si getOccupiedUnitIds falla, se cotiza sin filtrar (comportamiento previo)
         let unitsToPrice = knownUnits
@@ -2279,7 +2303,11 @@ Deno.serve(async (req: Request) => {
             ? `\n\nEstas unidades NO están disponibles para esas fechas, no las ofrezcas: ${removedOccupiedCodes.join(', ')}.`
             : ''
 
-        const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}`
+        const capacityNote = listaVacia
+            ? '\n\nOfrece solo las unidades en cuya capacidad real quepa el grupo (revisa ESTABLECIMIENTOS y las Tiny Houses de 2 personas); si ninguna cabe, dile con calidez que no tenemos disponibilidad para el grupo en esas fechas.'
+            : ''
+
+        const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}${capacityNote}`
 
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
@@ -2310,6 +2338,11 @@ Deno.serve(async (req: Request) => {
             const motivo = fallbackReasonFromError(e)
             if (!availabilityVerified) {
                 return await derivarAHumanoDeterministico('LISTAR_PRECIOS', `disponibilidad_no_verificada_${motivo}`)
+            }
+            if (listaVacia) {
+                // La plantilla determinística listaría unidades libres sin revisar la capacidad
+                // del grupo (eso lo hacía el modelo): no se arriesga a ofrecer una que no cabe.
+                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', `lista_vacia_capacidad_no_verificada_${motivo}`)
             }
 
             const verified = await Promise.all(
@@ -2869,6 +2902,9 @@ Deno.serve(async (req: Request) => {
                 }
             }
         } else if (markerName === 'LISTAR_PRECIOS') {
+            // Mismo reprocesamiento que la primera pasada, incluida la lista vacía: parseListarPrecios
+            // la acepta y processListarPreciosMarker calcula las unidades libres en el servidor
+            // (allKnown es true para una lista vacía), sin derivar a humano por un marcador legítimo.
             const retry = parseListarPrecios(originalRawText)
             const allKnown = retry.success && retry.data.unit_codes.every(code => activeUnits.some(u => u.code === code))
 
