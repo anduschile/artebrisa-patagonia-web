@@ -22,7 +22,7 @@ import { createHmac } from 'node:crypto'
 
 const RECIPIENT_EMAIL = 'reservasartebrisa@gmail.com'
 const SENDER_EMAIL    = 'Arte Brisa Patagonia <reservas@artebrisapatagonia.com>'
-const CLAUDE_MODEL    = 'claude-sonnet-4-5'
+const CLAUDE_MODEL    = Deno.env.get('CLAUDE_MODEL') ?? 'claude-sonnet-5-5'
 const CLAUDE_API_URL  = 'https://api.anthropic.com/v1/messages'
 const CLAUDE_RETRY_TIMEOUT_MS = 15000
 const TWILIO_WEBHOOK_URL = 'https://khryuvmashcqwsuhhsdd.supabase.co/functions/v1/whatsapp-bot'
@@ -314,6 +314,71 @@ function buildDeterministicReply(input: DeterministicReplyInput): string {
             return `${base} Para esas fechas tengo libres:\n${lineas}\n\n¿Te interesa alguna?`
         }
     }
+}
+
+/**
+ * Error de la API de Claude (HTTP no 2xx). message = 'HTTP <status>' (formato que ya
+ * usaban las segundas llamadas). bodySnippet son los primeros 200 caracteres del cuerpo
+ * del error: nunca incluye headers ni la llave.
+ */
+class ClaudeApiError extends Error {
+    status: number
+    bodySnippet: string
+    constructor(status: number, bodySnippet: string) {
+        super(`HTTP ${status}`)
+        this.name = 'ClaudeApiError'
+        this.status = status
+        this.bodySnippet = bodySnippet
+    }
+}
+
+/**
+ * Única puerta de entrada a la API de Claude (primera llamada y segundas llamadas de
+ * COTIZAR / LISTAR_PRECIOS / ENVIAR_FOTOS / VERIFICAR_DISPONIBILIDAD). Reemplaza al wrapper
+ * de fetch que estaba pegado a mano en el panel de Supabase: fuerza razonamiento
+ * (thinking), esfuerzo medio y un max_tokens mínimo de 2048 para que el razonamiento no
+ * consuma el espacio de la respuesta.
+ *
+ * Devuelve el texto uniendo SOLO los bloques de content con type === 'text': con el modelo
+ * nuevo el primer bloque puede ser de razonamiento, así que content[0].text no sirve.
+ * Lanza ClaudeApiError si la respuesta no es 2xx; los errores de red / timeout (signal)
+ * se propagan tal cual.
+ */
+async function callClaude(
+    body: Record<string, unknown>,
+    signal?: AbortSignal
+): Promise<{ text: string; content: unknown }> {
+    const resp = await fetch(CLAUDE_API_URL, {
+        method: 'POST',
+        headers: {
+            'x-api-key': Deno.env.get('ANTHROPIC_API_KEY') ?? '',
+            'anthropic-version': '2023-06-01',
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+            ...body,
+            thinking: { type: 'between_tools' },
+            output_config: { effort: 'medium' },
+            max_tokens: Math.max(Number(body.max_tokens) || 0, 2048),
+        }),
+        ...(signal ? { signal } : {}),
+    })
+
+    if (!resp.ok) {
+        let errText = ''
+        try { errText = await resp.text() } catch { /* sin cuerpo legible */ }
+        throw new ClaudeApiError(resp.status, errText.slice(0, 200))
+    }
+
+    const data = await resp.json()
+    const content = data?.content
+    const text = Array.isArray(content)
+        ? content
+            .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+            .map((b: any) => b.text)
+            .join('')
+        : ''
+    return { text, content }
 }
 
 function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'timeout' | 'error' {
@@ -1910,32 +1975,21 @@ Deno.serve(async (req: Request) => {
     console.log('[whatsapp-bot] === FIN SYSTEM PROMPT ===')
 
     // ── 8. Llamar a Claude API ────────────────────────────────────────────
-    const anthropicKey = Deno.env.get('ANTHROPIC_API_KEY') ?? ''
     const sanitizedMessages = sanitizeMessages(messages)
-    const claudeResp = await fetch(CLAUDE_API_URL, {
-        method: 'POST',
-        headers: {
-            'x-api-key': anthropicKey,
-            'anthropic-version': '2023-06-01',
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+    let assistantText: string
+    try {
+        const claudeResult = await callClaude({
             model: CLAUDE_MODEL,
             max_tokens: 1024,
             system: systemPrompt,
             messages: sanitizedMessages,
-        }),
-    })
-
-    if (!claudeResp.ok) {
-        const errText = await claudeResp.text()
-        console.error('Claude API error:', claudeResp.status, errText)
+        })
+        console.log('Claude response:', JSON.stringify(claudeResult.content))
+        assistantText = claudeResult.text
+    } catch (claudeErr) {
+        console.error('Claude API error:', (claudeErr as Error).message, (claudeErr as ClaudeApiError).bodySnippet ?? '')
         return twimlEmpty()
     }
-
-    const claudeData = await claudeResp.json()
-    console.log('Claude response:', JSON.stringify(claudeData?.content))
-    let assistantText: string = claudeData?.content?.[0]?.text ?? ''
 
     // ── 8b. Guardián de "promesa sin marcador" (ver instrucción 5f del prompt) ───────
     // El modelo a veces promete una acción futura ("déjame verificar...", "voy a
@@ -1957,28 +2011,12 @@ Deno.serve(async (req: Request) => {
         const promiseTimeoutId = setTimeout(() => promiseController.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const promiseResp = await fetch(CLAUDE_API_URL, {
-                method: 'POST',
-                headers: {
-                    'x-api-key': anthropicKey,
-                    'anthropic-version': '2023-06-01',
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    model: CLAUDE_MODEL,
-                    max_tokens: 1024,
-                    system: `${systemPrompt}\n\n${promiseNote}`,
-                    messages: sanitizedMessages,
-                }),
-                signal: promiseController.signal,
-            })
-
-            if (!promiseResp.ok) {
-                throw new Error(`HTTP ${promiseResp.status}`)
-            }
-
-            const promiseData = await promiseResp.json()
-            const promiseCorrectedText: string = promiseData?.content?.[0]?.text ?? ''
+            const { text: promiseCorrectedText } = await callClaude({
+                model: CLAUDE_MODEL,
+                max_tokens: 1024,
+                system: `${systemPrompt}\n\n${promiseNote}`,
+                messages: sanitizedMessages,
+            }, promiseController.signal)
 
             if (!promiseCorrectedText.trim()) {
                 throw new Error('respuesta_vacia')
@@ -2102,34 +2140,18 @@ Deno.serve(async (req: Request) => {
             const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
             try {
-                const secondResp = await fetch(CLAUDE_API_URL, {
-                    method: 'POST',
-                    headers: {
-                        'x-api-key': anthropicKey,
-                        'anthropic-version': '2023-06-01',
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        model: CLAUDE_MODEL,
-                        max_tokens: 1024,
-                        // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                        // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
-                        // respuesta legítima. stop_sequences corta la generación ahí si el
-                        // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                        // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                        stop_sequences: ['##'],
-                        system: `${systemPrompt}\n\n${priceNote}`,
-                        messages: sanitizedMessages,
-                    }),
-                    signal: controller.signal,
-                })
-
-                if (!secondResp.ok) {
-                    throw new Error(`HTTP ${secondResp.status}`)
-                }
-
-                const secondData = await secondResp.json()
-                const secondText: string = secondData?.content?.[0]?.text ?? ''
+                const { text: secondText } = await callClaude({
+                    model: CLAUDE_MODEL,
+                    max_tokens: 1024,
+                    // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
+                    // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
+                    // respuesta legítima. stop_sequences corta la generación ahí si el
+                    // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
+                    // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
+                    stop_sequences: ['##'],
+                    system: `${systemPrompt}\n\n${priceNote}`,
+                    messages: sanitizedMessages,
+                }, controller.signal)
 
                 if (!secondText.trim()) {
                     throw new Error('respuesta vacía')
@@ -2263,34 +2285,18 @@ Deno.serve(async (req: Request) => {
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const secondResp = await fetch(CLAUDE_API_URL, {
-                method: 'POST',
-                headers: {
-                    'x-api-key': anthropicKey,
-                    'anthropic-version': '2023-06-01',
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    model: CLAUDE_MODEL,
-                    max_tokens: 1024,
-                    // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                    // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
-                    // respuesta legítima. stop_sequences corta la generación ahí si el
-                    // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                    // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                    stop_sequences: ['##'],
-                    system: `${systemPrompt}\n\n${priceNote}`,
-                    messages: sanitizedMessages,
-                }),
-                signal: controller.signal,
-            })
-
-            if (!secondResp.ok) {
-                throw new Error(`HTTP ${secondResp.status}`)
-            }
-
-            const secondData = await secondResp.json()
-            const secondText: string = secondData?.content?.[0]?.text ?? ''
+            const { text: secondText } = await callClaude({
+                model: CLAUDE_MODEL,
+                max_tokens: 1024,
+                // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
+                // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
+                // respuesta legítima. stop_sequences corta la generación ahí si el
+                // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
+                // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
+                stop_sequences: ['##'],
+                system: `${systemPrompt}\n\n${priceNote}`,
+                messages: sanitizedMessages,
+            }, controller.signal)
 
             if (!secondText.trim()) {
                 throw new Error('respuesta vacía')
@@ -2517,34 +2523,18 @@ Deno.serve(async (req: Request) => {
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const secondResp = await fetch(CLAUDE_API_URL, {
-                method: 'POST',
-                headers: {
-                    'x-api-key': anthropicKey,
-                    'anthropic-version': '2023-06-01',
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    model: CLAUDE_MODEL,
-                    max_tokens: 1024,
-                    // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                    // marcador (ver availNote arriba) — "##" nunca debería aparecer en una
-                    // respuesta legítima. stop_sequences corta la generación ahí si el
-                    // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                    // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                    stop_sequences: ['##'],
-                    system: `${systemPrompt}\n\n${availNote}`,
-                    messages: sanitizedMessages,
-                }),
-                signal: controller.signal,
-            })
-
-            if (!secondResp.ok) {
-                throw new Error(`HTTP ${secondResp.status}`)
-            }
-
-            const secondData = await secondResp.json()
-            const secondText: string = secondData?.content?.[0]?.text ?? ''
+            const { text: secondText } = await callClaude({
+                model: CLAUDE_MODEL,
+                max_tokens: 1024,
+                // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
+                // marcador (ver availNote arriba) — "##" nunca debería aparecer en una
+                // respuesta legítima. stop_sequences corta la generación ahí si el
+                // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
+                // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
+                stop_sequences: ['##'],
+                system: `${systemPrompt}\n\n${availNote}`,
+                messages: sanitizedMessages,
+            }, controller.signal)
 
             if (!secondText.trim()) {
                 throw new Error('respuesta vacía')

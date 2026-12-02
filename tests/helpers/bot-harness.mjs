@@ -1,0 +1,166 @@
+// Arnés para probar supabase/functions/whatsapp-bot/index.ts en Node (Deno no está instalado).
+// Carga el index.ts REAL (Node 25 quita los tipos), con Deno.env/Deno.serve, fetch y el cliente
+// de Supabase simulados. Nada sale a la red: Anthropic, Twilio y Resend son respuestas guionadas.
+import { register } from 'node:module'
+import { pathToFileURL } from 'node:url'
+import path from 'node:path'
+
+register('./bot-loader.mjs', import.meta.url)
+
+const BOT_PATH = path.resolve(import.meta.dirname, '../../supabase/functions/whatsapp-bot/index.ts')
+
+// ── Fecha ────────────────────────────────────────────────────────────────
+export function ymdFromToday(offsetDays) {
+    const d = new Date(Date.now() + offsetDays * 86400000)
+    return d.toLocaleDateString('en-CA', { timeZone: 'America/Santiago' })
+}
+
+// ── Respuestas de Anthropic ──────────────────────────────────────────────
+export const claudeOk = (text, { thinking = false } = {}) => ({
+    status: 200,
+    body: { content: [...(thinking ? [{ type: 'thinking', thinking: 'razonando…' }] : []), { type: 'text', text }] },
+})
+export const claudeErr = (status, text) => ({ status, text })
+
+// ── Base de datos simulada ───────────────────────────────────────────────
+export function makeUnits() {
+    const mk = (id, code, name, type, cap) => ({ id, code, name, unit_type: type, capacity_total: cap, base_price: 50000, property_id: 'p1', is_active: true })
+    return [
+        mk('u1', 'CAB1', 'Cabaña 1', 'cabana', 6),
+        mk('u2', 'CAB2', 'Cabaña 2', 'cabana', 4),
+        mk('u3', 'TINY1', 'Tiny House 1', 'tiny_house', 2),
+    ]
+}
+
+class FakeDb {
+    constructor() {
+        this.conversations = [{ id: 'conv1', phone: '+56911111111', status: 'bot', processing_lock_until: null }]
+        this.messages = []
+        this.units = makeUnits()
+        this.reservations = []
+        this.rates = []
+        this.seq = 0
+        this.hooks = {}
+        this.statusReads = 0
+    }
+    ts() { return new Date(Date.now() + (this.seq++)).toISOString() }
+    table(t) {
+        return { core_chat_conversations: this.conversations, core_chat_messages: this.messages, core_units: this.units, core_reservations: this.reservations, core_unit_daily_rates: this.rates }[t] ?? []
+    }
+    exec(q) {
+        const rows = this.table(q.table)
+        const match = r => q.filters.every(([op, c, v]) => {
+            const x = r[c]
+            return op === 'eq' ? x === v : op === 'in' ? v.includes(x) : op === 'gt' ? x > v : op === 'lt' ? x < v : op === 'gte' ? x >= v : op === 'lte' ? x <= v : true
+        })
+        if (q.action === 'insert') {
+            const row = { id: `${q.table}-${++this.seq}`, created_at: this.ts(), ...q.payload }
+            rows.push(row)
+            return { data: row, error: null }
+        }
+        const hit = rows.filter(match)
+        if (q.action === 'update') {
+            hit.forEach(r => Object.assign(r, q.payload))
+            return { data: null, error: null }
+        }
+        if (q.table === 'core_chat_conversations' && q.cols && q.cols.includes('status')) {
+            this.statusReads++
+            this.hooks.onStatusRead?.(this.statusReads)
+        }
+        let out = hit.map(r => ({ ...r }))
+        if (q.order) out.sort((a, b) => (a[q.order[0]] < b[q.order[0]] ? -1 : 1) * (q.order[1] ? 1 : -1))
+        if (q.limit) out = out.slice(0, q.limit)
+        if (q.single) return { data: out[0] ?? null, error: null }
+        return { data: out, error: null }
+    }
+    client() {
+        const db = this
+        return {
+            from(table) {
+                const q = { table, action: 'select', filters: [], payload: null }
+                const run = () => Promise.resolve(db.exec(q))
+                const b = {
+                    select(cols) { q.cols = cols; return b },
+                    insert(p) { q.action = 'insert'; q.payload = p; return b },
+                    update(p) { q.action = 'update'; q.payload = p; return b },
+                    order(c, o) { q.order = [c, o?.ascending !== false]; return b },
+                    limit(n) { q.limit = n; return b },
+                    maybeSingle() { q.single = true; return run() },
+                    single() { q.single = true; return run() },
+                    then(res, rej) { return run().then(res, rej) },
+                }
+                for (const op of ['eq', 'in', 'gt', 'lt', 'gte', 'lte']) b[op] = (c, v) => { q.filters.push([op, c, v]); return b }
+                return b
+            },
+            async rpc(name) {
+                if (name === 'acquire_chat_conversation_lock') {
+                    db.hooks.onLock?.()
+                    return { data: true, error: null }
+                }
+                return { data: null, error: null }
+            },
+        }
+    }
+}
+
+// ── Carga del bot ────────────────────────────────────────────────────────
+let loadCount = 0
+
+export async function loadBot(envOverrides = {}) {
+    const db = new FakeDb()
+    const claude = { queue: [], calls: [] }
+    const sent = { twilio: [], resend: [], other: [] }
+
+    const env = {
+        SKIP_TWILIO_SIGNATURE: 'true',
+        SUPABASE_URL: 'http://db.local', SUPABASE_SERVICE_ROLE_KEY: 'service-test',
+        ANTHROPIC_API_KEY: 'sk-ant-TEST-NO-REAL',
+        TWILIO_ACCOUNT_SID: 'ACtest', TWILIO_AUTH_TOKEN: 'twtoken', TWILIO_WHATSAPP_FROM: 'whatsapp:+10000000000',
+        RESEND_API_KEY: 're_test', JOSE_ALERT_EMAIL: 'jose@test.invalid', JOSE_ALERT_PHONE: '+56900000000',
+        KARINA_WHATSAPP_PHONE: '+56922222222',
+        ...envOverrides,
+    }
+    let handler
+    globalThis.Deno = { env: { get: k => env[k] }, serve: h => { handler = h } }
+    globalThis.__createClient = () => db.client()
+
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (url, init = {}) => {
+        const u = String(url)
+        if (u.startsWith('https://api.anthropic.com')) {
+            const body = JSON.parse(init.body)
+            claude.calls.push({ body, headers: init.headers, signal: init.signal })
+            const next = claude.queue.shift()
+            const r = typeof next === 'function' ? await next(body) : next
+            if (!r) throw new Error('Sin respuesta guionada para la llamada a Claude #' + claude.calls.length)
+            if (r.throw) throw r.throw
+            return new Response(r.body ? JSON.stringify(r.body) : (r.text ?? ''), { status: r.status })
+        }
+        if (u.includes('api.twilio.com')) { sent.twilio.push({ url: u, params: new URLSearchParams(init.body) }); return new Response('{}', { status: 201 }) }
+        if (u.includes('api.resend.com')) { sent.resend.push(JSON.parse(init.body)); return new Response('{}', { status: 200 }) }
+        sent.other.push(u)
+        return new Response('{}', { status: 200 })
+    }
+
+    await import(pathToFileURL(BOT_PATH).href + `?load=${++loadCount}`)
+
+    const logs = []
+    const origLog = console.log, origErr = console.error, origWarn = console.warn
+    const cap = (...a) => logs.push(a.map(String).join(' '))
+
+    async function send(body, { from = 'whatsapp:+56911111111', sid = `SM${Math.random().toString(36).slice(2)}` } = {}) {
+        console.log = cap; console.error = cap; console.warn = cap
+        try {
+            const form = new URLSearchParams({ Body: body, From: from, MessageSid: sid, ProfileName: 'Huésped Prueba' })
+            const res = await handler(new Request('http://local/functions/v1/whatsapp-bot', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } }))
+            return { res, xml: await res.text() }
+        } finally { console.log = origLog; console.error = origErr; console.warn = origWarn }
+    }
+
+    // Mensajes de WhatsApp enviados al huésped (Body sin ContentSid, hacia el From del huésped)
+    const guestMessages = () => sent.twilio.filter(t => t.params.get('To') === 'whatsapp:+56911111111' && t.params.get('Body')).map(t => t.params.get('Body'))
+    const karinaNotices = () => sent.twilio.filter(t => t.params.get('To') === 'whatsapp:+56922222222')
+    const joseAlerts = () => sent.resend.filter(r => r.to?.[0] === 'jose@test.invalid')
+    const restore = () => { globalThis.fetch = realFetch }
+    return { db, claude, sent, logs, send, guestMessages, karinaNotices, joseAlerts, restore, conv: () => db.conversations[0] }
+}
