@@ -2,8 +2,12 @@ name: iCal Sync (Supabase)
 
 on:
   schedule:
-    - cron: "*/30 * * * *"  # cada 30 minutos (UTC)
+    - cron: "7,22,37,52 * * * *"  # cada 15 minutos (UTC), fuera del minuto 0 y 30
   workflow_dispatch:
+
+concurrency:
+  group: ical-sync
+  cancel-in-progress: false
 
 jobs:
   run-sync:
