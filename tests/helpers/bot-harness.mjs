@@ -94,6 +94,7 @@ class FakeDb {
             },
             async rpc(name) {
                 if (name === 'acquire_chat_conversation_lock') {
+                    db.conversations[0].processing_lock_until = 'locked'
                     db.hooks.onLock?.()
                     return { data: true, error: null }
                 }

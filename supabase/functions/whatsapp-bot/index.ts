@@ -1906,6 +1906,41 @@ Deno.serve(async (req: Request) => {
 
     try {
 
+    // ── 4c. Relectura del estado tras adquirir el lock ────────────────────
+    // El estado de la conversación solo se leyó al inicio (paso 1). Si otra invocación la derivó
+    // a humano (o un operador la cerró) mientras esta esperaba el lock, no debe responder:
+    // caso real Freddy, 1/dic/2026. El mensaje del huésped ya está guardado (paso 4).
+    // Fail-open: si la lectura falla se sigue como 'bot' (comportamiento previo).
+    async function leerEstadoConversacion(): Promise<string | null> {
+        const { data, error } = await supabase
+            .from('core_chat_conversations')
+            .select('status')
+            .eq('id', conversation.id)
+            .maybeSingle()
+        if (error) {
+            console.error(`[whatsapp-bot] Error releyendo estado de la conversación: ${error.message} conversation_id=${conversation.id}`)
+            return null
+        }
+        return data?.status ?? null
+    }
+
+    // true si ESTE turno pasó la conversación a 'human' (derivación propia): el chequeo previo al
+    // envío (paso 12d) solo debe cortar cuando el cambio vino de otra invocación u operador.
+    let humanSetByThisTurn = false
+    async function marcarConversacionHumana(): Promise<void> {
+        humanSetByThisTurn = true
+        await supabase
+            .from('core_chat_conversations')
+            .update({ status: 'human' })
+            .eq('id', conversation.id)
+    }
+
+    const statusAfterLock = await leerEstadoConversacion()
+    if (statusAfterLock === 'human' || statusAfterLock === 'closed') {
+        console.log(`[whatsapp-bot] Conversación pasó a '${statusAfterLock}' mientras esperaba el lock: no se responde — phone=${phone} conversation_id=${conversation.id}`)
+        return twimlEmpty()
+    }
+
     // ── 5. Cargar historial (últimos 10 mensajes, con corte por gap de 2h) ──
     const { data: history } = await supabase
         .from('core_chat_messages')
@@ -2062,10 +2097,7 @@ Deno.serve(async (req: Request) => {
     ): Promise<{ text: string; usedFallback: boolean }> {
         console.error(`[whatsapp-bot] derivación determinística a humano (tipo=${tipo}, motivo=${motivo}) — phone=${phone} conversation_id=${conversation.id}`)
 
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         await notificarDerivacionAKarina(
             profileName || phone,
@@ -2651,10 +2683,7 @@ Deno.serve(async (req: Request) => {
             assistantText += `\n\n⚠️ No pudimos procesar tu reserva en este momento. Nuestro equipo se pondrá en contacto contigo para ayudarte.`
 
             // Derivar a humano
-            await supabase
-                .from('core_chat_conversations')
-                .update({ status: 'human' })
-                .eq('id', conversation.id)
+            await marcarConversacionHumana()
 
             // Email específico con detalles del fallo
             const resendKey = Deno.env.get('RESEND_API_KEY') ?? ''
@@ -2693,10 +2722,7 @@ Deno.serve(async (req: Request) => {
         assistantText += `\n\n⚠️ No pudimos procesar tu solicitud. Nuestro equipo se pondrá en contacto contigo.`
 
         // Derivar a humano
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         // Email específico para JSON malformado
         const resendKey = Deno.env.get('RESEND_API_KEY') ?? ''
@@ -2745,10 +2771,7 @@ Deno.serve(async (req: Request) => {
 
         assistantText = assistantText.replace(DERIVAR_MARKER_REGEX, '').trim()
 
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         const displayName = profileName || phone
 
@@ -2863,10 +2886,7 @@ Deno.serve(async (req: Request) => {
 
         enviarAlertaTecnicaAJose('Fallo: marcador crudo sin procesar llegó al guard 12b', `marcador sin procesar: ${rawMarker}`, phone, conversation.id)
 
-        await supabase
-            .from('core_chat_conversations')
-            .update({ status: 'human' })
-            .eq('id', conversation.id)
+        await marcarConversacionHumana()
 
         if (!shouldDerive) {
             await notificarDerivacionAKarina(
@@ -2970,6 +2990,16 @@ Deno.serve(async (req: Request) => {
         } else {
             assistantText = (await derivarAHumanoDeterministico('VACIO_FINAL', 'texto_vacio')).text
         }
+    }
+
+    // ── 12d. Relectura del estado justo antes de guardar y enviar ──────────
+    // Claude y las segundas llamadas tardan segundos: si durante el turno otra invocación u
+    // operador pasó la conversación a 'human' / 'closed', la respuesta del bot ya no corresponde.
+    // Si el cambio lo hizo este mismo turno (derivación propia) la respuesta sí se envía.
+    const statusBeforeSend = await leerEstadoConversacion()
+    if (statusBeforeSend === 'closed' || (statusBeforeSend === 'human' && !humanSetByThisTurn)) {
+        console.log(`[whatsapp-bot] Conversación pasó a '${statusBeforeSend}' durante el turno: se descarta la respuesta del bot, no se guarda ni se envía — phone=${phone} conversation_id=${conversation.id} respuesta_descartada="${assistantText.slice(0, 500).replace(/\s+/g, ' ')}"`)
+        return twimlEmpty()
     }
 
     // ── 13. Guardar respuesta del asistente ───────────────────────────────
