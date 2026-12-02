@@ -394,6 +394,30 @@ async function callClaude(
     return { text, content }
 }
 
+/**
+ * Detecta si el texto FINAL para el huésped promete que el equipo le responderá / escribirá /
+ * contactará ("te escribirán a la brevedad", "el equipo te responderá", "pasaré tu consulta al
+ * equipo"...). Es la base del guardián de "promesa de equipo sin ##DERIVAR##" (caso Alejandra,
+ * 1/dic/2026: el bot prometió que le escribirían, nadie fue avisado y la huésped esperó 5 horas).
+ *
+ * Trabaja sobre el texto sin tildes y en minúsculas. Reglas:
+ *  - palabra de equipo ("equipo" o "Karina") + verbo de promesa en futuro/“-remos” dirigido al huésped, o
+ *  - frase de traspaso ("pase tu consulta", "pasarlo al equipo", "se pondrá en contacto"), o
+ *  - promesa en plural ("te escribirán", "te contactarán"...) acompañada de "a la brevedad"/"en breve"/"pronto",
+ *    aunque no diga "equipo".
+ * No se activa con ofertas en subjuntivo ("¿quieres que el equipo te contacte?") ni con simples menciones
+ * al equipo sin promesa. La exclusión de ##DERIVAR## y de los textos fijos de derivación la hace el llamador.
+ */
+function detectaPromesaDeEquipo(text: string): boolean {
+    const t = text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    const hayEquipo = /\b(equipo|karina)\b/.test(t)
+    const promesaDirigida = /\b(te|le) (escribira|escribiran|contactara|contactaran|respondera|responderan|llamara|llamaran|avisara|avisaran|confirmara|confirmaran|contactaremos|escribiremos|responderemos|llamaremos|avisaremos)\b/.test(t)
+    const traspaso = /\bpase (tu|su|la) (consulta|solicitud|mensaje)\b|\bpas(ar|are|o|aremos)(lo|la|te)? (tu |su |la )?(consulta |solicitud |mensaje )?al equipo\b|\bse pondra(n)? en contacto\b|\bderivar(lo|la|te)? (tu |su |la )?(consulta )?al equipo\b/.test(t)
+    const promesaPlural = /\b(te|le) (escribiran|contactaran|responderan|llamaran|avisaran)\b/.test(t)
+    const urgenciaVaga = /\ba la brevedad\b|\ben breve\b|\bpronto\b/.test(t)
+    return (hayEquipo && (promesaDirigida || traspaso)) || (promesaPlural && urgenciaVaga)
+}
+
 function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'timeout' | 'error' {
     if ((e as Error)?.name === 'AbortError') return 'timeout'
     if ((e as Error)?.message === 'respuesta vacía') return 'segunda_llamada_vacia'
@@ -3071,6 +3095,18 @@ Deno.serve(async (req: Request) => {
         } else {
             assistantText = (await derivarAHumanoDeterministico('VACIO_FINAL', 'texto_vacio')).text
         }
+    }
+
+    // ── 12c-bis. Guardián de "promesa de equipo sin ##DERIVAR##" (ver instrucción 10d del prompt) ──
+    // Si el texto final le promete al huésped que el equipo le responderá, pero en este turno
+    // nadie fue avisado (sin ##DERIVAR## y la conversación no pasó a 'human'), el huésped queda
+    // esperando una respuesta que nunca se pidió. Se ejecuta la misma derivación determinística de
+    // siempre (status 'human', correo y WhatsApp a Karina) y se CONSERVA el texto del bot.
+    // No corre si el turno ya derivó: ##DERIVAR## (shouldDerive), derivaciones propias del turno
+    // y textos fijos de derivación (humanSetByThisTurn) ya dejaron la conversación en 'human'.
+    if (!shouldDerive && !humanSetByThisTurn && detectaPromesaDeEquipo(assistantText)) {
+        console.log(`[whatsapp-bot] Guardián de promesa de equipo sin ##DERIVAR## activado — phone=${phone} conversation_id=${conversation.id} texto="${assistantText.slice(0, 300).replace(/\s+/g, ' ')}"`)
+        await derivarAHumanoDeterministico('PROMESA_EQUIPO', 'promesa_equipo_sin_derivar')
     }
 
     // ── 12d. Relectura del estado justo antes de guardar y enviar ──────────
