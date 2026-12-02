@@ -31,6 +31,8 @@ const TWILIO_WEBHOOK_URL = 'https://khryuvmashcqwsuhhsdd.supabase.co/functions/v
 // que arman cada una su propio system prompt y responden sin saber de la otra.
 const CONVERSATION_LOCK_SECONDS = 45
 const CONVERSATION_LOCK_RETRY_DELAY_MS = 2000
+// Reintento único de la primera llamada a Claude ante 429 / 5xx (sobrecarga transitoria).
+const CLAUDE_FIRST_CALL_RETRY_DELAY_MS = 1500
 
 // ContentSid de la plantilla de WhatsApp 'derivacion_humano_v1' (aprobada por Meta),
 // requerida para notificar a Karina fuera de la ventana de 24h (mismo patrón que
@@ -2136,12 +2138,24 @@ Deno.serve(async (req: Request) => {
 
     let assistantText: string
     try {
-        const claudeResult = await callClaude({
+        const firstCallBody = {
             model: CLAUDE_MODEL,
             max_tokens: 1024,
             system: systemPrompt,
             messages: sanitizedMessages,
-        })
+        }
+        let claudeResult: { text: string; content: unknown }
+        try {
+            claudeResult = await callClaude(firstCallBody)
+        } catch (firstErr) {
+            // Un solo reintento, solo ante 429 o 5xx. Errores 4xx (créditos, llave, formato),
+            // de red y timeout no se reintentan: siguen directo al flujo de falla.
+            const st = firstErr instanceof ClaudeApiError ? firstErr.status : 0
+            if (st !== 429 && !(st >= 500 && st <= 599)) throw firstErr
+            console.warn(`[whatsapp-bot] Claude HTTP ${st} en la primera llamada, reintento único en ${CLAUDE_FIRST_CALL_RETRY_DELAY_MS} ms — conversation_id=${conversation.id}`)
+            await new Promise(resolve => setTimeout(resolve, CLAUDE_FIRST_CALL_RETRY_DELAY_MS))
+            claudeResult = await callClaude(firstCallBody)
+        }
         console.log('Claude response:', JSON.stringify(claudeResult.content))
         assistantText = claudeResult.text
     } catch (claudeErr) {
