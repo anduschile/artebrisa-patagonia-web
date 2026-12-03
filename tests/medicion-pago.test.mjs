@@ -83,6 +83,18 @@ test('registrarIntento: un fallo del insert no lanza error', async () => {
     } finally { console.error = origErr }
 })
 
+test('registrarIntento: un insert que nunca resuelve termina por el tope y avisa', async () => {
+    const mensajes = []
+    const origErr = console.error; console.error = (...a) => mensajes.push(a.join(' '))
+    try {
+        const colgado = { from: () => ({ insert: () => new Promise(() => {}) }) }
+        const t0 = Date.now()
+        await registrarIntento(colgado, { reservation_id: 'x' }, 50)
+        assert.ok(Date.now() - t0 < 1000, 'debe terminar rápido gracias al tope')
+        assert.ok(mensajes.some(m => m.includes('[ATTEMPT-LOG] timeout al registrar el intento')))
+    } finally { console.error = origErr }
+})
+
 test('analytics: las funciones de pago no lanzan con el analítico inactivo', async () => {
     const saved = process.env.VITE_GA4_ID
     delete process.env.VITE_GA4_ID

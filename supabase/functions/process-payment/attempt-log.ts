@@ -77,12 +77,35 @@ export function armarFilaIntento(e: EntradaIntento) {
   }
 }
 
-/** Inserta la fila; si algo falla solo se loguea y la petición de pago sigue igual. */
-export async function registrarIntento(supabase: any, entrada: EntradaIntento): Promise<void> {
+export const TOPE_REGISTRO_MS = 3000
+
+/**
+ * Inserta la fila; si algo falla o tarda más de `topeMs` solo se loguea y la
+ * petición de pago sigue igual.
+ */
+export async function registrarIntento(
+  supabase: any,
+  entrada: EntradaIntento,
+  topeMs: number = TOPE_REGISTRO_MS,
+): Promise<void> {
+  let temporizador: ReturnType<typeof setTimeout> | undefined
   try {
-    const { error } = await supabase.from('core_payment_attempts').insert(armarFilaIntento(entrada))
-    if (error) console.error('[ATTEMPT-LOG] No se pudo registrar el intento:', error?.message ?? error)
+    const insertar = (async () => {
+      const { error } = await supabase.from('core_payment_attempts').insert(armarFilaIntento(entrada))
+      if (error) console.error('[ATTEMPT-LOG] No se pudo registrar el intento:', error?.message ?? error)
+    })()
+    // Si vence el tope, el insert pendiente se abandona; su rechazo tardío se ignora.
+    insertar.catch(() => {})
+    const vencido = new Promise<void>((resolve) => {
+      temporizador = setTimeout(() => {
+        console.error('[ATTEMPT-LOG] timeout al registrar el intento')
+        resolve()
+      }, topeMs)
+    })
+    await Promise.race([insertar, vencido])
   } catch (e) {
     console.error('[ATTEMPT-LOG] Error inesperado al registrar el intento:', e)
+  } finally {
+    if (temporizador !== undefined) clearTimeout(temporizador)
   }
 }
