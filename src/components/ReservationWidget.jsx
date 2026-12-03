@@ -11,7 +11,10 @@ import { WHATSAPP_NUMBER } from '../config/contact'
 import { UsdEstimate } from './PriceTag'
 import { assertWritable } from '../lib/previewGuard'
 import { loadMercadoPago } from '../lib/loadMercadoPago'
-import { trackBeginCheckout, trackPurchaseOnce, trackWhatsappClick, trackCheckAvailability } from '../lib/analytics'
+import {
+    trackBeginCheckout, trackPurchaseOnce, trackWhatsappClick, trackCheckAvailability,
+    trackPaymentFormReady, trackPaymentFormError, trackPaymentFormTimeout, trackPaymentAttempt, trackPaymentResult,
+} from '../lib/analytics'
 import { useLang } from '../i18n/LangContext'
 
 // ─── helpers ────────────────────────────────────────────────
@@ -119,9 +122,15 @@ function CardPaymentForm({
     useEffect(() => {
         if (!priceFirstNight) return
 
-        initializeBrick()
+        let readyTimer = null
+        initializeBrick({
+            // Si el formulario no queda listo en 12 s, se mide una sola vez.
+            startTimer: () => { readyTimer = setTimeout(() => { readyTimer = null; trackPaymentFormTimeout() }, 12000) },
+            stopTimer: () => { if (readyTimer) { clearTimeout(readyTimer); readyTimer = null } },
+        })
 
         return () => {
+            if (readyTimer) { clearTimeout(readyTimer); readyTimer = null }
             if (window.cardPaymentBrickController) {
                 try {
                     window.cardPaymentBrickController.unmount()
@@ -132,14 +141,17 @@ function CardPaymentForm({
         }
     }, [priceFirstNight])
 
-    async function initializeBrick() {
+    async function initializeBrick({ startTimer, stopTimer }) {
+        const startedAt = performance.now()
         try {
             const mpPublicKey = import.meta.env.VITE_MP_PUBLIC_KEY
             if (!mpPublicKey) {
+                trackPaymentFormError({ code: 'missing_public_key' })
                 onError(t('booking.errors.mpUnavailable'))
                 return
             }
 
+            startTimer()
             await loadMercadoPago()
             window.mp = new window.MercadoPago(mpPublicKey, { locale: MP_LOCALES[lang] || 'es-CL' })
 
@@ -153,16 +165,31 @@ function CardPaymentForm({
                     }
                 },
                 callbacks: {
-                    onReady: () => {},
+                    onReady: () => {
+                        stopTimer()
+                        trackPaymentFormReady({ ms: performance.now() - startedAt })
+                    },
                     onError: (error) => {
                         console.error('Brick error:', error)
+                        trackPaymentFormError({ code: error?.type || error?.cause || 'unknown', message: error?.message })
                     },
                     onSubmit: async (cardFormData) => {
                         setProcessing(true)
+                        let resultadoReportado = false // evita reportar payment_result dos veces en este intento
                         try {
                             assertWritable() // vista previa: nunca llegar a process-payment
                             const supabaseUrl = import.meta.env.VITE_SUPABASE_URL
                             const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY
+
+                            trackPaymentAttempt({
+                                payment_method_id: cardFormData.payment_method_id,
+                                identification_type: cardFormData.payer?.identification?.type || null,
+                            })
+                            // Datos de contexto para diagnóstico; un fallo aquí nunca afecta el envío.
+                            let clientLang = null
+                            let clientTz = null
+                            try { clientLang = navigator.language || null } catch (e) { /* noop */ }
+                            try { clientTz = Intl.DateTimeFormat().resolvedOptions().timeZone || null } catch (e) { /* noop */ }
 
                             const res = await fetch(`${supabaseUrl}/functions/v1/process-payment`, {
                                 method: 'POST',
@@ -178,11 +205,15 @@ function CardPaymentForm({
                                     installments: cardFormData.installments,
                                     payer_email: guest.email,
                                     identification_type: cardFormData.payer?.identification?.type || null,
-                                    identification_number: cardFormData.payer?.identification?.number || null
+                                    identification_number: cardFormData.payer?.identification?.number || null,
+                                    client_lang: clientLang,
+                                    client_tz: clientTz
                                 })
                             })
 
                             if (!res.ok) {
+                                resultadoReportado = true
+                                trackPaymentResult({ result: 'http_error', http_status: res.status })
                                 const errData = await res.json()
                                 onError(t('booking.errors.paymentServer', { message: errData.error || t('booking.errors.paymentUnknown') }))
                                 setProcessing(false)
@@ -190,8 +221,11 @@ function CardPaymentForm({
                             }
 
                             const result = await res.json()
+                            resultadoReportado = true
+                            trackPaymentResult({ result: result.status })
                             onPaymentResult(result.status)
                         } catch (e) {
+                            if (!resultadoReportado) trackPaymentResult({ result: 'exception' })
                             onError(t('booking.errors.paymentProcess', { message: e.message }))
                             setProcessing(false)
                         }
@@ -202,6 +236,8 @@ function CardPaymentForm({
             window.cardPaymentBrickController = brickController
         } catch (e) {
             console.error('Error initializing Brick:', e)
+            stopTimer()
+            trackPaymentFormError({ code: 'init_exception', message: e?.message })
             onError(t('booking.errors.paymentInit', { message: e.message }))
         }
     }

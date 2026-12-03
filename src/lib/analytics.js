@@ -251,3 +251,29 @@ export function trackCheckAvailability({ unitId, unitName, guests, nights, avail
     if (resultCount != null) params.result_count = resultCount
     track('check_availability', params)
 }
+
+// ─── Medición del recorrido de pago (sin datos personales ni de tarjeta) ────
+export function trackPaymentFormReady({ ms } = {}) {
+    track('payment_form_ready', { ms: Number.isFinite(ms) ? Math.round(ms) : undefined })
+}
+
+export function trackPaymentFormError({ code, message } = {}) {
+    track('payment_form_error', {
+        code: code != null ? String(code).slice(0, 100) : 'unknown',
+        message: message != null ? String(message).slice(0, 100) : undefined,
+    })
+}
+
+/** El formulario de tarjeta no estuvo listo en 12 segundos. */
+export function trackPaymentFormTimeout() {
+    track('payment_form_timeout', {})
+}
+
+export function trackPaymentAttempt({ payment_method_id, identification_type } = {}) {
+    track('payment_attempt', { payment_method_id, identification_type })
+}
+
+/** result: approved, pending, rejected, unknown, http_error o exception. */
+export function trackPaymentResult({ result, http_status } = {}) {
+    track('payment_result', { result, http_status })
+}
