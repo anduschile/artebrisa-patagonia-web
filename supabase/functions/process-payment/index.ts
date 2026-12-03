@@ -461,15 +461,6 @@ Deno.serve(async (req: Request) => {
 
   const paidAmount = responseData.transaction_amount
 
-  await intento({
-    mp_http_status: statusCode,
-    mp_status: mpStatus,
-    mp_status_detail: responseData.status_detail,
-    mp_payment_id: paymentId,
-    payment_type_id: responseData.payment_type_id,
-    amount: quotedTotal,
-  })
-
   // ── 6. Map Mercado Pago status to our database schema ──────────────────
   let dbStatus: string
   let paymentStatus: string
@@ -537,6 +528,16 @@ Deno.serve(async (req: Request) => {
   }
 
   console.log(`[PROCESS-PAYMENT] Pago procesado: reservation_id=${reservation_id}, payment_id=${paymentId}, status=${mpStatus}`)
+
+  // Registro del intento al final: nunca antes de confirmar la reserva en la base.
+  await intento({
+    mp_http_status: statusCode,
+    mp_status: mpStatus,
+    mp_status_detail: responseData.status_detail,
+    mp_payment_id: paymentId,
+    payment_type_id: responseData.payment_type_id,
+    amount: quotedTotal,
+  })
 
   return jsonOk({
     status: mpStatus === 'approved' ? 'approved' : mpStatus === 'in_process' || mpStatus === 'pending' ? 'pending' : mpStatus === 'rejected' ? 'rejected' : 'unknown',
