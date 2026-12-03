@@ -15,6 +15,7 @@
 // ──────────────────────────────────────────────────────────────────────────
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { registrarIntento, sanearCampoCliente, normalizarPais } from './attempt-log.ts'
 
 const MP_API_ENDPOINT = 'https://api.mercadopago.com/v1/payments'
 
@@ -224,6 +225,8 @@ Deno.serve(async (req: Request) => {
   let payer_email: string
   let identification_type: string | null
   let identification_number: string | null
+  let client_lang: string | null = null
+  let client_tz: string | null = null
 
   try {
     const body = await req.json()
@@ -235,6 +238,9 @@ Deno.serve(async (req: Request) => {
     payer_email = body.payer_email?.trim()
     identification_type = body.identification_type?.trim() || null
     identification_number = body.identification_number?.trim() || null
+    // Medición opcional: si faltan, la petición funciona igual que siempre.
+    client_lang = sanearCampoCliente(body.client_lang, 20)
+    client_tz = sanearCampoCliente(body.client_tz, 60)
 
     if (!reservation_id || !token || !payment_method_id || !payer_email) {
       return jsonError('Missing required fields: reservation_id, token, payment_method_id, payer_email', 400)
@@ -254,6 +260,21 @@ Deno.serve(async (req: Request) => {
     { auth: { persistSession: false } },
   )
 
+  // Registro del intento (mejor esfuerzo): nunca cambia la respuesta ni la demora si falla.
+  // Sin PII: del documento solo va el tipo; la IP no se guarda, solo el país de cf-ipcountry.
+  const ipCountry = normalizarPais(req.headers.get('cf-ipcountry'))
+  const intento = (extra: Record<string, unknown>) =>
+    registrarIntento(supabase, {
+      reservation_id,
+      payment_method_id,
+      installments,
+      identification_type,
+      client_lang,
+      client_tz,
+      ip_country: ipCountry,
+      ...extra,
+    })
+
   // ── 1. Fetch reservation and verify status ──────────────────────────────
   const { data: reservation, error: fetchErr } = await supabase
     .from('core_reservations')
@@ -263,10 +284,12 @@ Deno.serve(async (req: Request) => {
 
   if (fetchErr || !reservation) {
     console.error('Reservation not found:', reservation_id, fetchErr)
+    await intento({ error_code: 'reservation_not_found' })
     return jsonError('Reservation not found', 404)
   }
 
   if (reservation.status !== 'inquiry') {
+    await intento({ error_code: 'reservation_status_conflict', error_message: `Estado actual: ${reservation.status}` })
     return jsonError(
       `Cannot create payment for reservation in status '${reservation.status}'. Must be 'inquiry'.`,
       409,
@@ -303,6 +326,7 @@ Deno.serve(async (req: Request) => {
 
         if (unitErr || !unit) {
           console.error('Unit not found:', reservation.unit_id, unitErr)
+          await intento({ error_code: 'amount_unavailable', error_message: 'Unit not found' })
           return jsonError('Unit not found', 404)
         }
 
@@ -310,10 +334,12 @@ Deno.serve(async (req: Request) => {
       }
 
       if (quotedTotal <= 0) {
+        await intento({ error_code: 'amount_unavailable', error_message: 'Unable to determine payment amount' })
         return jsonError('Unable to determine payment amount', 400)
       }
     } catch (e) {
       console.error('Error fetching price:', e)
+      await intento({ error_code: 'amount_unavailable', error_message: 'Error calculating payment amount' })
       return jsonError('Error calculating payment amount', 500)
     }
   }
@@ -384,6 +410,7 @@ Deno.serve(async (req: Request) => {
     })
   } catch (e) {
     console.error('Network error calling Mercado Pago:', e)
+    await intento({ error_code: 'mp_network', amount: quotedTotal })
     return jsonError('Failed to connect to payment provider', 502)
   }
 
@@ -402,6 +429,7 @@ Deno.serve(async (req: Request) => {
     responseData = JSON.parse(rawBodyText)
   } catch (e) {
     console.error('Mercado Pago response parse error (status=' + statusCode + '):', e)
+    await intento({ error_code: 'mp_parse', mp_http_status: statusCode, amount: quotedTotal })
     return jsonError('Invalid response from payment provider', 502)
   }
 
@@ -411,6 +439,13 @@ Deno.serve(async (req: Request) => {
       error: responseData?.error,
       cause: Array.isArray(responseData?.cause) ? responseData.cause.map((c: any) => ({ code: c?.code, description: c?.description })) : undefined,
     }))
+    const primeraCausa = Array.isArray(responseData?.cause) ? responseData.cause[0] : null
+    await intento({
+      mp_http_status: statusCode,
+      amount: quotedTotal,
+      error_code: primeraCausa?.code != null ? String(primeraCausa.code) : null,
+      error_message: primeraCausa?.description || responseData?.message || null,
+    })
     const detail = responseData?.message || responseData?.cause?.[0]?.description || 'Unknown error'
     return jsonError(`Payment provider error: ${detail}`, 502)
   }
@@ -420,10 +455,20 @@ Deno.serve(async (req: Request) => {
 
   if (!paymentId || !mpStatus) {
     console.error('Mercado Pago response missing id or status; campos recibidos:', Object.keys(responseData ?? {}).join(','))
+    await intento({ error_code: 'mp_missing_fields', mp_http_status: statusCode, amount: quotedTotal })
     return jsonError('Invalid payment provider response', 502)
   }
 
   const paidAmount = responseData.transaction_amount
+
+  await intento({
+    mp_http_status: statusCode,
+    mp_status: mpStatus,
+    mp_status_detail: responseData.status_detail,
+    mp_payment_id: paymentId,
+    payment_type_id: responseData.payment_type_id,
+    amount: quotedTotal,
+  })
 
   // ── 6. Map Mercado Pago status to our database schema ──────────────────
   let dbStatus: string
