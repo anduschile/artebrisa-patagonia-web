@@ -175,6 +175,7 @@ function CardPaymentForm({
                     },
                     onSubmit: async (cardFormData) => {
                         setProcessing(true)
+                        let resultadoReportado = false // evita reportar payment_result dos veces en este intento
                         try {
                             assertWritable() // vista previa: nunca llegar a process-payment
                             const supabaseUrl = import.meta.env.VITE_SUPABASE_URL
@@ -211,6 +212,7 @@ function CardPaymentForm({
                             })
 
                             if (!res.ok) {
+                                resultadoReportado = true
                                 trackPaymentResult({ result: 'http_error', http_status: res.status })
                                 const errData = await res.json()
                                 onError(t('booking.errors.paymentServer', { message: errData.error || t('booking.errors.paymentUnknown') }))
@@ -219,10 +221,11 @@ function CardPaymentForm({
                             }
 
                             const result = await res.json()
+                            resultadoReportado = true
                             trackPaymentResult({ result: result.status })
                             onPaymentResult(result.status)
                         } catch (e) {
-                            trackPaymentResult({ result: 'exception' })
+                            if (!resultadoReportado) trackPaymentResult({ result: 'exception' })
                             onError(t('booking.errors.paymentProcess', { message: e.message }))
                             setProcessing(false)
                         }
