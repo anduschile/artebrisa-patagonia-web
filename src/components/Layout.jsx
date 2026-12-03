@@ -24,7 +24,7 @@ function DeferredChat() {
         const id = setTimeout(go, 1500)
         return () => clearTimeout(id)
     }, [])
-    return ready ? <Suspense fallback={null}><DeferredChat /></Suspense> : null
+    return ready ? <Suspense fallback={null}><ChatWidget /></Suspense> : null
 }
 
 export default function Layout() {
