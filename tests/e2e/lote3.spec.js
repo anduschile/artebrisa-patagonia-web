@@ -452,3 +452,26 @@ test.describe('Lote 3 · respuestas de disponibilidad obsoletas', () => {
         await expect(paso2(page)).toHaveCount(0)
     })
 })
+
+test.describe('Lote 3 · generación de consulta y envío único', () => {
+    test('A → B → A: la respuesta de la primera consulta se descarta aunque las fechas vuelvan a ser las mismas', async ({ page }) => {
+        let primera = true
+        await page.route('**/rest/v1/core_reservations*', async route => {
+            if (primera) { primera = false; await new Promise(r => setTimeout(r, 1500)) }
+            await route.fallback()
+        })
+        await page.goto('/unidad/cab-lupino')
+        const dates = formFicha(page).locator('input[type="date"]')
+        await dates.nth(0).fill(checkIn)
+        await dates.nth(1).fill(checkOut)                   // rango A
+        await expect(totalFicha(page)).toContainText(clp(270000))
+        await verificar(page).click()                       // consulta pendiente de A
+        await dates.nth(1).fill(sumar(checkOut, 2))         // B
+        await dates.nth(1).fill(checkOut)                   // vuelve a A: misma clave, otra generación
+        await page.waitForTimeout(1900)                     // llega la respuesta (libre) de la primera consulta
+        await expect(paso2(page)).toHaveCount(0)            // no avanza con una respuesta que no es de la consulta vigente
+        await expect(verificar(page)).toBeEnabled()
+        await verificar(page).click()                       // consulta nueva y vigente
+        await expect(paso2(page)).toBeVisible()
+    })
+})

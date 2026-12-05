@@ -77,3 +77,9 @@ Hallazgos de la revisión y su solución (misma rama; sin tocar Edge Functions, 
 3. **Respuestas obsoletas de disponibilidad.** Clave vigente (`unidad|entrada|salida|adultos|niños`) en una referencia: la consulta automática de llegada y `handleCheckAvailability` descartan toda respuesta (conflicto, error, avance, `loading`) cuya clave ya no coincide; `handleSubmit` además aborta antes de crear la reserva si cambió la estadía. Un cambio de fechas o personas limpia avisos previos.
 
 Pruebas: 8 unitarias (`tests/cotizacion.test.mjs`) y 11 casos E2E × 2 proyectos (`tests/e2e/lote3.spec.js`: base cero/ausente/negativa/parcial, cuatro idiomas, aceptación con cambio de fechas, regreso y segunda modificación, tres escenarios de respuesta retrasada y cambio de personas). Con el `ReservationWidget` anterior fallan 10 de 11 en escritorio (queda solo el control de camino feliz); con el nuevo pasan. Todas con la red aislada del Lote 1 (`net.writes` vacío).
+
+### Segunda revisión (generación de consulta y envío único)
+
+- **Generación incremental** (`generacionRef`): cada cambio de fechas/personas y cada consulta de disponibilidad incrementa un contador; una respuesta solo vale si su número sigue siendo el vigente. Así se descarta aunque el visitante vaya de A a B y vuelva a A (misma clave, otra generación). Prueba E2E «A → B → A».
+- **Envío único**: `enviandoRef` (síncrono) impide un segundo `handleSubmit` mientras hay uno en curso (doble clic, Enter, `requestSubmit`) y el botón «Volver» del paso 2 queda deshabilitado durante el envío; se libera en `finally`.
+- **Prueba del envío** (`tests/e2e/envio-unico.spec.js`): requiere una compilación sin `VITE_READ_ONLY` (si no, el envío falla al instante); por eso el proyecto Playwright `envio-aislado` usa su propia build en `dist-envio/` (ignorada por git) y puerto 4174. Sigue aislada: las llamadas del envío se retienen en el navegador y la red bloquea toda escritura; solo local/CI, no contra sitios desplegados.

@@ -482,8 +482,13 @@ export default function ReservationWidget({ unit }) {
     const claveDisp = `${unit.id}|${checkIn}|${checkOut}|${Number(adults)}|${Number(children)}`
     const claveDispRef = useRef(claveDisp)
     claveDispRef.current = claveDisp
+    // Generación incremental: cada consulta toma un número y solo vale mientras siga siendo el vigente. Así una
+    // respuesta vieja se descarta aunque el visitante vuelva a las mismas fechas (A → B → A tiene la misma clave).
+    const generacionRef = useRef(0)
+    const enviandoRef = useRef(false) // envío de la solicitud en curso (síncrono: cubre doble clic y Enter repetido)
     useEffect(() => {
         // Cualquier cambio de fechas o personas invalida avisos y consultas de disponibilidad anteriores.
+        generacionRef.current += 1
         setConflictMsg(null)
         if (step === 1) setLoading(false)
     }, [claveDisp])
@@ -500,7 +505,8 @@ export default function ReservationWidget({ unit }) {
             return
         }
         const clave = claveDispRef.current
-        const vigenteAun = () => vigente && claveDispRef.current === clave // fechas y personas siguen siendo las consultadas
+        const gen = generacionRef.current
+        const vigenteAun = () => vigente && claveDispRef.current === clave && generacionRef.current === gen
         getConflicts({ unit_id: unit.id, check_in: prefillOk.checkIn, check_out: prefillOk.checkOut })
             .then(c => { if (vigenteAun() && c.length > 0) setConflictMsg(t('booking.errors.unavailable')) })
             .catch(e => { if (vigenteAun()) setError(t('booking.errors.availability', { message: e.message })) })
@@ -541,10 +547,13 @@ export default function ReservationWidget({ unit }) {
         setConflictMsg(null)
         setLoading(true)
         const clave = claveDispRef.current
+        const gen = ++generacionRef.current
+        const vigenteAun = () => claveDispRef.current === clave && generacionRef.current === gen
         try {
             const conflicts = await getConflicts({ unit_id: unit.id, check_in: checkIn, check_out: checkOut })
-            // Si mientras tanto cambiaron fechas o personas, esta respuesta es de otro rango: se descarta.
-            if (claveDispRef.current !== clave) return
+            // Si mientras tanto cambiaron fechas o personas (aunque hayan vuelto a las mismas) o hay una consulta más
+            // nueva, esta respuesta es obsoleta: se descarta.
+            if (!vigenteAun()) return
             trackCheckAvailability({
                 unitId: unit.id,
                 unitName: unit.name,
@@ -559,14 +568,15 @@ export default function ReservationWidget({ unit }) {
                 setStep(2)
             }
         } catch (e) {
-            if (claveDispRef.current === clave) setError(t('booking.errors.availability', { message: e.message }))
+            if (vigenteAun()) setError(t('booking.errors.availability', { message: e.message }))
         } finally {
-            if (claveDispRef.current === clave) setLoading(false)
+            if (vigenteAun()) setLoading(false)
         }
     }
 
     async function handleSubmit(e) {
         e.preventDefault()
+        if (enviandoRef.current) return // ya hay un envío en curso desde este formulario
         if (!unit?.id) { setError(t('booking.errors.noUnit')); return }
         if (!validarHuespedes({ adults, children, capacidad: capacidadUnidad(unit) }).ok) { setStep(1); setError(validateDates() || t('booking.errors.guestsInvalid')); return }
         if (quote.loading || quote.error) { setStep(1); setError(t(quote.error ? 'booking.errors.quoteError' : 'booking.errors.quoteLoading')); return }
@@ -587,6 +597,7 @@ export default function ReservationWidget({ unit }) {
         }
         setFieldErrors({ phone: null, email: null })
         setError(null)
+        enviandoRef.current = true
         setLoading(true)
         const claveEnvio = claveDispRef.current
         const montoEnvio = quote.total
@@ -637,6 +648,7 @@ export default function ReservationWidget({ unit }) {
         } catch (e) {
             setError(t('booking.errors.createReservation', { message: e.message }))
         } finally {
+            enviandoRef.current = false
             setLoading(false)
         }
     }
@@ -902,8 +914,9 @@ export default function ReservationWidget({ unit }) {
                     <div className="flex gap-2">
                         <button
                             type="button"
-                            onClick={() => { setStep(1); setError(null) }}
-                            className="px-4 py-2.5 border border-slate-300 text-slate-600 text-sm font-semibold rounded-xl hover:bg-slate-50 transition-colors"
+                            onClick={() => { if (enviandoRef.current) return; setStep(1); setError(null) }}
+                            disabled={loading}
+                            className="px-4 py-2.5 disabled:opacity-50 border border-slate-300 text-slate-600 text-sm font-semibold rounded-xl hover:bg-slate-50 transition-colors"
                         >
                             {t('booking.back')}
                         </button>
