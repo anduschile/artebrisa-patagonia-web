@@ -7,7 +7,9 @@ import { defineConfig, devices } from '@playwright/test'
 
 const REMOTE = process.env.BASE_URL
 const PORT = Number(process.env.E2E_PORT || 4173)
+const PORT_ENVIO = Number(process.env.E2E_PORT_ENVIO || 4174)
 const baseURL = REMOTE || `http://127.0.0.1:${PORT}`
+const ENVIO = /envio-unico\.spec\.js/
 
 export default defineConfig({
     testDir: './tests/e2e',
@@ -30,10 +32,13 @@ export default defineConfig({
         serviceWorkers: 'block',
     },
     projects: [
-        { name: 'escritorio', use: { ...devices['Desktop Chrome'] } },
-        { name: 'movil', use: { ...devices['Pixel 7'] } },
+        { name: 'escritorio', testIgnore: ENVIO, use: { ...devices['Desktop Chrome'] } },
+        { name: 'movil', testIgnore: ENVIO, use: { ...devices['Pixel 7'] } },
+        // Solo local/CI (no contra un sitio desplegado): compilación sin la guardia de solo lectura para poder
+        // probar el envío en curso; la red sigue aislada y las llamadas del envío se retienen.
+        ...(REMOTE ? [] : [{ name: 'envio-aislado', testMatch: ENVIO, use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${PORT_ENVIO}` } }]),
     ],
-    webServer: REMOTE ? undefined : {
+    webServer: REMOTE ? undefined : [{
         // Variables ficticias: el build nunca conoce credenciales reales ni IDs de analítica.
         command: `npm run build && npx vite preview --host 127.0.0.1 --port ${PORT} --strictPort`,
         url: baseURL,
@@ -47,5 +52,17 @@ export default defineConfig({
             VITE_GADS_ID: '',
             VITE_MP_PUBLIC_KEY: '',
         },
-    },
+    }, {
+        command: `npx vite build --outDir dist-envio && npx vite preview --outDir dist-envio --host 127.0.0.1 --port ${PORT_ENVIO} --strictPort`,
+        url: `http://127.0.0.1:${PORT_ENVIO}`,
+        reuseExistingServer: !process.env.CI && !process.env.E2E_NO_REUSE,
+        timeout: 180_000,
+        env: {
+            VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',
+            VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
+            VITE_GA4_ID: '',
+            VITE_GADS_ID: '',
+            VITE_MP_PUBLIC_KEY: '',
+        },
+    }],
 })

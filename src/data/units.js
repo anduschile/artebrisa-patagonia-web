@@ -1,5 +1,7 @@
 import { supabase } from '../lib/supabaseClient'
 import { buscarUnidades } from './busqueda'
+import { leerTarifas, cotizarUnidades as cotizarConCliente } from './cotizacion'
+import { sumarDias } from '../lib/fechaLocal'
 
 /**
  * Obtiene unidades activas filtradas por tipo desde core_units.
@@ -108,29 +110,23 @@ export async function getDailyRateOverride(unitId, date) {
 
 /**
  * Obtiene tarifas override para una unidad en un rango de fechas.
+ * Una lectura fallida o incompleta LANZA TarifasError (antes devolvía {} y la cotización caía en silencio a la tarifa base).
  * @param {string} unitId
  * @param {string} startDate 'YYYY-MM-DD'
  * @param {string} endDate 'YYYY-MM-DD' (última noche inclusive)
- * @returns {Promise<Object>} Map de { date: price }
+ * @returns {Promise<Object>} Map de { date: price } ({} = sin tarifas especiales)
  */
-export async function getDailyRatesForRange(unitId, startDate, endDate) {
-    const { data, error } = await supabase
-        .from('core_unit_daily_rates')
-        .select('date, price')
-        .eq('unit_id', unitId)
-        .gte('date', startDate)
-        .lte('date', endDate)
+export async function getDailyRatesForRange(unitId, startDate, endDate, client = supabase) {
+    const tarifas = await leerTarifas(client, { unitIds: [unitId], check_in: startDate, check_out: sumarDias(endDate, 1) })
+    return tarifas.get(unitId)
+}
 
-    if (error) {
-        console.error('Error fetching rates for range:', error)
-        return {}
-    }
-
-    const ratesMap = {}
-    data?.forEach(r => {
-        ratesMap[r.date] = r.price
-    })
-    return ratesMap
+/**
+ * Cotiza varias unidades para unas fechas con una sola lectura de tarifas (ver src/data/cotizacion.js).
+ * @returns {Promise<Map<string, {total:number, nights:number, avg:number, perNight:number[]}|null>>}
+ */
+export function cotizarUnidades(units, params, client = supabase) {
+    return cotizarConCliente(client, units, params)
 }
 
 /**

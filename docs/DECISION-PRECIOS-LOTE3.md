@@ -1,6 +1,6 @@
 # Decisión comercial definitiva: precios mostrados (para el Lote 3)
 
-**Fecha:** 5 de diciembre de 2026 · **Estado:** decidida, **no implementada**. Este documento solo registra el requisito.
+**Fecha:** 5 de diciembre de 2026 · **Estado:** decidida; implementada en la rama `feat/lote3-precios-continuidad` (ver `docs/LOTE3-PRECIOS-CONTINUIDAD.md`), pendiente de revisión y fusión.
 **Reemplaza** cualquier instrucción anterior sobre mostrar una tarifa máxima o conservadora.
 
 ## Regla
