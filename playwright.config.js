@@ -37,7 +37,7 @@ export default defineConfig({
         // Variables ficticias: el build nunca conoce credenciales reales ni IDs de analítica.
         command: `npm run build && npx vite preview --host 127.0.0.1 --port ${PORT} --strictPort`,
         url: baseURL,
-        reuseExistingServer: !process.env.CI,
+        reuseExistingServer: !process.env.CI && !process.env.E2E_NO_REUSE,
         timeout: 180_000,
         env: {
             VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',

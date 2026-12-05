@@ -32,6 +32,42 @@ function filterRows(rows, params) {
 }
 
 /**
+ * Decide qué hacer con una petición del navegador. Función pura (probada en tests/e2e-network.test.mjs).
+ * Regla de oro: el MÉTODO se evalúa antes que el destino, así que ni siquiera el propio origen del
+ * sitio puede recibir una escritura. Solo se permite:
+ *  - GET/HEAD al mismo origen del sitio (archivos públicos del frontend), salvo rutas de backend;
+ *  - lecturas REST de Supabase, que se responden con datos ficticios (nunca llegan a la red).
+ * @returns {{ accion: 'continuar'|'analitica'|'escritura'|'externo'|'supabase-lectura'|'supabase-opciones' }}
+ */
+export function clasificar({ url: rawUrl, method, origin }) {
+    const url = new URL(rawUrl)
+    if (url.protocol === 'data:' || url.protocol === 'blob:') return { accion: 'continuar' }
+
+    const lectura = method === 'GET' || method === 'HEAD'
+    const backend = /^\/(functions|auth|storage|rest)\/v1\//.test(url.pathname)
+
+    // Edge Functions, autenticación y almacenamiento: nunca, con cualquier método y en cualquier host.
+    if (/^\/(functions|auth|storage)\/v1\//.test(url.pathname)) return { accion: 'escritura' }
+
+    if (url.origin === origin) {
+        // Mismo origen: solo lecturas de recursos públicos; cualquier otro método se bloquea.
+        if (!lectura) return { accion: 'escritura' }
+        return backend ? { accion: 'escritura' } : { accion: 'continuar' }
+    }
+
+    // Dominios ajenos de analítica y pagos (el archivo propio loadMercadoPago-*.js es solo una lectura local).
+    if (ANALYTICS.test(rawUrl)) return { accion: 'analitica' }
+    if (PAYMENTS.test(rawUrl)) return { accion: 'escritura' }
+
+    if (url.pathname.startsWith('/rest/v1/')) {
+        if (method === 'OPTIONS') return { accion: 'supabase-opciones' }
+        if (!lectura) return { accion: 'escritura' }
+        return { accion: 'supabase-lectura' }
+    }
+    return { accion: 'externo' }
+}
+
+/**
  * @param {import('@playwright/test').Page} page
  * @param {string} baseURL
  * @param {{ reservations?: any[], ratesFail?: boolean }} [opts]
@@ -52,47 +88,37 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
         const req = route.request()
         const url = new URL(req.url())
         const method = req.method()
+        const decision = clasificar({ url: req.url(), method, origin })
 
-        if (url.protocol === 'data:' || url.protocol === 'blob:') return route.continue()
-        if (url.origin === origin || url.hostname === '127.0.0.1' || url.hostname === 'localhost') return route.continue()
-
-        if (ANALYTICS.test(req.url())) {
-            state.analytics.push(`${method} ${url.hostname}${url.pathname}`)
-            return route.abort('blockedbyclient')
-        }
-        if (PAYMENTS.test(req.url())) {
-            state.writes.push(`${method} ${url.hostname}${url.pathname}`)
-            return route.abort('blockedbyclient')
-        }
-
-        if (url.pathname.startsWith('/functions/v1/') || url.pathname.startsWith('/auth/v1/') || url.pathname.startsWith('/storage/v1/')) {
-            state.writes.push(`${method} ${url.pathname}`)
-            return route.abort('blockedbyclient')
-        }
-
-        if (url.pathname.startsWith('/rest/v1/')) {
-            if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS })
-            if (method !== 'GET' && method !== 'HEAD') {
-                state.writes.push(`${method} ${url.pathname}`)
+        switch (decision.accion) {
+            case 'continuar':
+                return route.continue()
+            case 'analitica':
+                state.analytics.push(`${method} ${url.hostname}${url.pathname}`)
                 return route.abort('blockedbyclient')
+            case 'escritura':
+                state.writes.push(`${method} ${url.hostname}${url.pathname}`)
+                return route.abort('blockedbyclient')
+            case 'externo':
+                state.external.push(`${method} ${url.hostname}`)
+                return route.abort('blockedbyclient')
+            case 'supabase-opciones':
+                return route.fulfill({ status: 204, headers: CORS })
+            case 'supabase-lectura': {
+                const table = url.pathname.replace('/rest/v1/', '')
+                let rows = []
+                if (table === 'core_units') rows = filterRows(UNITS, url.searchParams)
+                else if (table === 'core_reservations') rows = filterRows(state.reservations, url.searchParams)
+                // core_unit_daily_rates y demás: sin filas → tarifa base
+                const wantsObject = (req.headers()['accept'] || '').includes('vnd.pgrst.object')
+                if (wantsObject) {
+                    return rows.length
+                        ? json(route, rows[0])
+                        : json(route, { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'The result contains 0 rows', hint: null }, 406)
+                }
+                return json(route, rows)
             }
-            const table = url.pathname.replace('/rest/v1/', '')
-            let rows = []
-            if (table === 'core_units') rows = filterRows(UNITS, url.searchParams)
-            else if (table === 'core_reservations') {
-                rows = filterRows(state.reservations, url.searchParams)
-            } // core_unit_daily_rates y demás: sin filas → tarifa base
-            const wantsObject = (req.headers()['accept'] || '').includes('vnd.pgrst.object')
-            if (wantsObject) {
-                return rows.length
-                    ? json(route, rows[0])
-                    : json(route, { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'The result contains 0 rows', hint: null }, 406)
-            }
-            return json(route, rows)
         }
-
-        state.external.push(`${method} ${url.hostname}`)
-        return route.abort('blockedbyclient')
     })
 
     return state
