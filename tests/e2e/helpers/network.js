@@ -31,28 +31,42 @@ function filterRows(rows, params) {
     })
 }
 
+/** Rutas de API/backend del propio origen: bloqueadas incluso con GET. */
+const RUTA_API = /^\/(api|functions|auth|storage|rest|graphql|trpc|_next|admin)(\/|$)/i
+/** Extensiones de recursos estáticos del frontend que las pruebas necesitan. */
+const ESTATICO = /\.(js|mjs|css|map|png|jpe?g|webp|avif|gif|svg|ico|woff2?|ttf|otf|webmanifest|txt|xml)$/i
+
+/** Ruta pública del frontend: página (SPA, sin extensión), index.html o recurso estático permitido; nunca API. */
+export function rutaPublica(pathname) {
+    if (RUTA_API.test(pathname)) return false
+    const ultimo = pathname.split('/').pop()
+    if (!ultimo.includes('.')) return true          // rutas de la SPA: /, /cabanas, /unidad/x, /en/trek
+    return ESTATICO.test(ultimo) || ultimo === 'index.html'
+}
+
 /**
  * Decide qué hacer con una petición del navegador. Función pura (probada en tests/e2e-network.test.mjs).
  * Regla de oro: el MÉTODO se evalúa antes que el destino, así que ni siquiera el propio origen del
  * sitio puede recibir una escritura. Solo se permite:
- *  - GET/HEAD al mismo origen del sitio (archivos públicos del frontend), salvo rutas de backend;
+ *  - GET/HEAD al mismo origen solo de rutas públicas y recursos estáticos (nunca /api/ ni backend; solo /api/fx se simula, sin llegar al servidor);
  *  - lecturas REST de Supabase, que se responden con datos ficticios (nunca llegan a la red).
- * @returns {{ accion: 'continuar'|'analitica'|'escritura'|'externo'|'supabase-lectura'|'supabase-opciones' }}
+ * @returns {{ accion: 'continuar'|'api-simulada'|'analitica'|'escritura'|'externo'|'supabase-lectura'|'supabase-opciones' }}
  */
 export function clasificar({ url: rawUrl, method, origin }) {
     const url = new URL(rawUrl)
     if (url.protocol === 'data:' || url.protocol === 'blob:') return { accion: 'continuar' }
 
     const lectura = method === 'GET' || method === 'HEAD'
-    const backend = /^\/(functions|auth|storage|rest)\/v1\//.test(url.pathname)
 
     // Edge Functions, autenticación y almacenamiento: nunca, con cualquier método y en cualquier host.
     if (/^\/(functions|auth|storage)\/v1\//.test(url.pathname)) return { accion: 'escritura' }
 
     if (url.origin === origin) {
-        // Mismo origen: solo lecturas de recursos públicos; cualquier otro método se bloquea.
+        // Mismo origen: solo GET/HEAD de rutas públicas y estáticos; cualquier otro método o ruta de API se bloquea.
         if (!lectura) return { accion: 'escritura' }
-        return backend ? { accion: 'escritura' } : { accion: 'continuar' }
+        // Única API del propio sitio que la app consulta al cargar (USD referencial): nunca llega al servidor.
+        if (url.pathname === '/api/fx') return { accion: 'api-simulada' }
+        return rutaPublica(url.pathname) ? { accion: 'continuar' } : { accion: 'escritura' }
     }
 
     // Dominios ajenos de analítica y pagos (el archivo propio loadMercadoPago-*.js es solo una lectura local).
@@ -79,6 +93,8 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
         writes: [],
         /** Eventos de analítica bloqueados (informativo). */
         analytics: [],
+        /** Rutas /api/ del propio sitio respondidas con datos ficticios (informativo). */
+        simulatedApi: [],
         /** Dominios externos bloqueados (informativo). */
         external: [],
     }
@@ -102,6 +118,10 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
             case 'externo':
                 state.external.push(`${method} ${url.hostname}`)
                 return route.abort('blockedbyclient')
+            case 'api-simulada':
+                // Respuesta ficticia 503 (como si no hubiera proveedor): el sitio muestra solo CLP. No toca el servidor.
+                state.simulatedApi.push(`${method} ${url.pathname}`)
+                return json(route, { error: 'fx_unavailable' }, 503)
             case 'supabase-opciones':
                 return route.fulfill({ status: 204, headers: CORS })
             case 'supabase-lectura': {

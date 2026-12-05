@@ -1,7 +1,7 @@
 // Pruebas del clasificador de red de las pruebas E2E (sin navegador, sin red).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { clasificar } from './e2e/helpers/network.js'
+import { clasificar, rutaPublica } from './e2e/helpers/network.js'
 
 const origin = 'https://sitio.test'
 const c = (url, method = 'GET') => clasificar({ url, method, origin }).accion
@@ -46,4 +46,21 @@ test('pagos y analítica se bloquean; otros dominios son externos', () => {
 test('archivo propio con nombre de pasarela se sirve (solo lectura); POST sigue bloqueado', () => {
     assert.equal(c('https://sitio.test/assets/loadMercadoPago-abc.js'), 'continuar')
     assert.equal(c('https://sitio.test/assets/loadMercadoPago-abc.js', 'POST'), 'escritura')
+})
+
+test('/api/fx por GET se simula (no llega al servidor); HEAD y POST se bloquean', () => {
+    assert.equal(c('https://sitio.test/api/fx'), 'api-simulada')
+        assert.equal(c('https://sitio.test/api/fx', 'POST'), 'escritura')
+    assert.equal(c('https://sitio.test/api/fx/otro'), 'escritura')
+})
+
+test('mismo origen: GET/HEAD a /api/ y otras rutas de backend se bloquean', () => {
+    for (const p of ['/api/', '/api/reservas', '/api/v1/huespedes?x=1', '/API/estado', '/graphql', '/admin/panel', '/datos.php', '/export.json', '/backup.sql'])
+        for (const m of ['GET', 'HEAD']) assert.equal(c(`https://sitio.test${p}`, m), 'escritura', `${m} ${p}`)
+})
+
+test('mismo origen: páginas de la SPA y recursos estáticos siguen permitidos', () => {
+    for (const p of ['/', '/cabanas', '/unidad/cab-lupino', '/en/trek', '/index.html', '/assets/app-abc.js', '/assets/app.css', '/assets/f.woff2', '/img/a.webp', '/favicon.ico', '/sitemap.xml'])
+        assert.equal(c(`https://sitio.test${p}`), 'continuar', p)
+    assert.equal(rutaPublica('/apiary'), true) // "apiary" no es /api/
 })

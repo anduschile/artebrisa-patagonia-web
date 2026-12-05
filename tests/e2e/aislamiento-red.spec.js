@@ -56,12 +56,14 @@ test('lecturas de backend en el propio origen y todo lo ajeno (incluso localhost
         await Promise.all([
             ignorar(fetch('/functions/v1/whatsapp-bot')),
             ignorar(fetch('/rest/v1/core_guests')),
+            ignorar(fetch('/api/reservas')),
+            ignorar(fetch('/api/', { method: 'HEAD' })),
             ignorar(fetch(ajeno + '/', { mode: 'no-cors' })),
             ignorar(fetch(ajeno + '/datos', { method: 'POST', mode: 'no-cors', body: 'x' })),
         ])
     }, { ajeno: ajeno.origin })
     expect(propio.hits).toEqual(['GET /'])
     expect(ajeno.hits).toEqual([])
-    expect(net.writes.length).toBeGreaterThanOrEqual(2)
+    expect(net.writes.length).toBeGreaterThanOrEqual(4)
     expect(net.external.length).toBe(2)
 })
