@@ -34,11 +34,13 @@ test.describe('Búsqueda general (home)', () => {
         await expect(resultados(page).getByRole('link', { name: /ver y reservar/i })).toHaveCount(0)
     })
 
-    test('sin disponibilidad por exceso de capacidad (20 personas)', async ({ page }) => {
+    test('exceso de capacidad (20 personas): mensaje específico, no "sin disponibilidad"', async ({ page }) => {
         await abrirHome(page)
         await buscar(page, { checkIn, checkOut, guests: 20 })
 
-        await expect(resultados(page).getByRole('heading', { name: 'Sin disponibilidad para esas fechas' })).toBeVisible()
+        await expect(resultados(page).getByRole('heading', { name: /más grande que nuestros alojamientos individuales/ })).toBeVisible()
+        await expect(resultados(page).getByText(/admiten hasta 4 huéspedes/)).toBeVisible()
+        await expect(resultados(page).getByRole('heading', { name: 'Sin disponibilidad para esas fechas' })).toHaveCount(0)
         await expect(resultados(page).getByRole('link', { name: /ver y reservar/i })).toHaveCount(0)
     })
 

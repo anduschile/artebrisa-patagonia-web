@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabaseClient'
+import { buscarUnidades } from './busqueda'
 
 /**
  * Obtiene unidades activas filtradas por tipo desde core_units.
@@ -133,50 +134,16 @@ export async function getDailyRatesForRange(unitId, startDate, endDate) {
 }
 
 /**
- * Devuelve las unidades disponibles para un rango de fechas y cantidad de personas.
- * No modifica getConflicts — usa queries independientes en paralelo.
- *
+ * Busca unidades para un rango de fechas y un total de personas (ver src/data/busqueda.js).
  * @param {{ check_in: string, check_out: string, guests: number }} params  (fechas YYYY-MM-DD)
- * @returns {Promise<Array>} unidades disponibles, ordenadas por capacidad más ajustada primero
+ * @param {object} [client] cliente supabase (inyectable para pruebas)
+ * @returns {Promise<{ available: Array, maxCapacity: number|null, overCapacity: boolean }>}
  */
-export async function getAvailableUnits({ check_in, check_out, guests }) {
-    const [unitsRes, conflictsRes] = await Promise.all([
-        supabase
-            .from('core_units')
-            .select('id, name, code, unit_type, capacity_total, bed_config, description, description_en, description_de, description_pt, base_price, is_active')
-            .eq('is_active', true),
-        supabase
-            .from('core_reservations')
-            .select('unit_id, check_out, status, created_at')
-            .in('status', ['inquiry', 'confirmed', 'blocked'])
-            .lt('check_in', check_out),
-    ])
+export function searchUnits(params, client = supabase) {
+    return buscarUnidades(client, params)
+}
 
-    if (unitsRes.error) throw new Error(`getAvailableUnits: ${unitsRes.error.message}`)
-    if (conflictsRes.error) throw new Error(`getAvailableUnits: ${conflictsRes.error.message}`)
-
-    // Filter in-memory:
-    // - confirmed/blocked always count
-    // - inquiry only if created less than 4 hours ago
-    const fourHoursAgoMs = Date.now() - 4 * 60 * 60 * 1000
-
-    const conflictingIds = new Set(
-        (conflictsRes.data || [])
-            .filter(r => {
-                const isExpiredInquiry = r.status === 'inquiry' && new Date(r.created_at).getTime() < fourHoursAgoMs
-                return !isExpiredInquiry && r.check_out > check_in
-            })
-            .map(r => r.unit_id)
-    )
-
-    return (unitsRes.data || [])
-        .filter(unit => {
-            const cap = unit.capacity_total ?? 0
-            return !conflictingIds.has(unit.id) && cap >= guests
-        })
-        .sort((a, b) => {
-            const capA = a.capacity_total ?? 0
-            const capB = b.capacity_total ?? 0
-            return (capA - guests) - (capB - guests)
-        })
+/** Compatibilidad: solo las unidades disponibles. */
+export async function getAvailableUnits(params, client = supabase) {
+    return (await searchUnits(params, client)).available
 }

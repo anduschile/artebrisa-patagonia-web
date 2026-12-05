@@ -54,4 +54,11 @@ Clasificador probado en `tests/e2e-regresion.test.mjs`.
 ## Pendientes conocidos
 - **Aviso de cookies sobre el chatbot (móvil)**: en producción el aviso tapa la burbuja del chat hasta que se responde. Las pruebas lo rechazan
   antes de abrir el chat. Sin corregir; es de la misma familia que el solapamiento de la burbuja con las fichas.
-- Alerta por correo: falta confirmar `vars.ALERT_EMAIL_TO` y `secrets.RESEND_API_KEY` en GitHub y hacer una ejecución manual con `simulate_failure=true` tras fusionar.
+
+## Cierre verificado del Lote 1 (5 dic 2026)
+- PR #8 fusionado en `main` (`de0f597`); despliegue de Vercel exitoso.
+- Primera ejecución automática contra producción: 40/40 (run `47528678486`).
+- Prueba manual de alerta (`simulate_failure=true`): 40/40 y fallo intencional detectado (run `47529007419`); Resend respondió HTTP 200 y se recibieron
+  ambos correos (alerta personalizada y notificación de GitHub). **El mecanismo de alertas queda verificado de extremo a extremo.**
+- Las pruebas del Lote 2 (`tests/e2e/lote2.spec.js`) validan el código nuevo: contra producción solo pasarán una vez desplegado el Lote 2
+  (la ejecución posterior al despliegue las correrá entonces).
