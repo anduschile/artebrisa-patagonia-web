@@ -192,6 +192,7 @@ export default function UnitCard({ unit, itemListId, itemListName }) {
                         ? <span className="text-primary-600 font-bold text-base">{formatCLP(priceNum, lang)} <span className="text-xs text-slate-400 font-normal">{t('common.approx')}</span> <span className="text-xs font-normal text-slate-400">{t('common.perNight')}</span></span>
                         : <span className="text-slate-400 font-semibold text-sm">— {t('common.perNight')}</span>
                     }
+                    {priceNum > 0 && <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">{t('common.fromNote')}</p>}
                 </div>
 
                 {/* CTA — stays at bottom */}

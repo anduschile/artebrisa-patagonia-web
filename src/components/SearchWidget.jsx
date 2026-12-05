@@ -1,14 +1,16 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { searchUnits } from '../data/units'
+import { searchUnits, cotizarUnidades } from '../data/units'
+import { armarParametrosEstadia } from '../data/estadiaUrl'
+import { UsdEstimate } from './PriceTag'
 import { enteroDesde } from '../data/capacidad'
 import { hoyLocal } from '../lib/fechaLocal'
 import { buildWaUrl } from '../config/contact'
 import { getUnitImage } from '../data/unitImages'
 import { unitSlug } from '../data/unitSlug'
 import { localizedDescription } from '../data/unitDescription'
-import { PRICES_BY_CODE, formatCLP } from '../data/unitDefaults'
+import { formatCLP } from '../data/unitDefaults'
 import { useLang } from '../i18n/LangContext'
 import { withLang } from '../i18n/languages'
 import { toAnalyticsItem, trackViewItemList, trackSelectItem, trackCheckAvailability } from '../lib/analytics'
@@ -23,7 +25,7 @@ function formatDate(isoDate, lang) {
     })
 }
 
-function ResultCard({ unit }) {
+function ResultCard({ unit, stay, quote, quoteError }) {
     const lang = useLang()
     const { t } = useTranslation()
     const imageUrl = getUnitImage(unit)
@@ -32,7 +34,7 @@ function ResultCard({ unit }) {
     const typeColor = unit.unit_type === 'cabana'
         ? 'bg-amber-100 text-amber-700'
         : 'bg-primary-100 text-primary-700'
-    const priceNum = unit.base_price || PRICES_BY_CODE[unit.code]?.alta || null
+    const detailHref = withLang(lang, `/unidad/${unitSlug(unit)}`) + armarParametrosEstadia({ ...stay, total: quote?.total ?? null })
     const displayDescription = localizedDescription(unit, lang)
 
     return (
@@ -77,19 +79,26 @@ function ResultCard({ unit }) {
                     </p>
                 )}
 
-                <div className="flex items-center justify-between mt-auto pt-3 border-t border-slate-100">
-                    <div>
-                        <span className="text-xs text-slate-400">{t('common.from')} </span>
-                        {priceNum
-                            ? <span className="text-primary-600 font-bold text-base">
-                                {formatCLP(priceNum, lang)}
-                                <span className="text-xs text-slate-400 font-normal"> {t('common.perNight')}</span>
-                              </span>
-                            : <span className="text-slate-400 font-semibold text-sm">— {t('common.perNight')}</span>
-                        }
+                <div className="flex items-center justify-between mt-auto pt-3 border-t border-slate-100 gap-3">
+                    {/* Con fechas: total real de la estadía. Nunca se sustituye por la tarifa base. */}
+                    <div data-testid="precio-estadia">
+                        {quote ? (
+                            <>
+                                <div className="text-xs text-slate-400">{t('search.stayTotal')}</div>
+                                <div className="text-primary-600 font-bold text-lg leading-tight">{formatCLP(quote.total, lang)}</div>
+                                <div className="text-xs text-slate-400">
+                                    {t('booking.nights', { count: quote.nights })} · {t('booking.average', { price: formatCLP(quote.avg, lang) })}
+                                </div>
+                                <UsdEstimate clp={quote.total} showCharge />
+                            </>
+                        ) : quoteError ? (
+                            <span className="text-amber-700 text-xs font-semibold block max-w-[14rem]">{t('search.quoteError')}</span>
+                        ) : (
+                            <span className="text-primary-600 font-semibold text-sm">{t('booking.consult')}</span>
+                        )}
                     </div>
                     <Link
-                        to={withLang(lang, `/unidad/${unitSlug(unit)}`)}
+                        to={detailHref}
                         onClick={() => trackSelectItem({ ...SEARCH_LIST, unit })}
                         className="flex items-center gap-1.5 px-4 py-2 bg-primary-500 hover:bg-primary-600 text-white font-semibold text-sm rounded-xl transition-colors"
                     >
@@ -117,7 +126,11 @@ export default function SearchWidget() {
     const [apiError, setApiError]   = useState(null)
     const [overCapacity, setOverCapacity] = useState(null) // { max } si el grupo supera a toda unidad individual
     const [formError, setFormError] = useState(null)
+    const [quotes, setQuotes]       = useState(null)  // Map unit.id → cotización (o null = sin precio)
+    const [quoteError, setQuoteError] = useState(false) // las tarifas no se pudieron leer: se informa, no se inventa
+    const [stay, setStay]           = useState(null)  // fechas y huéspedes de la búsqueda mostrada
     const reportedResults = useRef(null)
+    const searchSeq = useRef(0)                          // ignora respuestas de búsquedas ya reemplazadas
 
     useEffect(() => {
         if (!results || reportedResults.current === results) return
@@ -147,10 +160,15 @@ export default function SearchWidget() {
         setApiError(null)
         setResults(null)
         setOverCapacity(null)
+        setQuotes(null)
+        setQuoteError(false)
         setLoading(true)
+        const seq = ++searchSeq.current
+        const busqueda = { checkIn, checkOut, guests }
 
         try {
             const { available, maxCapacity, overCapacity: excede } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
+            if (seq !== searchSeq.current) return
             trackCheckAvailability({
                 guests,
                 nights,
@@ -164,14 +182,28 @@ export default function SearchWidget() {
                 return
             }
 
+            let cotizaciones = null, fallaTarifas = false
+            if (available.length > 0) {
+                try {
+                    cotizaciones = await cotizarUnidades(available, { check_in: checkIn, check_out: checkOut })
+                } catch (e) {
+                    console.error('No se pudieron leer las tarifas:', e)
+                    fallaTarifas = true
+                }
+                if (seq !== searchSeq.current) return
+            }
+            setStay(busqueda)
+            setQuotes(cotizaciones)
+            setQuoteError(fallaTarifas)
             setResults(available)
             setTimeout(() => {
                 document.getElementById('search-results')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
             }, 80)
         } catch {
+            if (seq !== searchSeq.current) return
             setApiError(t('search.errorApi'))
         } finally {
-            setLoading(false)
+            if (seq === searchSeq.current) setLoading(false)
         }
     }
 
@@ -324,7 +356,7 @@ export default function SearchWidget() {
                                     </div>
                                     <div className="space-y-4">
                                         {results.map(unit => (
-                                            <ResultCard key={unit.id} unit={unit} />
+                                            <ResultCard key={unit.id} unit={unit} stay={stay} quote={quotes?.get(unit.id) ?? null} quoteError={quoteError} />
                                         ))}
                                     </div>
                                 </>

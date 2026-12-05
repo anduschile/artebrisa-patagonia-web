@@ -62,3 +62,5 @@ Clasificador probado en `tests/e2e-regresion.test.mjs`.
   ambos correos (alerta personalizada y notificación de GitHub). **El mecanismo de alertas queda verificado de extremo a extremo.**
 - Las pruebas del Lote 2 (`tests/e2e/lote2.spec.js`) validan el código nuevo: contra producción solo pasarán una vez desplegado el Lote 2
   (la ejecución posterior al despliegue las correrá entonces).
+
+- Las pruebas del Lote 3 (`tests/e2e/lote3.spec.js`) también validan código nuevo: contra producción solo pasarán tras desplegarlo. La red simulada sirve tarifas diarias (`net.rates`, `net.failRates`) y un tipo de cambio ficticio (`net.fx`); nada llega al servidor real.

@@ -7,14 +7,15 @@ const checkOut = isoInDays(63)
 const resultados = page => page.locator('#search-results')
 
 test.describe('Búsqueda general (home)', () => {
-    test('con disponibilidad muestra las unidades que caben, con tarifa "Desde"', async ({ page }) => {
+    test('con disponibilidad muestra las unidades que caben, con el total real de la estadía (Lote 3)', async ({ page }) => {
         await abrirHome(page)
         await buscar(page, { checkIn, checkOut, guests: 2 })
 
         await expect(resultados(page).getByText(/3 alojamientos disponibles/)).toBeVisible()
         for (const u of UNITS) await expect(resultados(page).getByRole('heading', { name: u.name })).toBeVisible()
-        await expect(resultados(page).getByText('Desde').first()).toBeVisible()
-        await expect(resultados(page).getByText(/\$\s?90\.000/)).toBeVisible()
+        // 3 noches × tarifa base (sin tarifas especiales simuladas): ya no se muestra la tarifa por noche con "Desde".
+        await expect(resultados(page).getByText(/\$\s?270\.000/)).toBeVisible()
+        await expect(resultados(page).getByText('Total de la estadía').first()).toBeVisible()
     })
 
     test('filtra por capacidad: 4 personas solo caben en la cabaña de 4', async ({ page }) => {

@@ -119,6 +119,12 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
         maxRows: opts.maxRows ?? 1000,
         /** Si es true, las lecturas de core_reservations responden 500 (error técnico). */
         failReservations: false,
+        /** Tarifas diarias ficticias (core_unit_daily_rates). Vacío = sin tarifas especiales → tarifa base. */
+        rates: opts.rates ?? [],
+        /** Si es true, las lecturas de core_unit_daily_rates responden 500 (error técnico de tarifas). */
+        failRates: false,
+        /** Tipo de cambio ficticio que responde /api/fx (null = servicio no disponible, 503). Nunca llega al servidor real. */
+        fx: null,
         /** Lecturas REST atendidas (tabla + parámetros), para comprobar filtros. */
         restReads: [],
         /** Peticiones peligrosas que se bloquearon: escrituras, funciones, pagos. */
@@ -153,6 +159,7 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
             case 'api-simulada':
                 // Respuesta ficticia 503 (como si no hubiera proveedor): el sitio muestra solo CLP. No toca el servidor.
                 state.simulatedApi.push(`${method} ${url.pathname}`)
+                if (state.fx && url.pathname === '/api/fx') return json(route, state.fx, 200)
                 return json(route, { error: 'fx_unavailable' }, 503)
             case 'supabase-opciones':
                 return route.fulfill({ status: 204, headers: CORS })
@@ -162,7 +169,10 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
                 if (table === 'core_reservations' && state.failReservations) {
                     return json(route, { message: 'error simulado' }, 500)
                 }
-                const fuente = table === 'core_units' ? state.units : table === 'core_reservations' ? state.reservations : [] // otras tablas: sin filas → tarifa base
+                if (table === 'core_unit_daily_rates' && state.failRates) {
+                    return json(route, { message: 'error simulado' }, 500)
+                }
+                const fuente = table === 'core_units' ? state.units : table === 'core_reservations' ? state.reservations : table === 'core_unit_daily_rates' ? state.rates : [] // otras tablas: sin filas
                 const { filas, total, offset } = consultar(fuente, url.searchParams, { maxRows: state.maxRows })
                 const wantsObject = (req.headers()['accept'] || '').includes('vnd.pgrst.object')
                 if (wantsObject) {

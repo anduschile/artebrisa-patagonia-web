@@ -191,6 +191,7 @@ function PricesBlock({ unit }) {
             <div className="bg-primary-50 border border-primary-100 rounded-2xl p-6">
                 <div className="text-slate-500 text-xs uppercase font-black tracking-widest mb-1">{t('unitDetail.baseRate')}</div>
                 <div className="flex items-baseline gap-2">
+                    <span className="text-slate-500 font-bold">{t('common.from')}</span>
                     <span className="text-3xl font-black text-primary-700">{formatCLP(unit.base_price, lang)}</span>
                     <span className="text-slate-500 font-bold">{t('common.perNight')}</span>
                 </div>

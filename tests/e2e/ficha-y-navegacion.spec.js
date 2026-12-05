@@ -11,7 +11,7 @@ test.describe('Ficha de alojamiento', () => {
         await buscar(page, { checkIn, checkOut, guests: 4 })
 
         await page.locator('#search-results').getByRole('link', { name: /ver y reservar/i }).first().click()
-        await expect(page).toHaveURL(/\/unidad\/cab-lupino$/)
+        await expect(page).toHaveURL(/\/unidad\/cab-lupino\?/)
         await expect(page.getByRole('heading', { name: 'Cabaña Lupino', level: 1 })).toBeVisible()
         await expect(page.locator('form:has(input[type="date"]):visible').first()).toBeVisible()
     })

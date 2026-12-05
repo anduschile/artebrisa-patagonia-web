@@ -9,6 +9,8 @@ export function crearClienteFalso(tablas, { maxRows = 1000, fallar = null, sinCo
             eq(c, v) { q.filtros.push(r => String(r[c]) === String(v)); q.f = [...(q.f || []), ['eq', c, v]]; return b },
             in(c, vs) { q.filtros.push(r => vs.includes(r[c])); q.f = [...(q.f || []), ['in', c, vs]]; return b },
             lt(c, v) { q.filtros.push(r => r[c] < v); q.f = [...(q.f || []), ['lt', c, v]]; return b },
+            gte(c, v) { q.filtros.push(r => r[c] >= v); q.f = [...(q.f || []), ['gte', c, v]]; return b },
+            lte(c, v) { q.filtros.push(r => r[c] <= v); q.f = [...(q.f || []), ['lte', c, v]]; return b },
             gt(c, v) { q.filtros.push(r => r[c] > v); q.f = [...(q.f || []), ['gt', c, v]]; return b },
             order(c, { ascending = true } = {}) { q.orden = [c, ascending]; return b },
             range(a, z) { q.desde = a; q.hasta = z; return b },
