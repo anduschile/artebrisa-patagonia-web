@@ -12,7 +12,8 @@ const marcador = (n, o) => `##${n}##${JSON.stringify(o)}`
 const ON = { SEARCH_LOG_ENABLED: 'true' }
 const ocupar = (bot, unitId) => bot.db.reservations.push({ unit_id: unitId, check_in: IN, check_out: OUT, status: 'confirmed', created_at: new Date().toISOString(), notes: null })
 const filas = bot => bot.db.searchRpc.map(r => r.args)
-const validar = a => validarEvento({ type: 'log', ...a.p }, { hoy: HOY, origen: 'bot' })
+const CODIGOS = new Set(['CAB1', 'CAB2', 'TINY1']) // códigos reales del arnés (core_units)
+const validar = a => validarEvento({ type: 'log', ...a.p }, { hoy: HOY, origen: 'bot', codigosUnidad: CODIGOS })
 
 test('apagado por defecto: sin SEARCH_LOG_ENABLED el bot no registra nada', async () => {
     const bot = await loadBot()
@@ -82,6 +83,19 @@ test('COTIZAR con error al leer tarifas: disponibilidad válida, tarifas en erro
     const [a] = filas(bot)
     assert.deepEqual([a.p.result, a.p.rates_status, a.p.error_code, a.p.totals, a.p.unit_codes], ['available', 'error', 'rates_error', {}, ['CAB2']])
     assert.equal(validar(a).ok, true)
+    bot.restore()
+})
+
+test('COTIZAR: si el precio ya fue comprobado y la 2.ª llamada al modelo FALLA, se conserva el resultado comprobado (no se degrada a error de tarifas)', async () => {
+    const bot = await loadBot(ON)
+    bot.db.rates.push({ unit_id: 'u2', date: IN, price: 80000 })           // CAB2: 80.000 + 50.000 + 50.000
+    bot.claude.queue.push(claudeOk(marcador('COTIZAR', { unit_code: 'CAB2', check_in: IN, check_out: OUT })), { throw: new Error('fallo simulado del proveedor del modelo') })
+    await bot.send('cotiza')
+    const f = filas(bot)
+    assert.equal(f.length, 1)
+    const v = validar(f[0]); assert.equal(v.ok, true, JSON.stringify(v))
+    assert.deepEqual([v.fila.result, v.fila.unit_codes, v.fila.totals, v.fila.rates_status, v.fila.error_code], ['available', ['CAB2'], { CAB2: 180000 }, 'ok', null])
+    assert.match(bot.guestMessages().join(' '), /180\.000/)               // el huésped recibe la respuesta determinística de siempre
     bot.restore()
 })
 
@@ -198,7 +212,7 @@ test('deduplicación por turno y validación previa al registro', async () => {
     const cliente = { rpc: async (n, args) => { llamadas.push(args); return { data: 'inserted', error: null } } }
     // una consulta con importe inverosímil no pasa la validación y no se envía
     const mala = { ...a, resultado: { tipo: 'disponible', unidades: [{ code: 'CAB1', total: 5 }] } }
-    const r = await registrarBusquedasBot(cliente, [a, mala], true, { hoy: HOY, nuevoId: () => '3f2b8c1e-5d4a-4e7b-9a10-2c3d4e5f6a7b' })
+    const r = await registrarBusquedasBot(cliente, [a, mala], true, { hoy: HOY, codigosUnidad: CODIGOS, nuevoId: () => '3f2b8c1e-5d4a-4e7b-9a10-2c3d4e5f6a7b' })
     assert.deepEqual(r, { enviadas: 1, omitidas: 1 })
     assert.equal(llamadas.length, 1)
 })

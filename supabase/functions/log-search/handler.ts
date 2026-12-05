@@ -10,6 +10,8 @@ export interface Dependencias {
   registrar(fila: FilaBusqueda): Promise<'inserted' | 'duplicate' | 'limit'>
   marcarPresentada(id: string): Promise<string>
   hoy(): string // fecha UTC 'YYYY-MM-DD'
+  /** Códigos reales de alojamiento (core_units). Si falla, el evento se rechaza con 500: la telemetría es opcional. */
+  codigosUnidad(): Promise<ReadonlySet<string>>
 }
 
 function cabeceras(req: Request): Record<string, string> {
@@ -45,7 +47,13 @@ export async function manejarSolicitud(req: Request, deps: Dependencias): Promis
   let cuerpo: unknown
   try { cuerpo = JSON.parse(texto) } catch { return responder(req, 400, { ok: false, error: 'invalid', reason: 'json' }) }
 
-  const v = validarEvento(cuerpo, { hoy: deps.hoy(), origen: 'publico' })
+  // Solo se consultan los códigos reales cuando el evento trae unidades (los resultados vacíos no los necesitan).
+  let codigosUnidad: ReadonlySet<string> = new Set()
+  const c = cuerpo as { type?: unknown; unit_codes?: unknown } | null
+  if (c && typeof c === 'object' && c.type === 'log' && Array.isArray(c.unit_codes) && c.unit_codes.length > 0) {
+    try { codigosUnidad = await deps.codigosUnidad() } catch { return responder(req, 500, { ok: false, error: 'unavailable' }) }
+  }
+  const v = validarEvento(cuerpo, { hoy: deps.hoy(), origen: 'publico', codigosUnidad })
   if (!v.ok) return responder(req, 400, { ok: false, error: 'invalid', reason: v.motivo })
 
   try {

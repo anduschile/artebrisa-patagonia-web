@@ -52,8 +52,11 @@ order by 3 desc;
 -- 6. Salud del registro y del buscador: errores técnicos, fallos de tarifas y resultados no presentados.
 select source,
        count(*) as busquedas,
-       count(*) filter (where result = 'error') as errores_disponibilidad,
-       count(*) filter (where rates_status = 'error') as errores_tarifas,
+       count(*) filter (where result = 'error') as no_verificadas,            -- disponibilidad NO verificada (cualquier causa)
+       count(*) filter (where error_code in ('availability_error', 'unexpected_error')) as errores_disponibilidad,
+       count(*) filter (where rates_status = 'error') as errores_tarifas,     -- lectura de tarifas fallida (con o sin disponibilidad)
+       count(*) filter (where rates_status = 'invalid') as cotizaciones_invalidas,
+       count(*) filter (where error_code = 'availability_unverified') as sin_verificar,
        count(*) filter (where rendered_at is null) as no_presentadas,
        round(100.0 * count(*) filter (where rendered_at is null) / count(*), 1) as pct_no_presentadas
 from public.core_search_log
@@ -71,7 +74,8 @@ order by 2 desc;
 -- 8. Histórico largo desde el resumen diario (sobrevive a la retención de 180 días).
 select date_trunc('month', day)::date as mes, source,
        sum(searches) as busquedas, sum(available) as disponibles, sum(none_occupied) as ocupadas,
-       sum(none_capacity) as capacidad, sum(errors) as errores, sum(rates_errors) as errores_tarifas
+       sum(none_capacity) as capacidad, sum(errors) as errores, sum(rates_errors) as errores_tarifas,
+       sum(rates_invalid) as cotizaciones_invalidas, sum(unverified) as sin_verificar
 from public.core_search_daily_summary
 group by 1, 2
 order by 1 desc, 2;

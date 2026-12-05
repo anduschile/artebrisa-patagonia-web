@@ -17,7 +17,10 @@ const base = (o = {}) => ({
     result: 'available', none_reason: null, result_count: 2, unit_codes: ['CAB-LUPINO', 'TINY-VIOLETA'], totals: { 'CAB-LUPINO': 270000, 'TINY-VIOLETA': 210000 },
     rates_status: 'ok', error_code: null, client_version: 'abc123def456', ...o,
 })
-const val = (b, origen = 'publico') => validarEvento(b, { hoy: HOY, origen })
+// Códigos REALES de alojamiento (core_units de producción) + los ficticios que usan estas pruebas.
+const REALES = ['CAB-1', 'CAB-2', 'CAB-CHILCO', 'CAB-CIRUELILLO', 'CAB-FLOR-DE-NOTRO', 'CAB-LUPINO', 'DEP-1', 'DEP-2', 'DEP-3', 'DEP-4', 'TINY-CALAFATE', 'TINY-MARGARITA', 'TINY-NIRRE', 'TINY-VIOLETA']
+const CODIGOS_TEST = new Set([...REALES, 'CAB1', 'TINY1', 'A1', 'B2'])
+const val = (b, origen = 'publico', codigosUnidad = CODIGOS_TEST) => validarEvento(b, { hoy: HOY, origen, codigosUnidad })
 const ninguna = o => base({ result: 'none', none_reason: 'occupied', result_count: 0, unit_codes: [], totals: {}, rates_status: 'not_requested', ...o })
 
 // ── Validación ───────────────────────────────────────────────────────────────
@@ -125,10 +128,11 @@ test('validación: la fila resultante contiene SOLO los campos del esquema', () 
 })
 
 // ── Edge Function (handler) ──────────────────────────────────────────────────
-function entorno({ registrar, marcar } = {}) {
+function entorno({ registrar, marcar, codigos } = {}) {
     const llamadas = { registrar: [], marcar: [] }
     const deps = {
         hoy: () => HOY,
+        codigosUnidad: codigos ?? (async () => CODIGOS_TEST),
         registrar: registrar ?? (async fila => { llamadas.registrar.push(fila); return 'inserted' }),
         marcarPresentada: marcar ?? (async id => { llamadas.marcar.push(id); return 'marked' }),
     }
@@ -333,4 +337,121 @@ test('GA4: check_availability conserva sus parámetros y suma los nuevos sin fec
         delete globalThis.window; delete globalThis.document; delete globalThis.localStorage
         for (const [k, v] of [['VITE_GA4_ID', guardado.id], ['VITE_ANALYTICS_DEBUG', guardado.dbg]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v }
     }
+})
+
+
+// ── Lote 4 · correcciones de la revisión independiente ────────────────────────────────────────────────────────
+test('validación: unit_codes solo admite códigos REALES de alojamiento (no basta una expresión regular)', () => {
+    assert.equal(val(base(), 'publico', new Set(REALES)).ok, true)
+    for (const falso of ['NOEXISTE', 'CAB-999', 'cab-lupino', 'Juan-Perez', 'ANA_SOTO_1', 'AAA', '56911111111', 'x@y.cl']) {
+        const r = val(base({ result_count: 1, unit_codes: [falso], totals: { [falso]: 270000 } }), 'publico', new Set(REALES))
+        assert.equal(r.ok, false, falso)
+        assert.match(r.motivo, /unidad_desconocida|unidades_invalidas/)
+    }
+    // Sin conjunto de códigos verificable NO se acepta ninguna unidad (cierra por defecto).
+    assert.equal(validarEvento(base(), { hoy: HOY, origen: 'publico' }).motivo, 'unidad_desconocida')
+    // Los resultados sin unidades no necesitan el conjunto.
+    assert.equal(validarEvento(ninguna(), { hoy: HOY, origen: 'publico' }).ok, true)
+})
+
+test('validación: client_version solo admite formatos controlados (commit, versión o «local»)', () => {
+    for (const v of ['local', 'abc1234', 'abc123def456', '5e25fba0cf911ed3beb0e32ab8ce5d1d0743a149', 'v1.2.3', '1.0.0', null, undefined]) {
+        assert.equal(val(base({ client_version: v })).ok, true, String(v))
+    }
+    for (const v of ['Juan Perez', 'jurra@correo.cl', '+56911111111', '<script>alert(1)</script>', 'abc123', 'ABCDEF1234', 'zzzzzzz', 'a'.repeat(41), '1.2', '../../etc', '', ' local', 'local\n', 123, {}, []]) {
+        assert.equal(val(base({ client_version: v })).ok, false, JSON.stringify(v))
+    }
+})
+
+test('validación: coherencia entre rates_status, unidades e importes cotizados', () => {
+    const dos = { result_count: 2, unit_codes: ['CAB-LUPINO', 'TINY-VIOLETA'] }
+    const t1 = { 'CAB-LUPINO': 270000 }, t2 = { ...t1, 'TINY-VIOLETA': 210000 }
+    const casos = [
+        [{ ...dos, rates_status: 'ok', totals: t2 }, true],
+        [{ ...dos, rates_status: 'ok', totals: t1 }, false],            // ok pero falta una unidad
+        [{ ...dos, rates_status: 'ok', totals: {} }, false],
+        [{ ...dos, rates_status: 'partial', totals: t1 }, true],
+        [{ ...dos, rates_status: 'partial', totals: t2 }, false],       // partial pero están todas
+        [{ ...dos, rates_status: 'partial', totals: {} }, false],
+        [{ ...dos, rates_status: 'not_requested', totals: t1 }, false],
+        [{ ...dos, rates_status: 'not_requested', totals: {} }, true],
+        [{ ...dos, rates_status: 'error', error_code: 'rates_error', totals: t1 }, false],
+        [{ ...dos, rates_status: 'error', error_code: 'rates_error', totals: {} }, true],
+        [{ ...dos, rates_status: 'invalid', error_code: 'quote_invalid', totals: {} }, false], // available no puede tener cotización inválida
+    ]
+    for (const [o, ok] of casos) assert.equal(val(base(o)).ok, ok, JSON.stringify(o))
+})
+
+test('validación: errores de la ficha — tarifas, cotización inválida y disponibilidad sin verificar; nunca se afirma disponibilidad', () => {
+    const err = o => base({ source: 'web_unit', scope: 'unit', result: 'error', none_reason: null, result_count: 0, unit_codes: [], totals: {}, ...o })
+    const buenos = [
+        err({ rates_status: 'error', error_code: 'rates_error' }),
+        err({ rates_status: 'invalid', error_code: 'quote_invalid' }),
+        err({ rates_status: 'not_requested', error_code: 'availability_unverified' }),
+        err({ rates_status: 'not_requested', error_code: 'availability_error' }),
+    ]
+    for (const b of buenos) assert.equal(val(b).ok, true, JSON.stringify(b))
+    const malos = [
+        err({ rates_status: 'not_requested', error_code: 'rates_error' }),
+        err({ rates_status: 'error', error_code: 'quote_invalid' }),
+        err({ rates_status: 'invalid', error_code: 'availability_error' }),
+        err({ rates_status: 'ok', error_code: 'availability_unverified' }),
+        err({ rates_status: 'error', error_code: null }),
+        err({ rates_status: 'not_requested', error_code: null }),
+        err({ rates_status: 'error', error_code: 'rates_error', result_count: 1, unit_codes: ['CAB-LUPINO'] }), // error con unidades = afirmaría disponibilidad
+        err({ rates_status: 'error', error_code: 'rates_error', totals: { 'CAB-LUPINO': 270000 } }),         // importe inventado
+    ]
+    for (const b of malos) assert.equal(val(b).ok, false, JSON.stringify(b))
+})
+
+test('validación: valores arbitrarios y datos personales simulados en CUALQUIER campo se rechazan', () => {
+    const pii = ['Ana Pérez', 'ana.perez@correo.cl', '+56 9 1234 5678', '12.345.678-5', '4111 1111 1111 1111', 'Calle Falsa 123', '1.2.3.4', 'Mozilla/5.0', 'sess-8f3a9b']
+    const campos = ['source', 'scope', 'lang', 'result', 'none_reason', 'rates_status', 'error_code', 'client_version', 'check_in', 'check_out', 'guests', 'nights', 'result_count', 'id']
+    for (const dato of pii) for (const campo of campos) {
+        const r = val(base({ [campo]: dato }))
+        assert.equal(r.ok, false, `${campo}=${dato}`)
+    }
+    for (const dato of pii) {
+        assert.equal(val(base({ unit_codes: [dato, 'TINY-VIOLETA'], totals: { [dato]: 1, 'TINY-VIOLETA': 210000 } })).ok, false, `unit_codes ${dato}`)
+        assert.equal(val(base({ totals: { [dato]: 270000 } })).ok, false, `totals ${dato}`)
+        assert.equal(val({ ...base(), [dato]: dato }).ok, false, `clave ${dato}`)
+        assert.equal(val({ ...base(), notes: { nombre: dato } }).ok, false)
+    }
+    // Una fila aceptada nunca contiene texto libre: solo valores de las listas cerradas, fechas, números y códigos reales.
+    const f = val(base()).fila
+    for (const [k, v] of Object.entries(f)) assert.ok(['string', 'number', 'object'].includes(typeof v) || v === null, k)
+    assert.match(JSON.stringify(f), /^[\x20-\x7e]*$/)
+})
+
+test('handler: unit_codes se contrastan con los códigos reales; si no pueden leerse, 500 sin registrar; los resultados vacíos no los consultan', async () => {
+    const a = entorno({ codigos: async () => new Set(REALES) })
+    assert.equal((await a.post(base({ result_count: 1, unit_codes: ['NOEXISTE'], totals: { NOEXISTE: 270000 } }))).status, 400)
+    assert.equal(a.llamadas.registrar.length, 0)
+    assert.equal((await a.post(base())).status, 200)
+    let consultas = 0
+    const b = entorno({ codigos: async () => { consultas++; throw new Error('caída') } })
+    assert.equal((await b.post(base())).status, 500)
+    assert.equal(b.llamadas.registrar.length, 0)
+    assert.equal((await b.post(ninguna())).status, 200)
+    assert.equal(consultas, 1)                                           // solo la consulta con unidades los pidió
+})
+
+test('cliente: errores de ficha armados desde el resultado real pasan el servidor y no inventan disponibilidad ni importes', () => {
+    for (const [codigo, tarifas] of [['rates_error', 'error'], ['quote_invalid', 'invalid'], ['availability_unverified', 'not_requested']]) {
+        const ev = armarEventoBusqueda(datos({ source: 'web_unit', scope: 'unit', resultado: { tipo: 'error', codigo } }))
+        assert.deepEqual([ev.result, ev.error_code, ev.rates_status, ev.result_count, ev.unit_codes, ev.totals], ['error', codigo, tarifas, 0, [], {}])
+        assert.equal(val(ev).ok, true, codigo)
+    }
+})
+
+test('cliente: nuevoIdBusqueda nunca lanza (con la telemetría apagada devuelve null sin tocar crypto)', async () => {
+    const { nuevoIdBusqueda } = await import('../src/lib/searchLog.js')
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+    try {
+        for (const crypto of [undefined, null, {}, { randomUUID() { throw new Error('boom') } }, { get randomUUID() { throw new Error('boom') } }]) {
+            Object.defineProperty(globalThis, 'crypto', { value: crypto, configurable: true })
+            assert.doesNotThrow(() => nuevoIdBusqueda())
+            assert.equal(nuevoIdBusqueda(), null)
+        }
+    } finally { if (original) Object.defineProperty(globalThis, 'crypto', original) }
 })

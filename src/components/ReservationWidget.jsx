@@ -559,10 +559,17 @@ export default function ReservationWidget({ unit }) {
             setError(err)
             return
         }
-        if (quote.loading) { setError(t('booking.errors.quoteLoading')); return }
-        if (quote.error) { setError(t('booking.errors.quoteError')); return }
-        if (!quote.valida) { setError(t('booking.errors.quoteInvalid')); return }
-        if (cambioPrecio) { setError(null); return } // el aviso de cambio de precio está a la vista: debe aceptarse
+        // Búsqueda explícita que NO llega a comprobar disponibilidad (Lote 4): se registra como «disponibilidad no verificada»,
+        // distinguiendo la causa. No se afirma disponibilidad ni se inventa ningún importe. El comportamiento del formulario no cambia.
+        const noVerificada = codigo => {
+            const id = nuevoIdBusqueda()
+            const registrada = registrarBusqueda({ id, source: 'web_unit', scope: 'unit', lang, checkIn, checkOut, guests: Number(adults) + Number(children), resultado: { tipo: 'error', codigo } })
+            setPresentacion({ id, gen: generacionRef.current, registrada })
+        }
+        if (quote.loading) { setError(t('booking.errors.quoteLoading')); noVerificada('availability_unverified'); return }
+        if (quote.error) { setError(t('booking.errors.quoteError')); noVerificada('rates_error'); return }
+        if (!quote.valida) { setError(t('booking.errors.quoteInvalid')); noVerificada('quote_invalid'); return }
+        if (cambioPrecio) { setError(null); noVerificada('availability_unverified'); return } // el aviso de cambio de precio está a la vista: debe aceptarse
         setError(null)
         setConflictMsg(null)
         setLoading(true)

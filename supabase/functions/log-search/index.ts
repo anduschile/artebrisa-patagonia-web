@@ -19,9 +19,20 @@ const supabase = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('
   auth: { persistSession: false, autoRefreshToken: false },
 })
 
+// Códigos reales de alojamiento (core_units), con caché breve para no consultar en cada solicitud.
+let cacheCodigos: { hasta: number; codigos: Set<string> } | null = null
+async function codigosUnidad(): Promise<ReadonlySet<string>> {
+  if (cacheCodigos && cacheCodigos.hasta > Date.now()) return cacheCodigos.codigos
+  const { data, error } = await supabase.from('core_units').select('code')
+  if (error || !Array.isArray(data) || data.length === 0) throw new Error('unidades')
+  cacheCodigos = { hasta: Date.now() + 5 * 60_000, codigos: new Set(data.map((r: { code: string }) => r.code)) }
+  return cacheCodigos.codigos
+}
+
 Deno.serve((req: Request) =>
   manejarSolicitud(req, {
     hoy: () => new Date().toISOString().slice(0, 10),
+    codigosUnidad,
     async registrar(fila) {
       const { data, error } = await supabase.rpc('core_search_log_register', { p: fila, p_limit: LIMITE_DIARIO, p_bucket: 'public' })
       if (error) throw new Error('registro')

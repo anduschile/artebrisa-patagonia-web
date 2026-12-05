@@ -13,7 +13,8 @@ const formBuscador = page => page.locator('form:has(input[type="date"]):has(inpu
 const resultados = page => page.locator('#search-results')
 const logs = net => net.telemetry.map(t => t.cuerpo).filter(c => c?.type === 'log')
 const presentados = net => net.telemetry.map(t => t.cuerpo).filter(c => c?.type === 'rendered')
-const valido = ev => { const v = validarEvento(ev, { hoy: HOY, origen: 'publico' }); expect(v.ok, JSON.stringify(v)).toBe(true) }
+const CODIGOS = new Set(UNITS.map(u => u.code)) // códigos reales de la ficha de pruebas (core_units)
+const valido = ev => { const v = validarEvento(ev, { hoy: HOY, origen: 'publico', codigosUnidad: CODIGOS }); expect(v.ok, JSON.stringify(v)).toBe(true) }
 const clp = v => new RegExp(`\\$\\s?${String(v).replace(/\B(?=(\d{3})+(?!\d))/g, '\\.')}`)
 
 async function buscarEn(page, ruta, { guests = 2, ini = checkIn, fin = checkOut } = {}) {
@@ -208,4 +209,42 @@ test.describe('Lote 4 · búsquedas del sitio (Home, Trek, ficha)', () => {
         for (const t of net.telemetry) expect(Object.keys(t.cuerpo).every(k => ['type', 'id', 'source', 'scope', 'lang', 'check_in', 'check_out', 'guests', 'nights', 'result', 'none_reason', 'result_count', 'unit_codes', 'totals', 'rates_status', 'error_code', 'client_version'].includes(k))).toBe(true)
         expect(net.writes).toEqual([])
     })
+    test('ficha: error técnico de tarifas → «Verificar disponibilidad» se registra como disponibilidad NO verificada (rates_error), sin importes ni paso 2', async ({ page, net }) => {
+        net.failRates = true
+        await ficha(page)
+        const dates = formFicha(page).locator('input[type="date"]')
+        await dates.nth(0).fill(checkIn); await dates.nth(1).fill(checkOut)
+        await expect(page.locator('[data-testid="cotizacion-error"]:visible').first()).toBeVisible()
+        expect(net.telemetry).toHaveLength(0)                                 // llegar y cambiar fechas no registra
+        await verificar(page).click()
+        await expect(page.getByText(/no pudimos obtener las tarifas/i).filter({ visible: true }).first()).toBeVisible()
+        await expect(paso2(page)).toHaveCount(0)                              // el comportamiento del formulario no cambia
+        await expect.poll(() => presentados(net).length).toBe(1)              // se presentó el mensaje de error
+        expect(logs(net)).toHaveLength(1)
+        valido(logs(net)[0])
+        expect(logs(net)[0]).toMatchObject({ source: 'web_unit', scope: 'unit', result: 'error', error_code: 'rates_error', rates_status: 'error', result_count: 0, unit_codes: [], totals: {} })
+        expect(net.writes).toEqual([])
+    })
+
+    test('aislamiento: sin crypto.randomUUID (o si falla) la búsqueda funciona igual y el registro usa un UUID v4 de respaldo', async ({ page, net }) => {
+        await page.addInitScript(() => { Object.defineProperty(Crypto.prototype, 'randomUUID', { value() { throw new Error('sin randomUUID') }, configurable: true }) })
+        await buscarEn(page, '/')
+        await expect(resultados(page).getByText(/3 alojamientos disponibles/)).toBeVisible()
+        await expect.poll(() => logs(net).length).toBe(1)
+        expect(logs(net)[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+        valido(logs(net)[0])
+    })
+
+    test('aislamiento: sin ninguna API de aleatoriedad la búsqueda sigue funcionando y simplemente no se registra', async ({ page, net }) => {
+        await page.addInitScript(() => {
+            Object.defineProperty(Crypto.prototype, 'randomUUID', { value() { throw new Error('x') }, configurable: true })
+            Object.defineProperty(Crypto.prototype, 'getRandomValues', { value() { throw new Error('x') }, configurable: true })
+        })
+        await buscarEn(page, '/')
+        await expect(resultados(page).getByText(/3 alojamientos disponibles/)).toBeVisible()
+        await page.waitForTimeout(600)
+        expect(net.telemetry).toHaveLength(0)
+        expect(net.writes).toEqual([])
+    })
+
 })

@@ -69,19 +69,34 @@ export function armarEventoBot(id: string, b: BusquedaBot): Record<string, unkno
  * sin reintentos. `entregadoAlProveedor` = Twilio aceptó la respuesta (ver encabezado).
  */
 export async function registrarBusquedasBot(
-  supabase: { rpc: (name: string, args: Record<string, unknown>) => PromiseLike<{ data: unknown; error: unknown }> },
+  supabase: {
+    rpc: (name: string, args: Record<string, unknown>) => PromiseLike<{ data: unknown; error: unknown }>
+    // Para leer los códigos reales de alojamiento (core_units) cuando no se entregan en opts.codigosUnidad.
+    from?: (tabla: string) => { select: (cols: string) => PromiseLike<{ data: unknown; error: unknown }> }
+  },
   busquedas: BusquedaBot[],
   entregadoAlProveedor: boolean,
-  opts: { hoy: string; limite?: number; timeoutMs?: number; nuevoId?: () => string } = { hoy: new Date().toISOString().slice(0, 10) },
+  opts: { hoy: string; limite?: number; timeoutMs?: number; nuevoId?: () => string; codigosUnidad?: ReadonlySet<string> } = { hoy: new Date().toISOString().slice(0, 10) },
 ): Promise<{ enviadas: number; omitidas: number }> {
   let enviadas = 0, omitidas = 0
   const tope = opts.timeoutMs ?? TOPE_REGISTRO_BOT_MS
   const limite = opts.limite ?? LIMITE_DIARIO_BOT_POR_DEFECTO
   const nuevoId = opts.nuevoId ?? (() => crypto.randomUUID())
+  // Códigos reales de alojamiento: solo hace falta consultarlos si alguna consulta trae unidades.
+  let codigosUnidad: ReadonlySet<string> = opts.codigosUnidad ?? new Set()
+  if (!opts.codigosUnidad && busquedas.some(b => b.resultado.tipo === 'disponible') && supabase.from) {
+    try {
+      let t: ReturnType<typeof setTimeout> | undefined
+      const corte = new Promise<'timeout'>(res => { t = setTimeout(() => res('timeout'), tope) })
+      const r = await Promise.race([Promise.resolve(supabase.from('core_units').select('code')), corte])
+      clearTimeout(t)
+      if (r !== 'timeout' && !r.error && Array.isArray(r.data)) codigosUnidad = new Set((r.data as { code: string }[]).map(x => x.code))
+    } catch { /* sin códigos verificables: esas consultas se omiten */ }
+  }
   for (const b of busquedas) {
     try {
       const evento = armarEventoBot(nuevoId(), b)
-      const v = evento ? validarEvento(evento, { hoy: opts.hoy, origen: 'bot' }) : null
+      const v = evento ? validarEvento(evento, { hoy: opts.hoy, origen: 'bot', codigosUnidad }) : null
       if (!v || !v.ok || v.tipo !== 'log') { omitidas++; console.warn(`[search-log] consulta omitida (${v && !v.ok ? v.motivo : 'invalida'})`); continue }
       let temporizador: ReturnType<typeof setTimeout> | undefined
       const limiteTiempo = new Promise<'timeout'>(res => { temporizador = setTimeout(() => res('timeout'), tope) })

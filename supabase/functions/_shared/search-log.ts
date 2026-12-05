@@ -6,7 +6,7 @@
 
 export const FUENTES_PUBLICAS = ['web_home', 'web_trek', 'web_unit', 'smoke_test'] as const
 export const IDIOMAS = ['es', 'en', 'de', 'pt'] as const
-export const CODIGOS_ERROR = ['availability_error', 'rates_error', 'unexpected_error'] as const
+export const CODIGOS_ERROR = ['availability_error', 'rates_error', 'quote_invalid', 'availability_unverified', 'unexpected_error'] as const
 export const MAX_BYTES_CUERPO = 4096
 export const MAX_UNIDADES = 20
 export const MAX_NOCHES = 60
@@ -14,7 +14,8 @@ export const MAX_NOCHES = 60
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const ISO = /^\d{4}-\d{2}-\d{2}$/
 const CODIGO_UNIDAD = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
-const VERSION = /^[A-Za-z0-9._-]{1,40}$/
+// Formatos controlados: 'local', un commit (hex en minúscula, 7–40) o versión semántica. Nunca texto libre.
+const VERSION = /^(local|[0-9a-f]{7,40}|v?[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})$/
 
 const CAMPOS_LOG = new Set([
   'type', 'id', 'source', 'scope', 'lang', 'check_in', 'check_out', 'guests', 'nights', 'result', 'none_reason',
@@ -36,7 +37,7 @@ export interface FilaBusqueda {
   result_count: number
   unit_codes: string[]
   totals: Record<string, number>
-  rates_status: 'ok' | 'partial' | 'error' | 'not_requested'
+  rates_status: 'ok' | 'partial' | 'error' | 'invalid' | 'not_requested'
   error_code: string | null
   client_version: string | null
 }
@@ -67,8 +68,10 @@ const esObjetoPlano = (v: unknown): v is Record<string, unknown> =>
  * @param body    JSON ya parseado
  * @param opts.hoy      fecha UTC de hoy 'YYYY-MM-DD' (la aporta el servidor, nunca el cliente)
  * @param opts.origen   'publico' (Edge Function log-search) o 'bot' (whatsapp-bot, con clave de servicio)
+ * @param opts.codigosUnidad  códigos REALES de alojamiento (los aporta el servidor desde core_units). Sin este conjunto no se
+ *                      acepta ninguna unidad: una expresión regular no basta para saber que el código existe.
  */
-export function validarEvento(body: unknown, opts: { hoy: string; origen: 'publico' | 'bot' }): ResultadoValidacion {
+export function validarEvento(body: unknown, opts: { hoy: string; origen: 'publico' | 'bot'; codigosUnidad?: ReadonlySet<string> }): ResultadoValidacion {
   if (!esObjetoPlano(body)) return rechazo('cuerpo_invalido')
 
   if (body.type === 'rendered') {
@@ -119,6 +122,7 @@ export function validarEvento(body: unknown, opts: { hoy: string; origen: 'publi
   const codes: string[] = []
   for (const c of b.unit_codes) {
     if (typeof c !== 'string' || !CODIGO_UNIDAD.test(c) || codes.includes(c)) return rechazo('unidades_invalidas')
+    if (!opts.codigosUnidad || !opts.codigosUnidad.has(c)) return rechazo('unidad_desconocida')
     codes.push(c)
   }
   if (!esEntero(b.result_count) || b.result_count !== codes.length) return rechazo('cantidad_incoherente')
@@ -126,15 +130,22 @@ export function validarEvento(body: unknown, opts: { hoy: string; origen: 'publi
   if (b.scope === 'unit' && codes.length > 1) return rechazo('unidades_incoherentes')
 
   const rates = b.rates_status ?? 'not_requested'
-  if (rates !== 'ok' && rates !== 'partial' && rates !== 'error' && rates !== 'not_requested') return rechazo('tarifas_invalidas')
-  if (result !== 'available' && rates !== 'not_requested') return rechazo('tarifas_incoherentes')
+  if (rates !== 'ok' && rates !== 'partial' && rates !== 'error' && rates !== 'invalid' && rates !== 'not_requested') return rechazo('tarifas_invalidas')
+  if (result === 'none' && rates !== 'not_requested') return rechazo('tarifas_incoherentes')
+  if (result === 'available' && rates === 'invalid') return rechazo('tarifas_incoherentes')
 
   let errorCode: string | null = null
   if (b.error_code != null) {
     if (typeof b.error_code !== 'string' || !(CODIGOS_ERROR as readonly string[]).includes(b.error_code)) return rechazo('codigo_error_invalido')
     errorCode = b.error_code
   }
-  if (result === 'error' && !(errorCode === 'availability_error' || errorCode === 'unexpected_error')) return rechazo('error_incoherente')
+  // result 'error' = disponibilidad NO verificada (nunca se afirma disponibilidad sin comprobarla).
+  if (result === 'error') {
+    const ok = ((errorCode === 'availability_error' || errorCode === 'unexpected_error' || errorCode === 'availability_unverified') && rates === 'not_requested')
+      || (errorCode === 'rates_error' && rates === 'error')
+      || (errorCode === 'quote_invalid' && rates === 'invalid')
+    if (!ok) return rechazo('error_incoherente')
+  }
   if (result === 'available' && rates === 'error' && errorCode !== 'rates_error') return rechazo('error_incoherente')
   if (result === 'available' && rates !== 'error' && errorCode !== null) return rechazo('error_incoherente')
   if (result === 'none' && errorCode !== null) return rechazo('error_incoherente')
@@ -149,7 +160,11 @@ export function validarEvento(body: unknown, opts: { hoy: string; origen: 'publi
     totals[k] = v
   }
   if (Object.keys(totals).length > 0 && !(result === 'available' && (rates === 'ok' || rates === 'partial'))) return rechazo('importes_incoherentes')
-  if (rates === 'ok' && Object.keys(totals).length === 0 && codes.length > 0 && b.scope === 'unit') return rechazo('importes_incoherentes')
+  // Estado de tarifas ↔ unidades ↔ importes: ok = un importe por unidad; partial = algunos pero no todos; el resto, ninguno.
+  const nTotales = Object.keys(totals).length
+  if (rates === 'ok' && !(codes.length >= 1 && nTotales === codes.length)) return rechazo('tarifas_incoherentes')
+  if (rates === 'partial' && !(nTotales >= 1 && nTotales < codes.length)) return rechazo('tarifas_incoherentes')
+  if ((rates === 'error' || rates === 'invalid' || rates === 'not_requested') && nTotales !== 0) return rechazo('tarifas_incoherentes')
 
   if (b.client_version != null && !(typeof b.client_version === 'string' && VERSION.test(b.client_version))) return rechazo('version_invalida')
 

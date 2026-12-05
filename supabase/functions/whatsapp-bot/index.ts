@@ -1960,8 +1960,14 @@ Deno.serve(async (req: Request) => {
     // No afecta a las respuestas, prompts ni a la lógica del bot. Apagado salvo SEARCH_LOG_ENABLED='true'.
     const busquedasDelTurno = new Map<string, BusquedaBot>()
     let envioAceptadoPorProveedor = false
-    function anotarBusqueda(b: BusquedaBot) {
-        try { busquedasDelTurno.set(claveBusqueda(b), b) } catch { /* nunca interfiere con el flujo */ }
+    // `soloSiFalta`: no sobrescribe una consulta ya comprobada (un fallo posterior, p. ej. de la 2.ª llamada al modelo,
+    // no debe degradar el precio verificado a «sin importe» ni a error de tarifas).
+    function anotarBusqueda(b: BusquedaBot, soloSiFalta = false) {
+        try {
+            const clave = claveBusqueda(b)
+            if (soloSiFalta && busquedasDelTurno.has(clave)) return
+            busquedasDelTurno.set(clave, b)
+        } catch { /* nunca interfiere con el flujo */ }
     }
 
     let conversationLockAcquired = await tryAcquireConversationLock()
@@ -2346,7 +2352,9 @@ Deno.serve(async (req: Request) => {
             }
         } catch (e) {
             const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : (e as Error).message
-            if (availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: null }] } }) // si el cálculo lanzó antes de anotar; la clave evita duplicar
+            // Solo si el cálculo del precio lanzó ANTES de anotar. Si el precio ya estaba comprobado y anotado, el fallo es de la
+            // generación de la respuesta (2.ª llamada al modelo) y el resultado comprobado se conserva intacto.
+            if (availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: null }] } }, true)
             console.error(`[whatsapp-bot] ##COTIZAR## segunda llamada falló (${reason})`)
 
             const motivo = fallbackReasonFromError(e)

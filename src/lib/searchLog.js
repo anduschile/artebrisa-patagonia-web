@@ -16,7 +16,28 @@ export function telemetriaHabilitada({ flag, readOnly, url }) {
 const env = () => (typeof import.meta !== 'undefined' && import.meta.env) || {}
 const versionCliente = () => (typeof __CLIENT_VERSION__ !== 'undefined' ? __CLIENT_VERSION__ : 'local')
 
-export const nuevoIdBusqueda = () => globalThis.crypto.randomUUID()
+/**
+ * UUID v4 aleatorio para UNA búsqueda. Segura: nunca lanza y no hace nada si la telemetría está apagada (devuelve null,
+ * y registrarBusqueda/confirmarPresentacion ignoran un id nulo). Usa crypto.randomUUID y, si no existe o falla,
+ * getRandomValues; sin ninguna de las dos devuelve null (la búsqueda del visitante sigue igual).
+ */
+export function nuevoIdBusqueda() {
+    try {
+        if (!habilitada()) return null
+        const c = globalThis.crypto
+        if (c && typeof c.randomUUID === 'function') {
+            try { const id = c.randomUUID(); if (typeof id === 'string') return id } catch { /* se prueba el respaldo */ }
+        }
+        if (c && typeof c.getRandomValues === 'function') {
+            const b = c.getRandomValues(new Uint8Array(16))
+            b[6] = (b[6] & 0x0f) | 0x40
+            b[8] = (b[8] & 0x3f) | 0x80
+            const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('')
+            return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+        }
+    } catch { /* nunca bloquea la búsqueda */ }
+    return null
+}
 
 const esCLP = v => Number.isFinite(v) && Math.round(v) > 0
 
@@ -25,7 +46,7 @@ const esCLP = v => Number.isFinite(v) && Math.round(v) > 0
  * @param {{id:string, source:string, scope:'general'|'unit', lang?:string|null, checkIn:string, checkOut:string, guests?:number|null,
  *          resultado: {tipo:'disponible', unidades:{code:string,total:number|null}[]}
  *                   | {tipo:'ninguna', motivo:'occupied'|'capacity'}
- *                   | {tipo:'error', codigo:'availability_error'|'unexpected_error'}}} d
+ *                   | {tipo:'error', codigo:'availability_error'|'unexpected_error'|'availability_unverified'|'rates_error'|'quote_invalid'}}} d
  */
 export function armarEventoBusqueda(d) {
     const noches = nightDates(d.checkIn, d.checkOut).length
@@ -56,7 +77,11 @@ export function armarEventoBusqueda(d) {
     }
     const vacio = { result_count: 0, unit_codes: [], totals: {}, rates_status: 'not_requested' }
     if (r.tipo === 'ninguna') return { ...base, ...vacio, result: 'none', none_reason: r.motivo, error_code: null }
-    if (r.tipo === 'error') return { ...base, ...vacio, result: 'error', none_reason: null, error_code: r.codigo }
+    if (r.tipo === 'error') {
+        // result 'error' = disponibilidad NO verificada. rates_error: falló la lectura de tarifas; quote_invalid: cotización inválida.
+        const tarifas = r.codigo === 'rates_error' ? 'error' : r.codigo === 'quote_invalid' ? 'invalid' : 'not_requested'
+        return { ...base, ...vacio, rates_status: tarifas, result: 'error', none_reason: null, error_code: r.codigo }
+    }
     return null
 }
 
