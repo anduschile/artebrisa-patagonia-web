@@ -26,13 +26,13 @@ test('valores inválidos: negativos, cero adultos, decimales, vacíos, NaN', () 
     assert.deepEqual(v('3', '2'), { ok: true, total: 5 }, 'texto numérico entero')
 })
 
-test('capacidad desconocida no se inventa ni rechaza por capacidad', () => {
+test('capacidad desconocida no se inventa ni se confirma como apta', () => {
     assert.equal(capacidadUnidad({ capacity_total: null }), null)
     assert.equal(capacidadUnidad({ capacity_total: 0 }), null)
     assert.equal(capacidadUnidad({ capacity_total: -3 }), null)
     assert.equal(capacidadUnidad({ capacity_total: '5' }), null)
     assert.equal(capacidadUnidad({ capacidad_total: 9 }), null, 'solo capacity_total')
-    assert.equal(validarHuespedes({ adults: 40, children: 0, capacidad: null }).ok, true)
+    assert.deepEqual(validarHuespedes({ adults: 40, children: 0, capacidad: null }), { ok: false, motivo: 'desconocida' })
     assert.equal(capacidadMaximaCatalogo([{ capacity_total: 2 }, { capacity_total: 6 }, { capacity_total: null }]), 6)
     assert.equal(capacidadMaximaCatalogo([]), null)
 })

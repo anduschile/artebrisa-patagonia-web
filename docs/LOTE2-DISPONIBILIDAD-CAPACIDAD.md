@@ -42,3 +42,14 @@ filtros PostgREST, orden, `limit/offset`, conteo exacto y un `max_rows` de 1.000
 
 ## Rollback
 Revertir el PR de este lote en `main` (`git revert -m 1 <merge>`) y dejar que Vercel despliegue; no hay migraciones, ni cambios de Supabase, ni de variables de entorno.
+
+## Revisión previa a la fusión
+- Preview: el 5 dic 2026 se confirmó visualmente `VITE_READ_ONLY=true` para el entorno Preview en Vercel; no se cambió ninguna variable ni se revelaron otras.
+- La ficha reutiliza `search.overCapacityCta` (ya traducido) en el aviso de exceso; se prueba el enlace dentro de ese aviso y su URL.
+- Capacidad desconocida: la ficha no avanza. Si alguna unidad activa del catálogo carece de capacidad confiable, la búsqueda informa error técnico; no se anuncia un máximo parcial como si fuera el máximo de todo el catálogo.
+- Paginación: se rechazan conteos no enteros, negativos o no finitos, cambios de total entre páginas, páginas con IDs repetidos y respuestas que exceden el total informado.
+- Los conteos y páginas son consultas separadas: no garantizan una instantánea transaccional ante cambios simultáneos que mantengan el mismo total. Tampoco reemplazan la validación definitiva del backend al reservar.
+- Se conserva el evento existente de consulta también para exceso de capacidad; no se añaden eventos.
+- El buscador permite consultar grupos de más de 20 personas para mostrar el mismo mensaje comercial, calculado desde el catálogo.
+- La validación adicional del PR ejecuta `npm test`, build y el control de regresión en GitHub Actions. La suite E2E del Lote 1 sigue ejecutándose sin cambios en su workflow.
+- Windows bloqueó iniciar procesos locales durante esta revisión; los resultados nuevos deben atribuirse a las ejecuciones de GitHub Actions enlazadas en el PR.

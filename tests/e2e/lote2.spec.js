@@ -112,7 +112,10 @@ test.describe('Lote 2 · capacidad y grupos grandes', () => {
         test('6 huéspedes se rechazan, con enlace a WhatsApp, sin consultar reservas', async ({ page, net }) => {
             await consultar(page, net, { adultos: 6, ninos: 0 })
             await expect(rechazo(page)).toBeVisible()
-            await expect(page.getByRole('link', { name: /WhatsApp/i }).first()).toBeVisible()
+            const aviso = page.getByText(/admite hasta 5 huéspedes en total/).locator('..')
+            const contacto = aviso.getByRole('link', { name: 'Consultar por WhatsApp', exact: true })
+            await expect(contacto).toBeVisible()
+            await expect(contacto).toHaveAttribute('href', /^https:\/\/wa\.me\/\d{8,15}\?text=/)
             await expect(page.getByText('Nombre completo *')).toHaveCount(0)
             expect(net.restReads.filter(r => r.table === 'core_reservations')).toHaveLength(0)
         })
@@ -154,4 +157,38 @@ test.describe('Lote 2 · fecha local de Puerto Natales', () => {
             }
         })
     }
+})
+
+test.describe('Lote 2 · casos de revisión', () => {
+    test('un grupo de 21 puede consultar y recibe el mensaje comercial, sin consultar reservas', async ({ page, net }) => {
+        net.units = [CHILCO, CIRUELILLO]
+        await abrirHome(page)
+        await buscar(page, { checkIn, checkOut, guests: 21 })
+        await expect(resultados(page).getByTestId('exceso-capacidad')).toBeVisible()
+        await expect(resultados(page).getByText(/admiten hasta 6 huéspedes/)).toBeVisible()
+        const contacto = resultados(page).getByRole('link', { name: 'Consultar por WhatsApp', exact: true })
+        await expect(contacto).toHaveAttribute('href', /^https:\/\/wa\.me\/\d{8,15}\?text=/)
+        expect(net.restReads.filter(r => r.table === 'core_reservations')).toHaveLength(0)
+    })
+
+    test('ficha sin capacidad verificable no avanza ni consulta reservas', async ({ page, net }) => {
+        net.units = [{ ...CHILCO, capacity_total: null }]
+        await page.goto('/unidad/cab-chilco')
+        const form = page.locator('form:has(input[type="date"]):visible').first()
+        await form.locator('input[type="date"]').nth(0).fill(checkIn)
+        await form.locator('input[type="date"]').nth(1).fill(checkOut)
+        await page.getByRole('button', { name: /verificar disponibilidad/i }).click()
+        await expect(page.getByText(/No podemos verificar la capacidad de este alojamiento/)).toBeVisible()
+        await expect(page.getByText('Nombre completo *')).toHaveCount(0)
+        expect(net.restReads.filter(r => r.table === 'core_reservations')).toHaveLength(0)
+    })
+
+    test('catálogo con capacidad faltante informa error técnico, no anuncia un máximo parcial', async ({ page, net }) => {
+        net.units = [CHILCO, { ...CIRUELILLO, capacity_total: null }]
+        await abrirHome(page)
+        await buscar(page, { checkIn, checkOut, guests: 7 })
+        await expect(page.getByText('Error al consultar disponibilidad. Intenta nuevamente.')).toBeVisible()
+        await expect(resultados(page).getByTestId('exceso-capacidad')).toHaveCount(0)
+        await expect(resultados(page).getByRole('link', { name: /ver y reservar/i })).toHaveCount(0)
+    })
 })

@@ -350,6 +350,7 @@
             "dateOrder": "Check-out must be after check-in",
             "overCapacity": "This accommodation sleeps up to {{max}} guests in total (adults and children). Please choose another one or message us on WhatsApp if you are travelling as a group.",
             "guestsInvalid": "Please enter a valid number of adults and children.",
+            "capacityUnknown": "We cannot verify this accommodation's capacity. Contact us on WhatsApp before continuing.",
             "childrenMin": "The number of children cannot be negative",
             "adultsMin": "At least 1 adult is required",
             "availability": "Error checking availability: {{message}}",

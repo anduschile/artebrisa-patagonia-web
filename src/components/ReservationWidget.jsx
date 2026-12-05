@@ -504,6 +504,7 @@ export default function ReservationWidget({ unit }) {
         if (!g.ok) {
             if (g.motivo === 'adultos') return t('booking.errors.adultsMin')
             if (g.motivo === 'ninos') return t('booking.errors.childrenMin')
+            if (g.motivo === 'desconocida') return t('booking.errors.capacityUnknown')
             if (g.motivo === 'excede') return t('booking.errors.overCapacity', { max: g.max })
             return t('booking.errors.guestsInvalid')
         }
@@ -672,7 +673,7 @@ export default function ReservationWidget({ unit }) {
                                 rel="noopener noreferrer"
                                 className="block mt-1.5 font-semibold underline"
                             >
-                                {t('booking.errors.overCapacityCta')}
+                                {t('search.overCapacityCta')}
                             </a>
                         )}
                     </motion.div>

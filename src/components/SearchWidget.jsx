@@ -151,11 +151,6 @@ export default function SearchWidget() {
 
         try {
             const { available, maxCapacity, overCapacity: excede } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
-            if (excede) {
-                setOverCapacity({ max: maxCapacity })
-                setResults([])
-                return
-            }
             trackCheckAvailability({
                 guests,
                 nights,
@@ -163,6 +158,12 @@ export default function SearchWidget() {
                 resultCount: available.length,
                 pageType: 'home_search',
             })
+            if (excede) {
+                setOverCapacity({ max: maxCapacity })
+                setResults([])
+                return
+            }
+
             setResults(available)
             setTimeout(() => {
                 document.getElementById('search-results')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -230,7 +231,6 @@ export default function SearchWidget() {
                                 <input
                                     type="number"
                                     min={1}
-                                    max={20}
                                     value={guests}
                                     onChange={e => setGuests(enteroDesde(e.target.value, 1))}
                                     className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"

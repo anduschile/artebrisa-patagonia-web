@@ -350,6 +350,7 @@
             "dateOrder": "Das Abreisedatum muss nach dem Anreisedatum liegen",
             "overCapacity": "Diese Unterkunft bietet insgesamt Platz für bis zu {{max}} Gäste (Erwachsene und Kinder). Bitte wählen Sie eine andere oder schreiben Sie uns per WhatsApp, wenn Sie als Gruppe reisen.",
             "guestsInvalid": "Bitte geben Sie eine gültige Anzahl an Erwachsenen und Kindern ein.",
+            "capacityUnknown": "Wir können die Kapazität dieser Unterkunft nicht bestätigen. Bitte kontaktieren Sie uns vor dem Fortfahren per WhatsApp.",
             "childrenMin": "Die Anzahl der Kinder darf nicht negativ sein",
             "adultsMin": "Mindestens 1 Erwachsener erforderlich",
             "availability": "Fehler bei der Verfügbarkeitsprüfung: {{message}}",

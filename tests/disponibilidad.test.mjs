@@ -151,13 +151,39 @@ test('búsqueda: sin disponibilidad por fechas es distinto de exceso de capacida
     assert.deepEqual({ over: r.overCapacity, n: r.available.length }, { over: false, n: 0 })
 })
 
-test('capacidad desconocida: no se inventa (la unidad no se ofrece y no cuenta para el máximo)', async () => {
+test('catálogo con capacidad desconocida: error técnico, nunca un máximo inventado', async () => {
     const units = [{ id: 'X', code: 'X', capacity_total: null, is_active: true }, { id: 'Y', code: 'Y', capacity_total: 3, is_active: true }]
-    const client = crearClienteFalso({ core_units: units, core_reservations: [] })
-    const r = await buscarUnidades(client, { check_in: '2027-03-02', check_out: '2027-03-05', guests: 2 })
-    assert.deepEqual(r.available.map(u => u.code), ['Y'])
-    assert.equal(r.maxCapacity, 3)
-    const sinDatos = await buscarUnidades(crearClienteFalso({ core_units: [units[0]], core_reservations: [] }), { check_in: '2027-03-02', check_out: '2027-03-05', guests: 50 })
-    assert.equal(sinDatos.overCapacity, false)
-    assert.equal(sinDatos.maxCapacity, null)
+    for (const guests of [2, 50]) {
+        const client = crearClienteFalso({ core_units: units, core_reservations: [] })
+        await assert.rejects(buscarUnidades(client, { check_in: '2027-03-02', check_out: '2027-03-05', guests }), /capacidad/)
+        assert.equal(client.llamadas.filter(l => l.tabla === 'core_reservations').length, 0)
+    }
+})
+
+test('paginación: total cambiante, páginas repetidas y conteos inválidos nunca confirman disponibilidad', async () => {
+    const params = { check_in: '2027-03-02', check_out: '2027-03-05' }
+    const a = res(1, 'U1', '2027-03-01', '2027-03-09')
+    const b = res(2, 'U2', '2027-03-01', '2027-03-09')
+    function respuestas(pages) {
+        let n = 0
+        return { from() {
+            const q = { select() { return q }, in() { return q }, lt() { return q }, gt() { return q },
+                order() { return q }, range() { return q }, eq() { return q },
+                then(resolve, reject) { return Promise.resolve(pages[n++]).then(resolve, reject) } }
+            return q
+        } }
+    }
+    await assert.rejects(leerReservasSolapadas(respuestas([
+        { data: [a], count: 2 }, { data: [b], count: 1 },
+    ]), params), /total cambió/)
+    await assert.rejects(leerReservasSolapadas(respuestas([
+        { data: [a], count: 2 }, { data: [a], count: 2 },
+    ]), params), /repetida/)
+    for (const count of [NaN, Infinity, -1, 1.5, '2']) {
+        await assert.rejects(leerReservasSolapadas(respuestas([{ data: [], count }]), params), /total válido/)
+    }
+    await assert.rejects(leerReservasSolapadas(respuestas([{ data: [a, b], count: 1 }]), params), /inconsistente/)
+    await assert.rejects(leerReservasSolapadas(respuestas([
+        { data: [a], count: 2 }, { data: [], count: 2 },
+    ]), params), /incompleta/)
 })

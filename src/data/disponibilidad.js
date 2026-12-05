@@ -28,6 +28,7 @@ export async function leerReservasSolapadas(client, { unit_id = null, check_in, 
     const filas = []
     let desde = 0
     let total = null
+    const ids = new Set()
     for (;;) {
         let q = client
             .from('core_reservations')
@@ -42,10 +43,16 @@ export async function leerReservasSolapadas(client, { unit_id = null, check_in, 
         const { data, error, count } = await q
         if (error) throw new Error(`disponibilidad: ${error.message}`)
         if (!Array.isArray(data)) throw new Error('disponibilidad: respuesta inválida')
-        if (typeof count !== 'number') throw new Error('disponibilidad: el servidor no informó el total; no se puede confirmar que la lectura esté completa')
+        if (!Number.isSafeInteger(count) || count < 0) throw new Error('disponibilidad: el servidor no informó un total válido; no se puede confirmar que la lectura esté completa')
+        if (total !== null && count !== total) throw new Error('disponibilidad: el total cambió durante la consulta; vuelve a intentar')
         total = count
+        for (const row of data) {
+            if (!row.id || ids.has(row.id)) throw new Error('disponibilidad: página inválida o repetida; lectura incompleta')
+            ids.add(row.id)
+        }
         filas.push(...data)
-        if (filas.length >= total) break
+        if (filas.length > total) throw new Error('disponibilidad: respuesta inconsistente con el total')
+        if (filas.length === total) break
         // El servidor puede entregar menos filas que las pedidas (límite de filas): se continúa desde lo recibido.
         if (data.length === 0) throw new Error(`disponibilidad: lectura incompleta (${filas.length} de ${total})`)
         desde += data.length
