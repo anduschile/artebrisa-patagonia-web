@@ -187,3 +187,16 @@ test('paginación: total cambiante, páginas repetidas y conteos inválidos nunc
         { data: [a], count: 2 }, { data: [], count: 2 },
     ]), params), /incompleta/)
 })
+
+test('el máximo requiere el catálogo completo incluso si el servidor solo entrega 7 unidades por página', async () => {
+    const units = Array.from({ length: 25 }, (_, i) => ({
+        id: 'U-' + String(i).padStart(3, '0'), code: 'U-' + i, capacity_total: 2, is_active: true,
+    }))
+    units.push({ id: 'Z-ULTIMA', code: 'GRANDE', capacity_total: 6, is_active: true })
+    const client = crearClienteFalso({ core_units: units, core_reservations: [] }, { maxRows: 7 })
+    const r = await buscarUnidades(client, { check_in: '2027-03-02', check_out: '2027-03-05', guests: 6 })
+    assert.equal(r.overCapacity, false)
+    assert.equal(r.maxCapacity, 6)
+    assert.deepEqual(r.available.map(u => u.code), ['GRANDE'])
+    assert.equal(client.llamadas.filter(q => q.tabla === 'core_units').length, 4)
+})

@@ -192,3 +192,13 @@ test.describe('Lote 2 · casos de revisión', () => {
         await expect(resultados(page).getByRole('link', { name: /ver y reservar/i })).toHaveCount(0)
     })
 })
+
+test('Lote 2 · máximo del catálogo completo con límite de 1 fila por respuesta', async ({ page, net }) => {
+    net.units = [CHILCO, CIRUELILLO]
+    net.maxRows = 1
+    await abrirHome(page)
+    await buscar(page, { checkIn, checkOut, guests: 6 })
+    await expect(resultados(page).getByRole('heading', { name: 'Cabaña Ciruelillo' })).toBeVisible()
+    await expect(resultados(page).getByTestId('exceso-capacidad')).toHaveCount(0)
+    expect(net.restReads.filter(r => r.table === 'core_units' && r.query.includes('offset=1')).length).toBeGreaterThan(0)
+})

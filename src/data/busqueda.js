@@ -2,17 +2,14 @@
 //  - exceso de capacidad: `guests` supera la capacidad de TODA unidad individual (maxCapacity sale de los datos);
 //  - sin disponibilidad por fechas: caben, pero están ocupadas (available vacío);
 //  - error técnico: lanza una excepción (jamás se interpreta como disponibilidad).
-import { leerConflictos } from './disponibilidad'
+import { leerConflictos, leerPaginasCompletas } from './disponibilidad'
 import { capacidadUnidad, capacidadMaximaCatalogo } from './capacidad'
 
 export async function buscarUnidades(client, { check_in, check_out, guests }, ahoraMs = Date.now()) {
-    const unitsRes = await client
+    const units = await leerPaginasCompletas(() => client
         .from('core_units')
-        .select('id, name, code, unit_type, capacity_total, bed_config, description, description_en, description_de, description_pt, base_price, is_active')
-        .eq('is_active', true)
-    if (unitsRes.error) throw new Error(`getAvailableUnits: ${unitsRes.error.message}`)
-    if (!Array.isArray(unitsRes.data)) throw new Error('getAvailableUnits: catálogo inválido')
-    const units = unitsRes.data
+        .select('id, name, code, unit_type, capacity_total, bed_config, description, description_en, description_de, description_pt, base_price, is_active', { count: 'exact' })
+        .eq('is_active', true))
     if (units.some(unit => capacidadUnidad(unit) === null)) {
         throw new Error('getAvailableUnits: no se puede verificar la capacidad de todo el catálogo')
     }

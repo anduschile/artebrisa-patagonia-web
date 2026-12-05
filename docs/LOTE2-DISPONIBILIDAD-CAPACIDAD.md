@@ -53,3 +53,5 @@ Revertir el PR de este lote en `main` (`git revert -m 1 <merge>`) y dejar que Ve
 - El buscador permite consultar grupos de más de 20 personas para mostrar el mismo mensaje comercial, calculado desde el catálogo.
 - La validación adicional del PR ejecuta `npm test`, build y el control de regresión en GitHub Actions. La suite E2E del Lote 1 sigue ejecutándose sin cambios en su workflow.
 - Windows bloqueó iniciar procesos locales durante esta revisión; los resultados nuevos deben atribuirse a las ejecuciones de GitHub Actions enlazadas en el PR.
+
+- El catálogo activo también se lee paginado y con conteo exacto antes de calcular su capacidad máxima. Se prueba con límites de 7 unidades por página (unitaria) y 1 por respuesta (E2E): una unidad de mayor capacidad en la última página no se pierde.

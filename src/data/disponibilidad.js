@@ -20,25 +20,18 @@ export function bloqueaAhora(reserva, ahoraMs = Date.now()) {
 }
 
 /**
- * Lee TODAS las reservas que se solapan con [check_in, check_out) (opcionalmente de una unidad).
- * @param {object} client cliente supabase (o equivalente)
- * @returns {Promise<Array<{id, unit_id, check_in, check_out, status, created_at}>>}
+ * Lee y verifica todas las páginas de una consulta reconstruible, con conteo exacto e IDs únicos.
+ * Se usa tanto para reservas solapadas como para el catálogo activo: un catálogo recortado tampoco es confiable.
  */
-export async function leerReservasSolapadas(client, { unit_id = null, check_in, check_out }) {
+export async function leerPaginasCompletas(crearConsulta) {
     const filas = []
     let desde = 0
     let total = null
     const ids = new Set()
     for (;;) {
-        let q = client
-            .from('core_reservations')
-            .select('id, unit_id, check_in, check_out, status, created_at', { count: 'exact' })
-            .in('status', ESTADOS_BLOQUEANTES)
-            .lt('check_in', check_out)
-            .gt('check_out', check_in)
+        const q = crearConsulta()
             .order('id', { ascending: true })
             .range(desde, desde + TAMANO_PAGINA - 1)
-        if (unit_id !== null && unit_id !== undefined) q = q.eq('unit_id', unit_id)
 
         const { data, error, count } = await q
         if (error) throw new Error(`disponibilidad: ${error.message}`)
@@ -59,6 +52,19 @@ export async function leerReservasSolapadas(client, { unit_id = null, check_in, 
         if (desde > MAX_FILAS) throw new Error('disponibilidad: demasiadas reservas para verificar')
     }
     return filas
+}
+
+/** Consulta específica de reservas; el lector común verifica todas las páginas. */
+export function leerReservasSolapadas(client, { unit_id = null, check_in, check_out }) {
+    return leerPaginasCompletas(() => {
+        let q = client.from('core_reservations')
+            .select('id, unit_id, check_in, check_out, status, created_at', { count: 'exact' })
+            .in('status', ESTADOS_BLOQUEANTES)
+            .lt('check_in', check_out)
+            .gt('check_out', check_in)
+        if (unit_id !== null && unit_id !== undefined) q = q.eq('unit_id', unit_id)
+        return q
+    })
 }
 
 /** Reservas que bloquean hoy el rango pedido (ya sin consultas vencidas). */
