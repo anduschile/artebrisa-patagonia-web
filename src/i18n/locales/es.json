@@ -361,6 +361,8 @@
             "overCapacity": "Este alojamiento admite hasta {{max}} huéspedes en total (adultos y niños). Elige otro alojamiento o escríbenos por WhatsApp si viajas en grupo.",
             "quoteLoading": "Estamos calculando el total de tu estadía. Espera un momento e inténtalo otra vez.",
             "quoteError": "No pudimos obtener las tarifas para esas fechas, así que no podemos mostrarte un total confiable. Reintenta o escríbenos por WhatsApp.",
+            "quoteInvalid": "No pudimos confirmar un precio válido para esas fechas, así que no podemos continuar con la reserva en línea. Consúltanos por WhatsApp.",
+            "quoteInvalidCta": "Consultar por WhatsApp",
             "guestsInvalid": "Ingresa un número válido de adultos y niños.",
             "capacityUnknown": "No podemos verificar la capacidad de este alojamiento. Contáctanos por WhatsApp antes de continuar.",
             "childrenMin": "El número de niños no puede ser negativo",

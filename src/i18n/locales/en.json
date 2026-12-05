@@ -361,6 +361,8 @@
             "overCapacity": "This accommodation sleeps up to {{max}} guests in total (adults and children). Please choose another one or message us on WhatsApp if you are travelling as a group.",
             "quoteLoading": "We are calculating the total for your stay. Please wait a moment and try again.",
             "quoteError": "We couldn't get the rates for those dates, so we can't show you a reliable total. Please retry or message us on WhatsApp.",
+            "quoteInvalid": "We couldn't confirm a valid price for those dates, so we can't continue with the online booking. Please contact us on WhatsApp.",
+            "quoteInvalidCta": "Ask on WhatsApp",
             "guestsInvalid": "Please enter a valid number of adults and children.",
             "capacityUnknown": "We cannot verify this accommodation's capacity. Contact us on WhatsApp before continuing.",
             "childrenMin": "The number of children cannot be negative",

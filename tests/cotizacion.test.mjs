@@ -186,3 +186,83 @@ test('el enlace del buscador a la ficha conserva fechas, personas y total; round
     assert.equal(armarParametrosEstadia({ checkIn: '2027-02-01', checkOut: '2027-01-31', guests: 2 }), '')
     assert.equal(armarParametrosEstadia({ checkIn: '', checkOut: '', guests: 0 }), '')
 })
+
+// ── Correcciones previas a la aprobación (validación integral, aceptación ligada al precio) ──
+import { validarCotizacion, aceptacionVigente, cambioDePrecioPendiente } from '../src/data/cotizacion.js'
+
+const vig = { unitId: 'u-1', checkIn: '2027-01-29', checkOut: '2027-01-31' }
+const buena = () => ({ unitId: 'u-1', checkIn: '2027-01-29', checkOut: '2027-01-31', total: 220000, nights: 2, perNight: [110000, 110000], avg: 110000 })
+
+test('validarCotizacion: acepta una cotización completa y coherente', () => {
+    assert.deepEqual(validarCotizacion(buena(), vig), { ok: true })
+})
+
+test('validarCotizacion: rechaza ausente, de otra unidad o de otras fechas', () => {
+    assert.equal(validarCotizacion(null, vig).motivo, 'ausente')
+    assert.equal(validarCotizacion(undefined, vig).motivo, 'ausente')
+    assert.equal(validarCotizacion({ ...buena(), unitId: 'u-2' }, vig).motivo, 'obsoleta')
+    assert.equal(validarCotizacion({ ...buena(), checkOut: '2027-01-30' }, vig).motivo, 'obsoleta')
+    assert.equal(validarCotizacion({ ...buena(), checkIn: '2027-01-28' }, vig).motivo, 'obsoleta')
+})
+
+test('validarCotizacion: rechaza noches que no coinciden con la estadía', () => {
+    assert.equal(validarCotizacion({ ...buena(), nights: 3 }, vig).motivo, 'noches')
+    assert.equal(validarCotizacion({ ...buena(), perNight: [110000] }, vig).motivo, 'noches')
+    assert.equal(validarCotizacion(buena(), { ...vig, checkOut: '2027-01-29' }).motivo, 'obsoleta')
+})
+
+test('validarCotizacion: rechaza totales e importes cero, negativos, no finitos o no numéricos', () => {
+    for (const total of [0, -5, NaN, Infinity, '220000', null]) {
+        assert.equal(validarCotizacion({ ...buena(), total }, vig).ok, false, `total ${total}`)
+    }
+    for (const n of [0, -1, NaN, Infinity, '110000', null]) {
+        assert.equal(validarCotizacion({ ...buena(), perNight: [110000, n] }, vig).motivo, 'importe', `noche ${n}`)
+    }
+})
+
+test('validarCotizacion: la suma de las noches debe ser exactamente el total', () => {
+    assert.equal(validarCotizacion({ ...buena(), total: 220001 }, vig).motivo, 'suma')
+    assert.equal(validarCotizacion({ ...buena(), perNight: [100000, 110000] }, vig).motivo, 'suma')
+})
+
+test('tarifa base cero, ausente o inválida y noches sin precio: no hay cotización (null), jamás $0', async () => {
+    const rango = { check_in: '2027-01-29', check_out: '2027-01-31' }
+    for (const base of [0, null, undefined, -100, 'abc']) {
+        const c = crearClienteFalso({ core_unit_daily_rates: [] })
+        const m = await cotizarUnidades(c, [{ id: 'u-x', base_price: base }], rango)
+        assert.equal(m.get('u-x'), null, `base ${String(base)}`)
+    }
+    // Una sola noche sin precio válido deja sin cotizar toda la estadía.
+    const c = crearClienteFalso({ core_unit_daily_rates: [tarifa(1, 'u-x', '2027-01-29', 90000)] })
+    assert.equal((await cotizarUnidades(c, [{ id: 'u-x', base_price: 0 }], rango)).get('u-x'), null)
+    // Tarifa especial inválida (0 o negativa) con base válida: esa noche usa la base (no es error).
+    const c2 = crearClienteFalso({ core_unit_daily_rates: [tarifa(2, 'u-y', '2027-01-29', 0), tarifa(3, 'u-y', '2027-01-30', -5)] })
+    const q = (await cotizarUnidades(c2, [{ id: 'u-y', base_price: 50000 }], rango)).get('u-y')
+    assert.equal(q.total, 100000)
+})
+
+const base = { quoted: 270000, checkIn: '2027-02-01', checkOut: '2027-02-04' }
+const prefill = { checkIn: base.checkIn, checkOut: base.checkOut, quoted: base.quoted }
+const en = (checkOut, total) => ({ unitId: 'u-1', checkIn: base.checkIn, checkOut, total })
+
+test('aceptación ligada a unidad, fechas e importe exactos', () => {
+    const acep = en('2027-02-04', 300000)
+    assert.equal(aceptacionVigente(acep, en('2027-02-04', 300000)), true)
+    assert.equal(aceptacionVigente(acep, en('2027-02-04', 310000)), false)   // importe distinto
+    assert.equal(aceptacionVigente(acep, en('2027-02-05', 300000)), false)   // fechas distintas
+    assert.equal(aceptacionVigente(acep, { ...en('2027-02-04', 300000), unitId: 'u-2' }), false) // otra unidad
+    assert.equal(aceptacionVigente(null, en('2027-02-04', 300000)), false)
+})
+
+test('cambio de precio: aviso, aceptación, otras fechas, regreso a las originales y segunda modificación', () => {
+    let aceptada = null
+    const estado = (checkOut, total) => cambioDePrecioPendiente({ prefill, vigente: en(checkOut, total), aceptada })
+    assert.equal(estado('2027-02-04', 270000), null)                              // mismo precio: sin aviso
+    assert.deepEqual(estado('2027-02-04', 300000), { before: 270000, after: 300000 })
+    aceptada = en('2027-02-04', 300000)                                           // acepta 300.000
+    assert.equal(estado('2027-02-04', 300000), null)
+    assert.equal(estado('2027-02-05', 400000), null)                              // otras fechas: no se compara con la búsqueda
+    assert.equal(estado('2027-02-04', 300000), null)                              // vuelve a las originales: sigue aceptado ese importe
+    assert.deepEqual(estado('2027-02-04', 330000), { before: 270000, after: 330000 }) // segunda modificación: se vuelve a pedir
+    assert.equal(estado('2027-02-04', 0), null)                                   // sin cotización válida no hay "cambio": lo bloquea la validación
+})

@@ -69,3 +69,41 @@ export async function cotizarUnidades(client, units, { check_in, check_out }) {
     const tarifas = await leerTarifas(client, { unitIds: units.map(u => u.id), check_in, check_out })
     return new Map(units.map(u => [u.id, cotizar({ overrides: tarifas.get(u.id), basePrice: u.base_price, checkIn: check_in, checkOut: check_out })]))
 }
+
+/**
+ * Valida integralmente una cotización ANTES de avanzar o escribir algo (huésped, reserva):
+ * corresponde a la unidad y a las fechas vigentes, noches coincidentes, importes positivos y finitos
+ * y suma de noches = total. Nunca "repara" ni inventa precios.
+ * @param {{unitId:string, checkIn:string, checkOut:string, total:number, nights:number, perNight:number[]}|null} q
+ * @param {{unitId:string, checkIn:string, checkOut:string}} vigente  unidad y fechas actuales del formulario
+ * @returns {{ok:true}|{ok:false, motivo:'ausente'|'obsoleta'|'noches'|'importe'|'suma'}}
+ */
+export function validarCotizacion(q, vigente) {
+    if (!q || typeof q !== 'object') return { ok: false, motivo: 'ausente' }
+    if (q.unitId !== vigente.unitId || q.checkIn !== vigente.checkIn || q.checkOut !== vigente.checkOut) return { ok: false, motivo: 'obsoleta' }
+    const noches = nightDates(vigente.checkIn, vigente.checkOut).length
+    if (noches === 0 || q.nights !== noches || !Array.isArray(q.perNight) || q.perNight.length !== noches) return { ok: false, motivo: 'noches' }
+    const valido = v => typeof v === 'number' && Number.isFinite(v) && v > 0
+    if (!valido(q.total) || !q.perNight.every(valido)) return { ok: false, motivo: 'importe' }
+    if (q.perNight.reduce((s, p) => s + p, 0) !== q.total) return { ok: false, motivo: 'suma' }
+    return { ok: true }
+}
+
+/** La aceptación de un cambio de precio vale SOLO para la unidad, fechas e importe exactos que se aceptaron. */
+export function aceptacionVigente(aceptada, { unitId, checkIn, checkOut, total }) {
+    return !!aceptada && aceptada.unitId === unitId && aceptada.checkIn === checkIn
+        && aceptada.checkOut === checkOut && aceptada.total === total
+}
+
+/**
+ * ¿Hay un cambio de precio sin aceptar? Solo se compara con el total de la búsqueda cuando las fechas
+ * son las mismas con que se cotizó allí.
+ * @returns {{before:number, after:number}|null}
+ */
+export function cambioDePrecioPendiente({ prefill, vigente, aceptada }) {
+    if (!prefill?.quoted || !(vigente.total > 0)) return null
+    if (vigente.checkIn !== prefill.checkIn || vigente.checkOut !== prefill.checkOut) return null
+    if (vigente.total === prefill.quoted) return null
+    if (aceptacionVigente(aceptada, vigente)) return null
+    return { before: prefill.quoted, after: vigente.total }
+}

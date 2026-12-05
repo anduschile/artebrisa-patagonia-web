@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -7,6 +7,7 @@ import { findOrCreateGuest } from '../data/guests'
 import { getConflicts, createInquiryReservation } from '../data/reservations'
 import { cotizarUnidades } from '../data/units'
 import { leerParametrosEstadia } from '../data/estadiaUrl'
+import { validarCotizacion, cambioDePrecioPendiente } from '../data/cotizacion'
 import { formatCLP } from '../data/unitDefaults'
 import { WHATSAPP_NUMBER, buildWaUrl } from '../config/contact'
 import { capacidadUnidad, enteroDesde, validarHuespedes } from '../data/capacidad'
@@ -403,7 +404,7 @@ export default function ReservationWidget({ unit }) {
     const [adults, setAdults] = useState(prefillOk?.guests ?? 1)
     const [children, setChildren] = useState(0)
     const [avisoUrl, setAvisoUrl] = useState(() => prefill && !prefill.ok)
-    const [precioAceptado, setPrecioAceptado] = useState(false)
+    const [precioAceptado, setPrecioAceptado] = useState(null) // { unitId, checkIn, checkOut, total } exactos aceptados
     const [reintentoTarifas, setReintentoTarifas] = useState(0)
     const [fullName, setFullName] = useState('')
     const [email, setEmail] = useState('')
@@ -442,7 +443,11 @@ export default function ReservationWidget({ unit }) {
         let vigente = true
         setQuoteState({ key: quoteKey, status: 'loading', data: null })
         cotizarUnidades([unit], { check_in: checkIn, check_out: checkOut })
-            .then(m => { if (vigente) setQuoteState({ key: quoteKey, status: 'ok', data: m.get(unit.id) ?? null }) })
+            .then(m => {
+                const d = m.get(unit.id) ?? null
+                // La cotización lleva la unidad y las fechas con que se calculó: se revalida antes de usarla.
+                if (vigente) setQuoteState({ key: quoteKey, status: 'ok', data: d ? { ...d, unitId: unit.id, checkIn, checkOut } : null })
+            })
             .catch(err => {
                 console.error('Error calculating price:', err)
                 if (vigente) setQuoteState({ key: quoteKey, status: 'error', data: null })
@@ -459,11 +464,29 @@ export default function ReservationWidget({ unit }) {
         nights: quoteActual?.data?.nights ?? 0,
         perNight: quoteActual?.data?.perNight ?? [],
     }
+    // Validación integral: sin ella (tarifa base 0/ausente, noches sin precio, datos de otra unidad o fechas)
+    // no hay cotización utilizable: no se avanza, no se escribe nada y no se inventa un precio.
+    const validez = nights > 0 && !quote.loading && !quote.error
+        ? validarCotizacion(quoteActual?.data, { unitId: unit.id, checkIn, checkOut }) : { ok: false, motivo: 'pendiente' }
+    quote.valida = validez.ok
+    quote.invalida = nights > 0 && !quote.loading && !quote.error && !validez.ok
+    if (!quote.valida) { quote.total = 0; quote.avg = 0; quote.perNight = [] }
 
     // Si el total ya no coincide con el de la búsqueda (mismas fechas), se informa antes de continuar.
-    const cambioPrecio = prefillOk?.quoted && quote.total > 0 && checkIn === prefillOk.checkIn && checkOut === prefillOk.checkOut
-        && quote.total !== prefillOk.quoted && !precioAceptado
-        ? { before: prefillOk.quoted, after: quote.total } : null
+    // La aceptación vale solo para unidad, fechas e importe exactos: si cambia la cotización, se vuelve a pedir.
+    const cambioPrecio = quote.valida
+        ? cambioDePrecioPendiente({ prefill: prefillOk, vigente: { unitId: unit.id, checkIn, checkOut, total: quote.total }, aceptada: precioAceptado })
+        : null
+
+    // Estado vigente para descartar respuestas asíncronas de otro rango o de otra cantidad de personas.
+    const claveDisp = `${unit.id}|${checkIn}|${checkOut}|${Number(adults)}|${Number(children)}`
+    const claveDispRef = useRef(claveDisp)
+    claveDispRef.current = claveDisp
+    useEffect(() => {
+        // Cualquier cambio de fechas o personas invalida avisos y consultas de disponibilidad anteriores.
+        setConflictMsg(null)
+        if (step === 1) setLoading(false)
+    }, [claveDisp])
 
     // Al llegar desde el buscador se vuelven a verificar capacidad y disponibilidad (misma lógica del Lote 2).
     useEffect(() => {
@@ -476,9 +499,11 @@ export default function ReservationWidget({ unit }) {
             setError(err)
             return
         }
+        const clave = claveDispRef.current
+        const vigenteAun = () => vigente && claveDispRef.current === clave // fechas y personas siguen siendo las consultadas
         getConflicts({ unit_id: unit.id, check_in: prefillOk.checkIn, check_out: prefillOk.checkOut })
-            .then(c => { if (vigente && c.length > 0) setConflictMsg(t('booking.errors.unavailable')) })
-            .catch(e => { if (vigente) setError(t('booking.errors.availability', { message: e.message })) })
+            .then(c => { if (vigenteAun() && c.length > 0) setConflictMsg(t('booking.errors.unavailable')) })
+            .catch(e => { if (vigenteAun()) setError(t('booking.errors.availability', { message: e.message })) })
         return () => { vigente = false }
     }, [unit.id])
 
@@ -510,12 +535,16 @@ export default function ReservationWidget({ unit }) {
         }
         if (quote.loading) { setError(t('booking.errors.quoteLoading')); return }
         if (quote.error) { setError(t('booking.errors.quoteError')); return }
+        if (!quote.valida) { setError(t('booking.errors.quoteInvalid')); return }
         if (cambioPrecio) { setError(null); return } // el aviso de cambio de precio está a la vista: debe aceptarse
         setError(null)
         setConflictMsg(null)
         setLoading(true)
+        const clave = claveDispRef.current
         try {
             const conflicts = await getConflicts({ unit_id: unit.id, check_in: checkIn, check_out: checkOut })
+            // Si mientras tanto cambiaron fechas o personas, esta respuesta es de otro rango: se descarta.
+            if (claveDispRef.current !== clave) return
             trackCheckAvailability({
                 unitId: unit.id,
                 unitName: unit.name,
@@ -530,9 +559,9 @@ export default function ReservationWidget({ unit }) {
                 setStep(2)
             }
         } catch (e) {
-            setError(t('booking.errors.availability', { message: e.message }))
+            if (claveDispRef.current === clave) setError(t('booking.errors.availability', { message: e.message }))
         } finally {
-            setLoading(false)
+            if (claveDispRef.current === clave) setLoading(false)
         }
     }
 
@@ -541,6 +570,9 @@ export default function ReservationWidget({ unit }) {
         if (!unit?.id) { setError(t('booking.errors.noUnit')); return }
         if (!validarHuespedes({ adults, children, capacidad: capacidadUnidad(unit) }).ok) { setStep(1); setError(validateDates() || t('booking.errors.guestsInvalid')); return }
         if (quote.loading || quote.error) { setStep(1); setError(t(quote.error ? 'booking.errors.quoteError' : 'booking.errors.quoteLoading')); return }
+        // Antes de CUALQUIER escritura (huésped o reserva): cotización válida y cambio de precio aceptado.
+        if (!quote.valida) { setStep(1); setError(t('booking.errors.quoteInvalid')); return }
+        if (cambioPrecio) { setStep(1); setError(null); return }
         if (!fullName.trim()) { setError(t('booking.errors.nameRequired')); return }
 
         // Teléfono y email son obligatorios: sin al menos uno de los dos no hay
@@ -556,6 +588,9 @@ export default function ReservationWidget({ unit }) {
         setFieldErrors({ phone: null, email: null })
         setError(null)
         setLoading(true)
+        const claveEnvio = claveDispRef.current
+        const montoEnvio = quote.total
+        const primeraNoche = quote.perNight[0]
         try {
             const [channel_id, guest_id] = await Promise.all([
                 getWebChannelId(),
@@ -564,6 +599,8 @@ export default function ReservationWidget({ unit }) {
 
             // Double-check availability before inserting
             const conflicts = await getConflicts({ unit_id: unit.id, check_in: checkIn, check_out: checkOut })
+            // La reserva solo se crea con la misma estadía y el mismo importe que se validaron al enviar.
+            if (claveDispRef.current !== claveEnvio) { setStep(1); setLoading(false); return }
             if (conflicts.length > 0) {
                 setConflictMsg(t('booking.errors.justTaken'))
                 setStep(1)
@@ -580,7 +617,7 @@ export default function ReservationWidget({ unit }) {
                 adults,
                 children,
                 notes,
-                quoted_total: quote.total,
+                quoted_total: montoEnvio,
                 quoted_nights: quote.nights,
                 quoted_currency: 'CLP'
             })
@@ -591,12 +628,7 @@ export default function ReservationWidget({ unit }) {
             })
 
             // Primera noche de la misma cotización verificada (sin consultas aparte ni respaldo silencioso a la tarifa base)
-            const priceFirstNight = quote.perNight[0] ?? 0
-
-            if (priceFirstNight <= 0) {
-                setError(t('booking.errors.noAmount'))
-                return
-            }
+            const priceFirstNight = primeraNoche
 
             // Save reservation ID and price, advance to step 3 (payment with Card Payment Brick)
             setReservationId(reservation.id)
@@ -725,11 +757,24 @@ export default function ReservationWidget({ unit }) {
                                     <span className="text-xs font-bold text-primary-600">{t('booking.consult')}</span>
                                 )}
                             </div>
+                            {quote.invalida && (
+                                <div role="alert" data-testid="cotizacion-invalida" className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-800 space-y-1.5">
+                                    <p>{t('booking.errors.quoteInvalid')}</p>
+                                    <a
+                                        href={buildWaUrl(`Hola! Quisiera consultar el precio de ${unit.name || unit.code} del ${checkIn} al ${checkOut} para ${Number(adults) + Number(children)} personas.`)}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="block font-semibold underline"
+                                    >
+                                        {t('booking.errors.quoteInvalidCta')}
+                                    </a>
+                                </div>
+                            )}
                             {!quote.loading && quote.total > 0 && <UsdEstimate clp={quote.total} showCharge />}
                             {cambioPrecio && (
                                 <div role="alert" data-testid="cambio-precio" className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-800 space-y-2">
                                     <p>{t('booking.priceChanged', { before: formatCLP(cambioPrecio.before, lang), after: formatCLP(cambioPrecio.after, lang) })}</p>
-                                    <button type="button" onClick={() => setPrecioAceptado(true)} className="font-bold underline">{t('booking.priceChangedAck')}</button>
+                                    <button type="button" onClick={() => setPrecioAceptado({ unitId: unit.id, checkIn, checkOut, total: cambioPrecio.after })} className="font-bold underline">{t('booking.priceChangedAck')}</button>
                                 </div>
                             )}
                         </div>

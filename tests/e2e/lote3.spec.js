@@ -292,3 +292,163 @@ test.describe('Lote 3 · tarifa base "Desde" sin fechas', () => {
         await expect(totalFicha(page)).toHaveCount(0)
     })
 })
+
+// ── Correcciones previas a la aprobación del PR ──
+const verificar = page => page.getByRole('button', { name: /verificar disponibilidad/i })
+const paso2 = page => page.getByText('Nombre completo *')
+const sinEscrituras = net => expect(net.writes).toEqual([]) // ni huésped, ni reserva, ni pago, ni mensaje
+
+test.describe('Lote 3 · sin cotización válida no se avanza ni se escribe', () => {
+    const casos = [
+        ['tarifa base cero y sin tarifas', 0, []],
+        ['tarifa base ausente', null, []],
+        ['tarifa base inválida (negativa)', -90000, []],
+        ['solo algunas noches con tarifa y base cero', 0, 'parcial'],
+    ]
+    for (const [nombre, basePrice, tarifas] of casos) {
+        test(`${nombre}: aviso en pantalla, WhatsApp, y no se llega al registro de huésped`, async ({ page, net }) => {
+            net.units = UNITS.map(u => (u.id === LUPINO.id ? { ...u, base_price: basePrice } : u))
+            net.rates = tarifas === 'parcial' ? [tarifa(LUPINO.id, checkIn, 90000)] : tarifas
+            await ficha(page)
+            const aviso = vis(page, 'cotizacion-invalida')
+            await expect(aviso).toBeVisible()
+            await expect(aviso).toContainText(/no pudimos confirmar un precio válido/i)
+            await expect(aviso.getByRole('link', { name: /whatsapp/i })).toBeVisible()
+            await expect(totalFicha(page)).toHaveCount(0)
+            await expect(formFicha(page)).not.toContainText(/\$\s?0(?!\.)/) // nunca "$0"
+
+            await verificar(page).click()
+            await expect(paso2(page)).toHaveCount(0)
+            await expect(txt(page, /no pudimos confirmar un precio válido/i)).toBeVisible()
+            sinEscrituras(net)
+        })
+    }
+
+    test('el mensaje existe en los cuatro idiomas', async ({ page, net }) => {
+        net.units = UNITS.map(u => (u.id === LUPINO.id ? { ...u, base_price: 0 } : u))
+        const esperado = { en: /couldn't confirm a valid price/i, de: /keinen gültigen Preis/i, pt: /não conseguimos confirmar um preço válido/i }
+        for (const [lang, re] of Object.entries(esperado)) {
+            await page.goto(`/${lang}/unidad/cab-lupino?checkIn=${checkIn}&checkOut=${checkOut}&guests=2`)
+            await expect(vis(page, 'cotizacion-invalida')).toContainText(re)
+        }
+    })
+
+    test('una cotización válida sigue permitiendo avanzar (control)', async ({ page }) => {
+        await ficha(page)
+        await verificar(page).click()
+        await expect(paso2(page)).toBeVisible()
+    })
+})
+
+test.describe('Lote 3 · la aceptación del cambio de precio queda ligada al importe exacto', () => {
+    test('cambio de fechas, regreso a las originales y segunda modificación del precio', async ({ page, net }) => {
+        net.rates = [tarifa(LUPINO.id, sumar(checkIn, 0), 120000)] // 120.000 + 90.000 + 90.000 = 300.000 (en la búsqueda: 270.000)
+        await ficha(page, '&quoted=270000')
+        const dates = formFicha(page).locator('input[type="date"]')
+        const aviso = vis(page, 'cambio-precio')
+        await expect(aviso).toBeVisible()
+        await aviso.getByRole('button', { name: /entendido/i }).click()
+        await expect(aviso).toHaveCount(0)
+
+        // Otras fechas (4 noches): no se compara con la búsqueda, pero tampoco hay aceptación pendiente.
+        await dates.nth(1).fill(isoInDays(64))
+        await expect(totalFicha(page)).toContainText(clp(390000))
+        await expect(aviso).toHaveCount(0)
+
+        // Vuelve a las originales con el mismo precio ya aceptado: sigue aceptado.
+        await dates.nth(1).fill(checkOut)
+        await expect(totalFicha(page)).toContainText(clp(300000))
+        await expect(aviso).toHaveCount(0)
+
+        // Segunda modificación del precio (otra tarifa) estando en las mismas fechas: hay que aceptar de nuevo.
+        net.rates = [tarifa(LUPINO.id, sumar(checkIn, 0), 120000), tarifa(LUPINO.id, sumar(checkIn, 1), 150000)] // 120.000 + 150.000 + 90.000 = 360.000
+        await dates.nth(1).fill(isoInDays(64))
+        await expect(totalFicha(page)).toContainText(clp(450000))
+        await dates.nth(1).fill(checkOut)
+        await expect(totalFicha(page)).toContainText(clp(360000))
+        await expect(aviso).toBeVisible()
+        await expect(aviso).toContainText(/\$\s?360\.000/)
+        await verificar(page).click()
+        await expect(paso2(page)).toHaveCount(0)              // bloqueado hasta aceptar el nuevo importe
+        await aviso.getByRole('button', { name: /entendido/i }).click()
+        await verificar(page).click()
+        await expect(paso2(page)).toBeVisible()
+        sinEscrituras(net)
+    })
+})
+
+test.describe('Lote 3 · respuestas de disponibilidad obsoletas', () => {
+    test('al llegar desde el buscador: un conflicto del rango anterior no se muestra si ya cambiaron las fechas', async ({ page, net }) => {
+        net.reservations = [blockingReservation(LUPINO.id, sumar(checkIn, -1), sumar(checkOut, 1))] // ocupa SOLO el rango original
+        let retrasar = true // la ficha monta dos widgets (móvil y escritorio): se retrasan las lecturas de la llegada
+        await page.route('**/rest/v1/core_reservations*', async route => {
+            if (retrasar) await new Promise(r => setTimeout(r, 1500))
+            await route.fallback()
+        })
+        await ficha(page)
+        const dates = formFicha(page).locator('input[type="date"]')
+        await page.waitForTimeout(200)
+        await dates.nth(0).fill(isoInDays(120)) // rango libre
+        await dates.nth(1).fill(isoInDays(122))
+        retrasar = false                        // las lecturas siguientes (rango nuevo) ya no se retrasan
+        await page.waitForTimeout(1900)         // llega la respuesta (con conflicto) del rango anterior
+        await expect(txt(page, /esas fechas no están disponibles/i)).toHaveCount(0)
+        await verificar(page).click()
+        await expect(paso2(page)).toBeVisible() // el rango nuevo está libre
+    })
+
+    test('verificar disponibilidad: si cambian las fechas mientras la consulta está pendiente no se avanza con la respuesta vieja', async ({ page, net }) => {
+        let primera = true
+        await page.route('**/rest/v1/core_reservations*', async route => {
+            if (primera) { primera = false; await new Promise(r => setTimeout(r, 1500)) }
+            await route.fallback()
+        })
+        await page.goto('/unidad/cab-lupino')
+        const dates = formFicha(page).locator('input[type="date"]')
+        await dates.nth(0).fill(checkIn)
+        await dates.nth(1).fill(checkOut)
+        await expect(totalFicha(page)).toContainText(clp(270000))
+        await verificar(page).click()           // consulta pendiente (rango A, libre)
+        await dates.nth(1).fill(sumar(checkOut, 2)) // el visitante cambia el rango mientras tanto
+        await page.waitForTimeout(1900)         // llega la respuesta de A
+        await expect(paso2(page)).toHaveCount(0)    // no se avanza con la disponibilidad de otro rango
+        await expect(verificar(page)).toBeEnabled()
+        await verificar(page).click()           // ahora sí, con el rango vigente
+        await expect(paso2(page)).toBeVisible()
+    })
+
+    test('verificar disponibilidad: un conflicto del rango anterior no aparece sobre el rango nuevo', async ({ page, net }) => {
+        net.reservations = [blockingReservation(LUPINO.id, sumar(checkIn, -1), sumar(checkOut, 1))]
+        let primera = true
+        await page.route('**/rest/v1/core_reservations*', async route => {
+            if (primera) { primera = false; await new Promise(r => setTimeout(r, 1500)) }
+            await route.fallback()
+        })
+        await page.goto('/unidad/cab-lupino')
+        const dates = formFicha(page).locator('input[type="date"]')
+        await dates.nth(0).fill(checkIn)
+        await dates.nth(1).fill(checkOut)
+        await expect(totalFicha(page)).toContainText(clp(270000))
+        await verificar(page).click()           // A está ocupado: su respuesta tarda
+        await dates.nth(0).fill(isoInDays(120))
+        await dates.nth(1).fill(isoInDays(122))
+        await page.waitForTimeout(1900)
+        await expect(txt(page, /esas fechas no están disponibles/i)).toHaveCount(0)
+        await expect(paso2(page)).toHaveCount(0)
+    })
+
+    test('cambiar la cantidad de personas durante la consulta también descarta la respuesta pendiente', async ({ page }) => {
+        let primera = true
+        await page.route('**/rest/v1/core_reservations*', async route => {
+            if (primera) { primera = false; await new Promise(r => setTimeout(r, 1500)) }
+            await route.fallback()
+        })
+        await ficha(page)
+        await page.waitForTimeout(1700) // termina la consulta automática de llegada
+        primera = true
+        await verificar(page).click()
+        await formFicha(page).locator('input[type="number"]').nth(1).fill('1') // 1 niño (el total se mantiene en 2)
+        await page.waitForTimeout(1900)
+        await expect(paso2(page)).toHaveCount(0)
+    })
+})

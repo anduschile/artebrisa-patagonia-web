@@ -67,3 +67,13 @@ Verificado en lectura sobre producción (5-dic-2026, sin modificar nada): para e
 ## Rollback
 
 `git revert -m 1 <merge>`; sin migraciones ni variables de entorno.
+
+## Correcciones previas a la aprobación del PR #10
+
+Hallazgos de la revisión y su solución (misma rama; sin tocar Edge Functions, Mercado Pago, GA4, Supabase ni migraciones):
+
+1. **Reserva sin cotización válida.** Con tarifa base 0/ausente/inválida o noches sin precio, `cotizarUnidades` devolvía `null`, el estado quedaba `ok` con total 0 y los controladores solo comprobaban carga y error. Ahora `validarCotizacion` (`src/data/cotizacion.js`) exige: cotización de la unidad y fechas vigentes, noches = estadía, importes (total y cada noche) numéricos, finitos y > 0, y suma de noches = total. Sin eso: aviso en es/en/de/pt con enlace a WhatsApp, no se avanza al paso 2 y `handleSubmit` se detiene **antes** de `findOrCreateGuest` y `createInquiryReservation`. La comprobación de la primera noche ya no ocurre después de crear la solicitud.
+2. **Aceptación ligada al precio.** `precioAceptado` pasó de booleano a `{ unitId, checkIn, checkOut, total }`. Solo vale para ese importe exacto (`aceptacionVigente`); si la cotización cambia de nuevo, el aviso reaparece y bloquea el avance (`cambioDePrecioPendiente`, también antes de escribir).
+3. **Respuestas obsoletas de disponibilidad.** Clave vigente (`unidad|entrada|salida|adultos|niños`) en una referencia: la consulta automática de llegada y `handleCheckAvailability` descartan toda respuesta (conflicto, error, avance, `loading`) cuya clave ya no coincide; `handleSubmit` además aborta antes de crear la reserva si cambió la estadía. Un cambio de fechas o personas limpia avisos previos.
+
+Pruebas: 8 unitarias (`tests/cotizacion.test.mjs`) y 11 casos E2E × 2 proyectos (`tests/e2e/lote3.spec.js`: base cero/ausente/negativa/parcial, cuatro idiomas, aceptación con cambio de fechas, regreso y segunda modificación, tres escenarios de respuesta retrasada y cambio de personas). Con el `ReservationWidget` anterior fallan 10 de 11 en escritorio (queda solo el control de camino feliz); con el nuevo pasan. Todas con la red aislada del Lote 1 (`net.writes` vacío).
