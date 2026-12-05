@@ -19,16 +19,40 @@ function json(route, body, status = 200) {
     return route.fulfill({ status, contentType: 'application/json', headers: CORS, body: JSON.stringify(body) })
 }
 
-/** Aplica los filtros `col=eq.valor` de PostgREST sobre filas de prueba. */
-function filterRows(rows, params) {
-    return rows.filter(row => {
+/**
+ * Emula lo esencial de PostgREST sobre filas de prueba: filtros eq/neq/in/lt/lte/gt/gte, order, limit/offset,
+ * conteo exacto (Prefer: count=exact → Content-Range) y un LÍMITE DE FILAS del servidor (max_rows) que recorta
+ * la respuesta sin avisar, como Supabase. Sin esto, cargar un array completo no reproduciría el truncamiento.
+ */
+function consultar(rows, params, { maxRows = 1000 } = {}) {
+    const RESERVADOS = new Set(['select', 'order', 'limit', 'offset'])
+    const valor = raw => raw.replace(/^"(.*)"$/, '$1')
+    let out = rows.filter(row => {
         for (const [col, raw] of params.entries()) {
-            if (!raw.startsWith('eq.')) continue
-            const want = raw.slice(3)
-            if (col in row && String(row[col]) !== want) return false
+            if (RESERVADOS.has(col) || !(col in row)) continue
+            const punto = raw.indexOf('.')
+            const op = raw.slice(0, punto), arg = raw.slice(punto + 1)
+            const x = row[col]
+            if (op === 'eq' && String(x) !== arg) return false
+            if (op === 'neq' && String(x) === arg) return false
+            if (op === 'lt' && !(x < arg)) return false
+            if (op === 'lte' && !(x <= arg)) return false
+            if (op === 'gt' && !(x > arg)) return false
+            if (op === 'gte' && !(x >= arg)) return false
+            if (op === 'in' && !arg.replace(/^\(|\)$/g, '').split(',').map(valor).includes(String(x))) return false
         }
         return true
     })
+    const total = out.length
+    const orden = params.get('order')
+    if (orden) {
+        const [col, dir] = orden.split('.')
+        out = [...out].sort((a, b) => (a[col] < b[col] ? -1 : a[col] > b[col] ? 1 : 0) * (dir === 'desc' ? -1 : 1))
+    }
+    const offset = Number(params.get('offset') || 0)
+    const limite = Math.min(params.has('limit') ? Number(params.get('limit')) : Infinity, maxRows)
+    const filas = out.slice(offset, offset + limite)
+    return { filas, total, offset }
 }
 
 /** Rutas de API/backend del propio origen: bloqueadas incluso con GET. */
@@ -89,6 +113,14 @@ export function clasificar({ url: rawUrl, method, origin }) {
 export async function installNetworkGuard(page, baseURL, opts = {}) {
     const state = {
         reservations: opts.reservations ?? [],
+        /** Unidades que devuelve core_units (reasignable dentro de la prueba antes de navegar). */
+        units: opts.units ?? UNITS,
+        /** Límite de filas del servidor simulado (Supabase: 1.000 por defecto). */
+        maxRows: opts.maxRows ?? 1000,
+        /** Si es true, las lecturas de core_reservations responden 500 (error técnico). */
+        failReservations: false,
+        /** Lecturas REST atendidas (tabla + parámetros), para comprobar filtros. */
+        restReads: [],
         /** Peticiones peligrosas que se bloquearon: escrituras, funciones, pagos. */
         writes: [],
         /** Eventos de analítica bloqueados (informativo). */
@@ -126,17 +158,21 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
                 return route.fulfill({ status: 204, headers: CORS })
             case 'supabase-lectura': {
                 const table = url.pathname.replace('/rest/v1/', '')
-                let rows = []
-                if (table === 'core_units') rows = filterRows(UNITS, url.searchParams)
-                else if (table === 'core_reservations') rows = filterRows(state.reservations, url.searchParams)
-                // core_unit_daily_rates y demás: sin filas → tarifa base
+                state.restReads.push({ table, query: url.search })
+                if (table === 'core_reservations' && state.failReservations) {
+                    return json(route, { message: 'error simulado' }, 500)
+                }
+                const fuente = table === 'core_units' ? state.units : table === 'core_reservations' ? state.reservations : [] // otras tablas: sin filas → tarifa base
+                const { filas, total, offset } = consultar(fuente, url.searchParams, { maxRows: state.maxRows })
                 const wantsObject = (req.headers()['accept'] || '').includes('vnd.pgrst.object')
                 if (wantsObject) {
-                    return rows.length
-                        ? json(route, rows[0])
+                    return filas.length
+                        ? json(route, filas[0])
                         : json(route, { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned', details: 'The result contains 0 rows', hint: null }, 406)
                 }
-                return json(route, rows)
+                const contar = (req.headers()['prefer'] || '').includes('count=exact')
+                const extra = contar ? { 'content-range': filas.length ? `${offset}-${offset + filas.length - 1}/${total}` : `*/${total}` } : {}
+                return route.fulfill({ status: 200, contentType: 'application/json', headers: { ...CORS, ...extra, 'access-control-expose-headers': 'content-range' }, body: JSON.stringify(filas) })
             }
         }
     })

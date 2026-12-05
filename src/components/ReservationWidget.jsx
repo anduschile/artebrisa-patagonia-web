@@ -7,7 +7,9 @@ import { findOrCreateGuest } from '../data/guests'
 import { getConflicts, createInquiryReservation } from '../data/reservations'
 import { getDailyRatesForRange } from '../data/units'
 import { formatCLP } from '../data/unitDefaults'
-import { WHATSAPP_NUMBER } from '../config/contact'
+import { WHATSAPP_NUMBER, buildWaUrl } from '../config/contact'
+import { capacidadUnidad, enteroDesde, validarHuespedes } from '../data/capacidad'
+import { hoyLocal, mananaLocal } from '../lib/fechaLocal'
 import { UsdEstimate } from './PriceTag'
 import { assertWritable } from '../lib/previewGuard'
 import { loadMercadoPago } from '../lib/loadMercadoPago'
@@ -18,13 +20,12 @@ import {
 import { useLang } from '../i18n/LangContext'
 
 // ─── helpers ────────────────────────────────────────────────
+// Fecha comercial en la zona horaria del establecimiento (no UTC, no la del navegador).
 function todayStr() {
-    return new Date().toISOString().slice(0, 10)
+    return hoyLocal()
 }
 function tomorrowStr() {
-    const d = new Date()
-    d.setDate(d.getDate() + 1)
-    return d.toISOString().slice(0, 10)
+    return mananaLocal()
 }
 function nightCount(ci, co) {
     if (!ci || !co) return 0
@@ -422,6 +423,7 @@ export default function ReservationWidget({ unit }) {
     const [loading, setLoading] = useState(false)
     const [error, setError] = useState(null)
     const [conflictMsg, setConflictMsg] = useState(null)
+    const [capacityMax, setCapacityMax] = useState(null) // capacidad de la unidad cuando se excede
     const [quote, setQuote] = useState({ total: 0, avg: 0, loading: false, nights: 0 })
     const [fieldErrors, setFieldErrors] = useState({ phone: null, email: null })
     const [done, setDone] = useState(null) // { reservation, guest }
@@ -498,14 +500,27 @@ export default function ReservationWidget({ unit }) {
         if (!checkIn) return t('booking.errors.checkInRequired')
         if (!checkOut) return t('booking.errors.checkOutRequired')
         if (checkOut <= checkIn) return t('booking.errors.dateOrder')
-        if (adults < 1) return t('booking.errors.adultsMin')
+        const g = validarHuespedes({ adults, children, capacidad: capacidadUnidad(unit) })
+        if (!g.ok) {
+            if (g.motivo === 'adultos') return t('booking.errors.adultsMin')
+            if (g.motivo === 'ninos') return t('booking.errors.childrenMin')
+            if (g.motivo === 'desconocida') return t('booking.errors.capacityUnknown')
+            if (g.motivo === 'excede') return t('booking.errors.overCapacity', { max: g.max })
+            return t('booking.errors.guestsInvalid')
+        }
         return null
     }
 
     async function handleCheckAvailability(e) {
         e.preventDefault()
         const err = validateDates()
-        if (err) { setError(err); return }
+        setCapacityMax(null)
+        if (err) {
+            const g = validarHuespedes({ adults, children, capacidad: capacidadUnidad(unit) })
+            if (!g.ok && g.motivo === 'excede') setCapacityMax(g.max)
+            setError(err)
+            return
+        }
         setError(null)
         setConflictMsg(null)
         setLoading(true)
@@ -534,6 +549,7 @@ export default function ReservationWidget({ unit }) {
     async function handleSubmit(e) {
         e.preventDefault()
         if (!unit?.id) { setError(t('booking.errors.noUnit')); return }
+        if (!validarHuespedes({ adults, children, capacidad: capacidadUnidad(unit) }).ok) { setStep(1); setError(validateDates() || t('booking.errors.guestsInvalid')); return }
         if (!fullName.trim()) { setError(t('booking.errors.nameRequired')); return }
 
         // Teléfono y email son obligatorios: sin al menos uno de los dos no hay
@@ -650,6 +666,16 @@ export default function ReservationWidget({ unit }) {
                         className="mx-6 mb-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm"
                     >
                         {error || conflictMsg}
+                        {capacityMax !== null && step === 1 && (
+                            <a
+                                href={buildWaUrl(`Hola! Quisiera consultar por un grupo de ${Number(adults) + Number(children)} personas (${unit.name || unit.code}).`)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="block mt-1.5 font-semibold underline"
+                            >
+                                {t('search.overCapacityCta')}
+                            </a>
+                        )}
                     </motion.div>
                 )}
             </AnimatePresence>
@@ -714,8 +740,8 @@ export default function ReservationWidget({ unit }) {
                                 type="number"
                                 value={adults}
                                 min={1}
-                                max={unit.capacidad_total || unit.capacity || 20}
-                                onChange={e => setAdults(parseInt(e.target.value) || 1)}
+                                step={1}
+                                onChange={e => setAdults(enteroDesde(e.target.value, 1))}
                                 className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"
                             />
                         </div>
@@ -725,8 +751,8 @@ export default function ReservationWidget({ unit }) {
                                 type="number"
                                 value={children}
                                 min={0}
-                                max={20}
-                                onChange={e => setChildren(parseInt(e.target.value) || 0)}
+                                step={1}
+                                onChange={e => setChildren(enteroDesde(e.target.value, 0))}
                                 className="w-full border border-slate-300 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"
                             />
                         </div>

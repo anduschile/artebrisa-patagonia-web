@@ -123,6 +123,9 @@
         "noResultsSuffix": "Versuchen Sie andere Daten oder fragen Sie uns auf WhatsApp.",
         "resultsCount_one": "{{count}} Unterkunft verfügbar",
         "resultsCount_other": "{{count}} Unterkünfte verfügbar",
+        "overCapacityTitle": "Ihre Gruppe ist größer als unsere einzelnen Unterkünfte",
+        "overCapacityBody": "Unsere einzelnen Unterkünfte bieten Platz für bis zu {{max}} Gäste. Wenn Sie in einer größeren Gruppe reisen, kontaktieren Sie uns per WhatsApp, um weitere Unterkunftsmöglichkeiten zu erfragen.",
+        "overCapacityCta": "Per WhatsApp anfragen",
         "viewAndBook": "Ansehen und buchen"
     },
     "footer": {
@@ -345,6 +348,10 @@
             "checkInRequired": "Bitte wählen Sie das Anreisedatum",
             "checkOutRequired": "Bitte wählen Sie das Abreisedatum",
             "dateOrder": "Das Abreisedatum muss nach dem Anreisedatum liegen",
+            "overCapacity": "Diese Unterkunft bietet insgesamt Platz für bis zu {{max}} Gäste (Erwachsene und Kinder). Bitte wählen Sie eine andere oder schreiben Sie uns per WhatsApp, wenn Sie als Gruppe reisen.",
+            "guestsInvalid": "Bitte geben Sie eine gültige Anzahl an Erwachsenen und Kindern ein.",
+            "capacityUnknown": "Wir können die Kapazität dieser Unterkunft nicht bestätigen. Bitte kontaktieren Sie uns vor dem Fortfahren per WhatsApp.",
+            "childrenMin": "Die Anzahl der Kinder darf nicht negativ sein",
             "adultsMin": "Mindestens 1 Erwachsener erforderlich",
             "availability": "Fehler bei der Verfügbarkeitsprüfung: {{message}}",
             "unavailable": "Leider sind diese Daten nicht verfügbar. Bitte wählen Sie andere Daten.",

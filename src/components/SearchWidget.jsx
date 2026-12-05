@@ -1,7 +1,10 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { getAvailableUnits } from '../data/units'
+import { searchUnits } from '../data/units'
+import { enteroDesde } from '../data/capacidad'
+import { hoyLocal } from '../lib/fechaLocal'
+import { buildWaUrl } from '../config/contact'
 import { getUnitImage } from '../data/unitImages'
 import { unitSlug } from '../data/unitSlug'
 import { localizedDescription } from '../data/unitDescription'
@@ -102,7 +105,7 @@ function ResultCard({ unit }) {
 }
 
 export default function SearchWidget() {
-    const today = new Date().toISOString().split('T')[0]
+    const today = hoyLocal()
     const { t } = useTranslation()
     const lang = useLang()
 
@@ -112,6 +115,7 @@ export default function SearchWidget() {
     const [results, setResults]     = useState(null)
     const [loading, setLoading]     = useState(false)
     const [apiError, setApiError]   = useState(null)
+    const [overCapacity, setOverCapacity] = useState(null) // { max } si el grupo supera a toda unidad individual
     const [formError, setFormError] = useState(null)
     const reportedResults = useRef(null)
 
@@ -142,10 +146,11 @@ export default function SearchWidget() {
         setFormError(null)
         setApiError(null)
         setResults(null)
+        setOverCapacity(null)
         setLoading(true)
 
         try {
-            const available = await getAvailableUnits({ check_in: checkIn, check_out: checkOut, guests })
+            const { available, maxCapacity, overCapacity: excede } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
             trackCheckAvailability({
                 guests,
                 nights,
@@ -153,6 +158,12 @@ export default function SearchWidget() {
                 resultCount: available.length,
                 pageType: 'home_search',
             })
+            if (excede) {
+                setOverCapacity({ max: maxCapacity })
+                setResults([])
+                return
+            }
+
             setResults(available)
             setTimeout(() => {
                 document.getElementById('search-results')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -220,9 +231,8 @@ export default function SearchWidget() {
                                 <input
                                     type="number"
                                     min={1}
-                                    max={20}
                                     value={guests}
-                                    onChange={e => setGuests(Math.max(1, parseInt(e.target.value) || 1))}
+                                    onChange={e => setGuests(enteroDesde(e.target.value, 1))}
                                     className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"
                                 />
                             </div>
@@ -268,7 +278,25 @@ export default function SearchWidget() {
 
                     {results !== null && !loading && (
                         <div className="mt-6">
-                            {results.length === 0 ? (
+                            {overCapacity ? (
+                                <div className="text-center py-12 px-4 bg-white rounded-2xl shadow-md border border-slate-100" data-testid="exceso-capacidad">
+                                    <p className="text-4xl mb-3">👨‍👩‍👧‍👦</p>
+                                    <h3 className="font-bold text-slate-800 text-lg mb-2">
+                                        {t('search.overCapacityTitle')}
+                                    </h3>
+                                    <p className="text-slate-500 text-sm max-w-md mx-auto mb-4">
+                                        {t('search.overCapacityBody', { max: overCapacity.max })}
+                                    </p>
+                                    <a
+                                        href={buildWaUrl(`Hola! Somos un grupo de ${guests} personas y quisiéramos consultar opciones de alojamiento del ${checkIn} al ${checkOut}.`)}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-flex items-center gap-2 px-5 py-2.5 bg-green-600 hover:bg-green-700 text-white font-bold text-sm rounded-xl transition-colors"
+                                    >
+                                        {t('search.overCapacityCta')}
+                                    </a>
+                                </div>
+                            ) : results.length === 0 ? (
                                 <div className="text-center py-12 px-4 bg-white rounded-2xl shadow-md border border-slate-100">
                                     <p className="text-4xl mb-3">😔</p>
                                     <h3 className="font-bold text-slate-800 text-lg mb-2">

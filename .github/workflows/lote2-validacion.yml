@@ -1,0 +1,34 @@
+name: Validación Lote 2
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lote2-validacion-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validar:
+    if: github.head_ref == 'fix/lote2-disponibilidad-capacidad'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Pruebas unitarias
+        run: npm test
+      - name: Build
+        run: npm run build
+      - run: npx playwright install --with-deps chromium
+      - name: Detección de recursión y control corregido (servidor local aislado)
+        run: node scripts/e2e-regresion-recursion.mjs --control
