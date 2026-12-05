@@ -243,8 +243,12 @@ export function trackSelectItem({ listId, listName, unit }) {
     track('select_item', { item_list_id: listId, item_list_name: listName, items: [item] })
 }
 
-export function trackCheckAvailability({ unitId, unitName, guests, nights, available, resultCount, pageType }) {
+export function trackCheckAvailability({ unitId, unitName, guests, nights, available, resultCount, pageType, checkInMonth, leadTimeBucket, searchSource }) {
     const params = { guests, available, page_type: pageType }
+    // Parámetros agregados (Lote 4): sin fechas exactas, ids de búsqueda, unidades ni importes.
+    if (checkInMonth != null) params.checkin_month = checkInMonth
+    if (leadTimeBucket) params.lead_time_bucket = leadTimeBucket
+    if (searchSource) params.search_source = searchSource
     if (unitId != null) params.unit_id = unitId
     if (unitName) params.unit_name = unitName
     if (Number.isFinite(nights) && nights > 0) params.nights = nights

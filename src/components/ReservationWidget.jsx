@@ -12,6 +12,7 @@ import { formatCLP } from '../data/unitDefaults'
 import { WHATSAPP_NUMBER, buildWaUrl } from '../config/contact'
 import { capacidadUnidad, enteroDesde, validarHuespedes } from '../data/capacidad'
 import { hoyLocal, mananaLocal } from '../lib/fechaLocal'
+import { nuevoIdBusqueda, registrarBusqueda, confirmarPresentacion, tramoAnticipacion, mesEntrada } from '../lib/searchLog'
 import { UsdEstimate } from './PriceTag'
 import { assertWritable } from '../lib/previewGuard'
 import { loadMercadoPago } from '../lib/loadMercadoPago'
@@ -485,7 +486,15 @@ export default function ReservationWidget({ unit }) {
     // Generación incremental: cada consulta toma un número y solo vale mientras siga siendo el vigente. Así una
     // respuesta vieja se descarta aunque el visitante vuelva a las mismas fechas (A → B → A tiene la misma clave).
     const generacionRef = useRef(0)
+    const [presentacion, setPresentacion] = useState(null) // { id, gen, registrada }: resultado de «Verificar disponibilidad» ya mostrado
     const enviandoRef = useRef(false) // envío de la solicitud en curso (síncrono: cubre doble clic y Enter repetido)
+    // Confirmación de presentación (Lote 4): después de que React pintó el resultado (paso 2, «no disponible», error o
+    // exceso de capacidad) y solo si ninguna fecha ni persona cambió desde entonces (misma generación).
+    useEffect(() => {
+        if (!presentacion || presentacion.gen !== generacionRef.current) return
+        confirmarPresentacion(presentacion.id, presentacion.registrada)
+    }, [presentacion])
+
     useEffect(() => {
         // Cualquier cambio de fechas o personas invalida avisos y consultas de disponibilidad anteriores.
         generacionRef.current += 1
@@ -535,7 +544,18 @@ export default function ReservationWidget({ unit }) {
         setCapacityMax(null)
         if (err) {
             const g = validarHuespedes({ adults, children, capacidad: capacidadUnidad(unit) })
-            if (!g.ok && g.motivo === 'excede') setCapacityMax(g.max)
+            if (!g.ok && g.motivo === 'excede') {
+                setCapacityMax(g.max)
+                // Exceso de capacidad con fechas válidas: búsqueda iniciada por el visitante, sin disponibilidad por capacidad
+                // (distinto de ocupación y de un error técnico). Se registra una vez por intento explícito.
+                if (nights > 0) {
+                    const id = nuevoIdBusqueda()
+                    const registrada = registrarBusqueda({ id, source: 'web_unit', scope: 'unit', lang, checkIn, checkOut, guests: Number(adults) + Number(children), resultado: { tipo: 'ninguna', motivo: 'capacity' } })
+                    setError(err)
+                    setPresentacion({ id, gen: generacionRef.current, registrada })
+                    return
+                }
+            }
             setError(err)
             return
         }
@@ -549,10 +569,19 @@ export default function ReservationWidget({ unit }) {
         const clave = claveDispRef.current
         const gen = ++generacionRef.current
         const vigenteAun = () => claveDispRef.current === clave && generacionRef.current === gen
+        // Registro interno (Lote 4): una fila por búsqueda iniciada con este botón, con el resultado real.
+        // No se registran la comprobación automática de llegada ni la doble verificación previa al pago.
+        const id = nuevoIdBusqueda()
+        const meta = { id, source: 'web_unit', scope: 'unit', lang, checkIn, checkOut, guests: Number(adults) + Number(children) }
+        let registrada = Promise.resolve(false), yaRegistrada = false
+        const registrar = resultado => { if (yaRegistrada) return; yaRegistrada = true; registrada = registrarBusqueda({ ...meta, resultado }) }
         try {
             const conflicts = await getConflicts({ unit_id: unit.id, check_in: checkIn, check_out: checkOut })
             // Si mientras tanto cambiaron fechas o personas (aunque hayan vuelto a las mismas) o hay una consulta más
             // nueva, esta respuesta es obsoleta: se descarta.
+            registrar(conflicts.length > 0
+                ? { tipo: 'ninguna', motivo: 'occupied' }
+                : { tipo: 'disponible', unidades: [{ code: unit.code, total: quote.total }] }) // obsoleta o no, se registra lo comprobado
             if (!vigenteAun()) return
             trackCheckAvailability({
                 unitId: unit.id,
@@ -560,15 +589,24 @@ export default function ReservationWidget({ unit }) {
                 guests: Number(adults) + Number(children),
                 nights,
                 available: conflicts.length === 0,
+                resultCount: conflicts.length === 0 ? 1 : 0,
                 pageType: 'unit_detail',
+                checkInMonth: mesEntrada(checkIn),
+                leadTimeBucket: tramoAnticipacion(checkIn, todayStr()),
+                searchSource: 'web_unit',
             })
             if (conflicts.length > 0) {
                 setConflictMsg(t('booking.errors.unavailable'))
             } else {
                 setStep(2)
             }
+            setPresentacion({ id, gen, registrada })
         } catch (e) {
-            if (vigenteAun()) setError(t('booking.errors.availability', { message: e.message }))
+            registrar({ tipo: 'error', codigo: 'availability_error' })
+            if (vigenteAun()) {
+                setError(t('booking.errors.availability', { message: e.message }))
+                setPresentacion({ id, gen, registrada })
+            }
         } finally {
             if (vigenteAun()) setLoading(false)
         }

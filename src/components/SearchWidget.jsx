@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { searchUnits, cotizarUnidades } from '../data/units'
 import { armarParametrosEstadia } from '../data/estadiaUrl'
 import { UsdEstimate } from './PriceTag'
 import { enteroDesde } from '../data/capacidad'
 import { hoyLocal } from '../lib/fechaLocal'
+import { nuevoIdBusqueda, registrarBusqueda, confirmarPresentacion, tramoAnticipacion, mesEntrada } from '../lib/searchLog'
 import { buildWaUrl } from '../config/contact'
 import { getUnitImage } from '../data/unitImages'
 import { unitSlug } from '../data/unitSlug'
@@ -117,6 +118,8 @@ export default function SearchWidget() {
     const today = hoyLocal()
     const { t } = useTranslation()
     const lang = useLang()
+    const { pathname } = useLocation()
+    const source = /\/trek\/?$/.test(pathname) ? 'web_trek' : 'web_home' // Home o Trek (mismo buscador)
 
     const [checkIn, setCheckIn]     = useState('')
     const [checkOut, setCheckOut]   = useState('')
@@ -131,6 +134,14 @@ export default function SearchWidget() {
     const [stay, setStay]           = useState(null)  // fechas y huéspedes de la búsqueda mostrada
     const reportedResults = useRef(null)
     const searchSeq = useRef(0)                          // ignora respuestas de búsquedas ya reemplazadas
+    const [presentacion, setPresentacion] = useState(null) // { id, seq, registrada } de la búsqueda cuyo resultado se acaba de mostrar
+
+    // Confirmación de presentación: solo DESPUÉS de que React pintó el resultado (también vacío o de error) y solo si
+    // esa búsqueda sigue siendo la vigente. Una respuesta obsoleta nunca llega aquí (no cambia el estado visible).
+    useEffect(() => {
+        if (!presentacion || presentacion.seq !== searchSeq.current) return
+        confirmarPresentacion(presentacion.id, presentacion.registrada)
+    }, [presentacion])
 
     useEffect(() => {
         if (!results || reportedResults.current === results) return
@@ -165,20 +176,37 @@ export default function SearchWidget() {
         setLoading(true)
         const seq = ++searchSeq.current
         const busqueda = { checkIn, checkOut, guests }
+        // Registro interno: una sola fila por búsqueda válida, con el resultado REAL. No bloquea ni afecta al buscador.
+        const id = nuevoIdBusqueda()
+        const meta = { id, source, scope: 'general', lang, checkIn, checkOut, guests }
+        let registrada = Promise.resolve(false), yaRegistrada = false
+        const registrar = resultado => { if (yaRegistrada) return; yaRegistrada = true; registrada = registrarBusqueda({ ...meta, resultado }) }
+        const vigente = () => seq === searchSeq.current
 
         try {
             const { available, maxCapacity, overCapacity: excede } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
-            if (seq !== searchSeq.current) return
+            if (!vigente()) {
+                // Reemplazada antes de mostrarse: se registra lo comprobado, sin presentación ni precios.
+                registrar(excede ? { tipo: 'ninguna', motivo: 'capacity' }
+                    : available.length > 0 ? { tipo: 'disponible', unidades: available.map(u => ({ code: u.code, total: null })), tarifas: 'no_calculadas' }
+                    : { tipo: 'ninguna', motivo: 'occupied' })
+                return
+            }
             trackCheckAvailability({
                 guests,
                 nights,
                 available: available.length > 0,
                 resultCount: available.length,
                 pageType: 'home_search',
+                checkInMonth: mesEntrada(checkIn),
+                leadTimeBucket: tramoAnticipacion(checkIn, today),
+                searchSource: source,
             })
             if (excede) {
+                registrar({ tipo: 'ninguna', motivo: 'capacity' })
                 setOverCapacity({ max: maxCapacity })
                 setResults([])
+                setPresentacion({ id, seq, registrada })
                 return
             }
 
@@ -190,18 +218,27 @@ export default function SearchWidget() {
                     console.error('No se pudieron leer las tarifas:', e)
                     fallaTarifas = true
                 }
-                if (seq !== searchSeq.current) return
+                if (!vigente()) {
+                    registrar({ tipo: 'disponible', unidades: available.map(u => ({ code: u.code, total: null })), tarifas: 'no_calculadas' })
+                    return
+                }
             }
+            registrar(available.length === 0
+                ? { tipo: 'ninguna', motivo: 'occupied' }
+                : { tipo: 'disponible', unidades: available.map(u => ({ code: u.code, total: cotizaciones?.get(u.id)?.total ?? null })) })
             setStay(busqueda)
             setQuotes(cotizaciones)
             setQuoteError(fallaTarifas)
             setResults(available)
+            setPresentacion({ id, seq, registrada })
             setTimeout(() => {
                 document.getElementById('search-results')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
             }, 80)
         } catch {
+            registrar({ tipo: 'error', codigo: 'availability_error' })
             if (seq !== searchSeq.current) return
             setApiError(t('search.errorApi'))
+            setPresentacion({ id, seq, registrada })
         } finally {
             if (seq === searchSeq.current) setLoading(false)
         }

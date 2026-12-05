@@ -64,3 +64,16 @@ test('mismo origen: páginas de la SPA y recursos estáticos siguen permitidos',
         assert.equal(c(`https://sitio.test${p}`), 'continuar', p)
     assert.equal(rutaPublica('/apiary'), true) // "apiary" no es /api/
 })
+
+test('Lote 4: solo log-search (POST/OPTIONS, host Supabase) se intercepta localmente; el resto de funciones sigue bloqueado', () => {
+    const sb = 'https://abc.supabase.co'
+    assert.equal(c(`${sb}/functions/v1/log-search`, 'POST'), 'telemetria-simulada')
+    assert.equal(c(`${sb}/functions/v1/log-search`, 'OPTIONS'), 'telemetria-simulada')
+    assert.equal(c(`${sb}/functions/v1/log-search`, 'GET'), 'escritura')
+    assert.equal(c(`${sb}/functions/v1/log-search/otra`, 'POST'), 'escritura')
+    assert.equal(c(`${sb}/functions/v1/log-searchx`, 'POST'), 'escritura')
+    assert.equal(c(`${sb}/functions/v1/process-payment`, 'POST'), 'escritura')
+    assert.equal(c(`${sb}/functions/v1/whatsapp-bot`, 'POST'), 'escritura')
+    assert.equal(c('https://evil.example/functions/v1/log-search', 'POST'), 'escritura') // fuera de Supabase: bloqueado
+    assert.equal(c('https://sitio.test/functions/v1/log-search', 'POST'), 'escritura') // mismo origen: nunca
+})

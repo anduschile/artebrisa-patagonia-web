@@ -74,13 +74,20 @@ export function rutaPublica(pathname) {
  * sitio puede recibir una escritura. Solo se permite:
  *  - GET/HEAD al mismo origen solo de rutas públicas y recursos estáticos (nunca /api/ ni backend; solo /api/fx se simula, sin llegar al servidor);
  *  - lecturas REST de Supabase, que se responden con datos ficticios (nunca llegan a la red).
- * @returns {{ accion: 'continuar'|'api-simulada'|'analitica'|'escritura'|'externo'|'supabase-lectura'|'supabase-opciones' }}
+ * @returns {{ accion: 'continuar'|'api-simulada'|'analitica'|'escritura'|'externo'|'supabase-lectura'|'supabase-opciones'|'telemetria-simulada' }}
  */
 export function clasificar({ url: rawUrl, method, origin }) {
     const url = new URL(rawUrl)
     if (url.protocol === 'data:' || url.protocol === 'blob:') return { accion: 'continuar' }
 
     const lectura = method === 'GET' || method === 'HEAD'
+
+    // ÚNICA excepción a las Edge Functions (Lote 4): la telemetría de búsquedas `log-search`, que NUNCA sale del navegador:
+    // se intercepta, se guarda su cuerpo para comprobarlo y se responde localmente. Solo POST/OPTIONS, solo esa ruta exacta y solo
+    // en un host de Supabase; cualquier otra función sigue bloqueada.
+    if (url.pathname === '/functions/v1/log-search' && /\.supabase\.co$/.test(url.hostname) && (method === 'POST' || method === 'OPTIONS')) {
+        return { accion: 'telemetria-simulada' }
+    }
 
     // Edge Functions, autenticación y almacenamiento: nunca, con cualquier método y en cualquier host.
     if (/^\/(functions|auth|storage)\/v1\//.test(url.pathname)) return { accion: 'escritura' }
@@ -125,6 +132,12 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
         failRates: false,
         /** Tipo de cambio ficticio que responde /api/fx (null = servicio no disponible, 503). Nunca llega al servidor real. */
         fx: null,
+        /** Eventos de telemetría de búsquedas (log-search) interceptados: cuerpo JSON ya parseado. Nunca llegan a la función real. */
+        telemetry: [],
+        /** Si es true, log-search responde 500 (el sitio debe seguir funcionando). */
+        failTelemetry: false,
+        /** Milisegundos de retraso de la respuesta de log-search (para probar que no bloquea al buscador). */
+        telemetryDelayMs: 0,
         /** Lecturas REST atendidas (tabla + parámetros), para comprobar filtros. */
         restReads: [],
         /** Peticiones peligrosas que se bloquearon: escrituras, funciones, pagos. */
@@ -161,6 +174,17 @@ export async function installNetworkGuard(page, baseURL, opts = {}) {
                 state.simulatedApi.push(`${method} ${url.pathname}`)
                 if (state.fx && url.pathname === '/api/fx') return json(route, state.fx, 200)
                 return json(route, { error: 'fx_unavailable' }, 503)
+            case 'telemetria-simulada': {
+                const cors = { ...CORS, 'access-control-allow-methods': 'POST,OPTIONS' }
+                if (method === 'OPTIONS') return route.fulfill({ status: 204, headers: cors })
+                let cuerpo = null
+                try { cuerpo = JSON.parse(req.postData() || 'null') } catch { cuerpo = { malformado: true } }
+                state.telemetry.push({ cuerpo, cabeceras: { 'content-type': req.headers()['content-type'] } })
+                const responder = () => state.failTelemetry
+                    ? route.fulfill({ status: 500, contentType: 'application/json', headers: cors, body: '{"ok":false}' })
+                    : route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: '{"ok":true,"status":"inserted"}' })
+                return state.telemetryDelayMs ? new Promise(r => setTimeout(r, state.telemetryDelayMs)).then(responder) : responder()
+            }
             case 'supabase-opciones':
                 return route.fulfill({ status: 204, headers: CORS })
             case 'supabase-lectura': {

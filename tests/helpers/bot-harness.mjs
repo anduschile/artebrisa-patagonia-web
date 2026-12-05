@@ -42,6 +42,8 @@ class FakeDb {
         this.seq = 0
         this.hooks = {}
         this.statusReads = 0
+        this.fail = {}          // tabla → true: las lecturas de esa tabla devuelven error (simula caída de la base)
+        this.searchRpc = []     // llamadas a core_search_log_register (Lote 4): { name, args }
     }
     ts() { return new Date(Date.now() + (this.seq++)).toISOString() }
     table(t) {
@@ -58,6 +60,7 @@ class FakeDb {
             rows.push(row)
             return { data: row, error: null }
         }
+        if (q.action === 'select' && this.fail[q.table]) return { data: null, error: { message: 'error simulado de base de datos' } }
         const hit = rows.filter(match)
         if (q.action === 'update') {
             hit.forEach(r => Object.assign(r, q.payload))
@@ -92,7 +95,12 @@ class FakeDb {
                 for (const op of ['eq', 'in', 'gt', 'lt', 'gte', 'lte']) b[op] = (c, v) => { q.filters.push([op, c, v]); return b }
                 return b
             },
-            async rpc(name) {
+            async rpc(name, args) {
+                if (name === 'core_search_log_register') {
+                    db.searchRpc.push({ name, args })
+                    if (db.hooks.searchRpc) return db.hooks.searchRpc(args)
+                    return { data: 'inserted', error: null }
+                }
                 if (name === 'acquire_chat_conversation_lock') {
                     db.conversations[0].processing_lock_until = 'locked'
                     db.hooks.onLock?.()
@@ -111,6 +119,7 @@ export async function loadBot(envOverrides = {}) {
     const db = new FakeDb()
     const claude = { queue: [], calls: [] }
     const sent = { twilio: [], resend: [], other: [] }
+    const ctl = { twilioStatus: 201 } // estado HTTP con que responde el Twilio simulado
 
     const env = {
         SKIP_TWILIO_SIGNATURE: 'true',
@@ -137,7 +146,7 @@ export async function loadBot(envOverrides = {}) {
             if (r.throw) throw r.throw
             return new Response(r.body ? JSON.stringify(r.body) : (r.text ?? ''), { status: r.status })
         }
-        if (u.includes('api.twilio.com')) { sent.twilio.push({ url: u, params: new URLSearchParams(init.body) }); return new Response('{}', { status: 201 }) }
+        if (u.includes('api.twilio.com')) { sent.twilio.push({ url: u, params: new URLSearchParams(init.body) }); return new Response('{}', { status: ctl.twilioStatus }) }
         if (u.includes('api.resend.com')) { sent.resend.push(JSON.parse(init.body)); return new Response('{}', { status: 200 }) }
         sent.other.push(u)
         return new Response('{}', { status: 200 })
@@ -163,5 +172,5 @@ export async function loadBot(envOverrides = {}) {
     const karinaNotices = () => sent.twilio.filter(t => t.params.get('To') === 'whatsapp:+56922222222')
     const joseAlerts = () => sent.resend.filter(r => r.to?.[0] === 'jose@test.invalid')
     const restore = () => { globalThis.fetch = realFetch }
-    return { db, claude, sent, logs, send, guestMessages, karinaNotices, joseAlerts, restore, conv: () => db.conversations[0] }
+    return { db, ctl, claude, sent, logs, send, guestMessages, karinaNotices, joseAlerts, restore, conv: () => db.conversations[0] }
 }
