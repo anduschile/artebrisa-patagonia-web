@@ -2,6 +2,8 @@
 node_modules/
 dist/
 .env
+playwright-report/
+test-results/
 .env.local
 *.log
 .DS_Store

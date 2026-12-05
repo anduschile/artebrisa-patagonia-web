@@ -1,0 +1,51 @@
+// Pruebas E2E del sitio público (Lote 1). Dos modos:
+//  - Sin BASE_URL: compila el sitio con variables ficticias y lo sirve en local (vite preview).
+//  - Con BASE_URL: apunta a un sitio ya desplegado (post-despliegue, nocturna, manual).
+// En ambos modos tests/e2e/helpers/network.js intercepta TODA la red del navegador: Supabase se
+// responde con datos de prueba, y escrituras, Edge Functions, pagos y GA4 se bloquean.
+import { defineConfig, devices } from '@playwright/test'
+
+const REMOTE = process.env.BASE_URL
+const PORT = Number(process.env.E2E_PORT || 4173)
+const baseURL = REMOTE || `http://127.0.0.1:${PORT}`
+
+export default defineConfig({
+    testDir: './tests/e2e',
+    outputDir: 'test-results',
+    timeout: 45_000,
+    expect: { timeout: 10_000 },
+    fullyParallel: true,
+    forbidOnly: !!process.env.CI,
+    retries: process.env.CI ? 1 : 0,
+    workers: process.env.CI ? 2 : undefined,
+    reporter: process.env.CI
+        ? [['list'], ['html', { open: 'never' }], ['json', { outputFile: 'test-results/resultado.json' }]]
+        : [['list']],
+    use: {
+        baseURL,
+        trace: 'retain-on-failure',
+        screenshot: 'only-on-failure',
+        locale: 'es-CL',
+        timezoneId: 'America/Santiago',
+        serviceWorkers: 'block',
+    },
+    projects: [
+        { name: 'escritorio', use: { ...devices['Desktop Chrome'] } },
+        { name: 'movil', use: { ...devices['Pixel 7'] } },
+    ],
+    webServer: REMOTE ? undefined : {
+        // Variables ficticias: el build nunca conoce credenciales reales ni IDs de analítica.
+        command: `npm run build && npx vite preview --host 127.0.0.1 --port ${PORT} --strictPort`,
+        url: baseURL,
+        reuseExistingServer: !process.env.CI,
+        timeout: 180_000,
+        env: {
+            VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',
+            VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
+            VITE_READ_ONLY: 'true',
+            VITE_GA4_ID: '',
+            VITE_GADS_ID: '',
+            VITE_MP_PUBLIC_KEY: '',
+        },
+    },
+})
