@@ -30,7 +30,7 @@ const ocupar = (ci, co, units = UNITS) => units.map(u => blockingReservation(u.i
 const fichaUrl = (slug, { ci = checkIn, co = checkOut, guests = 2, lang = '' } = {}) => `${lang}/unidad/${slug}?checkIn=${ci}&checkOut=${co}&guests=${guests}`
 
 test.describe('Lote 5 · buscador general', () => {
-    test('sin disponibilidad: alternativas en fechas cercanas (misma cantidad de noches), máximo 3, ordenadas por cercanía y precio, con totales reales', async ({ page, net }) => {
+    test('sin disponibilidad: alternativas en fechas cercanas (misma cantidad de noches), máximo 3, ordenadas por cercanía y precio, con totales reales', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         // −2 días: libre pero caro en Depto 2; +2: libre y barato en Tiny; ±1 chocan con la reserva de 2 noches.
         net.rates = [tarifa(DEP2.id, sumar(checkIn, -2), 100000), tarifa(TINY.id, sumar(checkOut, 0), 40000)]
@@ -52,7 +52,7 @@ test.describe('Lote 5 · buscador general', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('seleccionar unas fechas alternativas carga las fechas y vuelve a verificar disponibilidad y precio', async ({ page, net }) => {
+    test('seleccionar unas fechas alternativas carga las fechas y vuelve a verificar disponibilidad y precio', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         await abrirHome(page)
         await buscar(page, { checkIn, checkOut, guests: 2 })
@@ -74,7 +74,7 @@ test.describe('Lote 5 · buscador general', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('USD referencial (en/de/pt): junto al total real en CLP de cada alternativa', async ({ page, net }) => {
+    test('USD referencial (en/de/pt): junto al total real en CLP de cada alternativa', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         net.fx = fxVigente()
         await page.goto('/en')
@@ -85,7 +85,7 @@ test.describe('Lote 5 · buscador general', () => {
         await expect(page.getByText('Here are some alternatives')).toBeVisible()
     })
 
-    test('cuatro idiomas: el bloque de alternativas se traduce', async ({ page, net }) => {
+    test('cuatro idiomas: el bloque de alternativas se traduce', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         for (const [ruta, titulo] of [['/', 'Te proponemos estas alternativas'], ['/en', 'Here are some alternatives'], ['/de', 'Das können wir Ihnen alternativ anbieten'], ['/pt', 'Estas são algumas alternativas']]) {
             await page.goto(ruta)
@@ -103,7 +103,7 @@ test.describe('Lote 5 · buscador general', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('sin alternativas en ±5 días: mensaje claro y sin tarjetas', async ({ page, net }) => {
+    test('sin alternativas en ±5 días: mensaje claro y sin tarjetas', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(sumar(checkIn, -10), sumar(checkOut, 10))
         await abrirHome(page)
         await buscar(page, { checkIn, checkOut, guests: 2 })
@@ -111,7 +111,7 @@ test.describe('Lote 5 · buscador general', () => {
         await expect(tarjetas(page)).toHaveCount(0)
     })
 
-    test('nunca se ofrecen fechas pasadas aunque la entrada sea inminente', async ({ page, net }) => {
+    test('nunca se ofrecen fechas pasadas aunque la entrada sea inminente', { tag: '@alternativas-on' }, async ({ page, net }) => {
         const ci = isoInDays(1), co = isoInDays(3)
         net.reservations = ocupar(ci, co)
         await abrirHome(page)
@@ -121,7 +121,7 @@ test.describe('Lote 5 · buscador general', () => {
         expect(entradas.every(e => e >= isoInDays(0))).toBe(true)
     })
 
-    test('si falla la lectura de tarifas de las alternativas: aviso con WhatsApp, ninguna alternativa ni precio inventado', async ({ page, net }) => {
+    test('si falla la lectura de tarifas de las alternativas: aviso con WhatsApp, ninguna alternativa ni precio inventado', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         net.failRates = true
         await abrirHome(page)
@@ -132,7 +132,7 @@ test.describe('Lote 5 · buscador general', () => {
         await expect(tarjetas(page)).toHaveCount(0)
     })
 
-    test('si falla la lectura de disponibilidad de las alternativas: aviso, ninguna alternativa', async ({ page, net }) => {
+    test('si falla la lectura de disponibilidad de las alternativas: aviso, ninguna alternativa', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         let lecturas = 0
         await page.route('**/rest/v1/core_reservations*', route => ++lecturas === 1 ? route.fallback() : route.fulfill({ status: 500, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: '{"message":"error simulado"}' }))
@@ -152,7 +152,7 @@ test.describe('Lote 5 · buscador general', () => {
 })
 
 test.describe('Lote 5 · ficha de alojamiento', () => {
-    test('unidad ocupada: otras unidades libres en las mismas fechas, aptas para el grupo, con enlace que vuelve a verificar', async ({ page, net }) => {
+    test('unidad ocupada: otras unidades libres en las mismas fechas, aptas para el grupo, con enlace que vuelve a verificar', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = [blockingReservation(DEP2.id, checkIn, checkOut)]
         await page.goto(fichaUrl('dep-2'))
         await expect(alternativas(page)).toBeVisible()
@@ -169,7 +169,7 @@ test.describe('Lote 5 · ficha de alojamiento', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('capacidad exacta: un grupo de 4 no recibe unidades de 2 personas como alternativa', async ({ page, net }) => {
+    test('capacidad exacta: un grupo de 4 no recibe unidades de 2 personas como alternativa', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = [blockingReservation(LUPINO.id, checkIn, checkOut)]
         await page.goto(fichaUrl('cab-lupino', { guests: 4 }))
         await expect(alternativas(page)).toBeVisible()
@@ -179,7 +179,7 @@ test.describe('Lote 5 · ficha de alojamiento', () => {
         expect(unidades.every(u => u === 'CAB-LUPINO')).toBe(true) // solo ella cabe: fechas cercanas de la misma unidad
     })
 
-    test('sin otras unidades: fechas cercanas de la misma unidad; "Usar estas fechas" las carga y se vuelve a verificar con el botón habitual', async ({ page, net }) => {
+    test('sin otras unidades: fechas cercanas de la misma unidad; "Usar estas fechas" las carga y se vuelve a verificar con el botón habitual', { tag: '@alternativas-on' }, async ({ page, net }) => {
         // Lupino ocupada en las fechas pedidas y las demás unidades ocupadas todo el rango ±10 días: solo quedan fechas cercanas de Lupino.
         net.reservations = [blockingReservation(LUPINO.id, checkIn, checkOut), ...ocupar(sumar(checkIn, -10), sumar(checkOut, 10), [DEP2, TINY])]
         await page.goto(fichaUrl('cab-lupino'))
@@ -202,7 +202,7 @@ test.describe('Lote 5 · ficha de alojamiento', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('"Verificar disponibilidad" manual con la unidad ocupada también ofrece alternativas', async ({ page, net }) => {
+    test('"Verificar disponibilidad" manual con la unidad ocupada también ofrece alternativas', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = [blockingReservation(LUPINO.id, checkIn, checkOut)]
         await page.goto('/unidad/cab-lupino')
         const dates = page.locator('form:has(input[type="date"]):visible').first().locator('input[type="date"]')
@@ -213,7 +213,7 @@ test.describe('Lote 5 · ficha de alojamiento', () => {
         await expect(alternativas(page)).toBeVisible()
     })
 
-    test('exceso de capacidad de ESTA unidad: otras unidades que sí caben (Tiny Violeta, 3 personas → Lupino)', async ({ page, net }) => {
+    test('exceso de capacidad de ESTA unidad: otras unidades que sí caben (Tiny Violeta, 3 personas → Lupino)', { tag: '@alternativas-on' }, async ({ page, net }) => {
         await page.goto(fichaUrl('tiny-violeta', { guests: 3 }))
         await expect(alternativas(page)).toBeVisible()
         const unidades = await tarjetas(page).evaluateAll(els => els.map(e => e.dataset.unidad))
@@ -234,7 +234,7 @@ test.describe('Lote 5 · ficha de alojamiento', () => {
         await expect(alternativas(page)).toHaveCount(0)
     })
 
-    test('cambiar las fechas mientras cargan las alternativas descarta la respuesta vieja', async ({ page, net }) => {
+    test('cambiar las fechas mientras cargan las alternativas descarta la respuesta vieja', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         let n = 0
         await page.route('**/rest/v1/core_reservations*', async route => { if (++n === 2) await new Promise(r => setTimeout(r, 1200)); await route.fallback() })
@@ -245,7 +245,7 @@ test.describe('Lote 5 · ficha de alojamiento', () => {
         await expect(alternativas(page)).toHaveCount(0)
     })
 
-    test('fallo de tarifas al buscar alternativas en la ficha: aviso con WhatsApp y ninguna alternativa', async ({ page, net }) => {
+    test('fallo de tarifas al buscar alternativas en la ficha: aviso con WhatsApp y ninguna alternativa', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         // La cotización de la propia ficha también usa tarifas: se deja fallar solo a partir de la segunda lectura.
         let lecturas = 0
