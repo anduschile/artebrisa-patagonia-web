@@ -256,6 +256,23 @@ export function trackCheckAvailability({ unitId, unitName, guests, nights, avail
     track('check_availability', params)
 }
 
+// ─── Alternativas de alojamiento (Lote 5) ──────────────────────────────────
+// Dos eventos nuevos, sin datos personales, fechas exactas, unidades ni importes. La presentación se emite UNA vez por
+// búsqueda (el componente la deduplica) y la selección una vez por clic. Dimensiones personalizadas por registrar en GA4
+// (ámbito Evento): alt_stage, alt_count, alt_position, alt_shift_days, alt_same_unit (search_source ya existe desde el Lote 4).
+const ETAPA_GA = { otras_unidades: 'other_units', fechas_cercanas: 'nearby_dates' }
+
+export function trackAlternativasVistas({ fuente, etapa, cantidad }) {
+    track('view_alternatives', { search_source: fuente, alt_stage: ETAPA_GA[etapa] || 'unknown', alt_count: cantidad })
+}
+
+export function trackAlternativaSeleccionada({ fuente, etapa, posicion, desplazamiento, mismaUnidad }) {
+    track('select_alternative', {
+        search_source: fuente, alt_stage: ETAPA_GA[etapa] || 'unknown',
+        alt_position: posicion, alt_shift_days: desplazamiento, alt_same_unit: !!mismaUnidad,
+    })
+}
+
 // ─── Medición del recorrido de pago (sin datos personales ni de tarjeta) ────
 export function trackPaymentFormReady({ ms } = {}) {
     track('payment_form_ready', { ms: Number.isFinite(ms) ? Math.round(ms) : undefined })

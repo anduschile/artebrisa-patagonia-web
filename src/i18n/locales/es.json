@@ -426,5 +426,22 @@
     "whatsapp": {
         "prefill": "¡Hola! Quisiera consultar disponibilidad y tarifas en Arte Brisa Patagonia, en Puerto Natales, Chile. ¡Gracias!",
         "prefillTrek": "¡Hola! Estoy organizando el circuito W y busco alojamiento en Puerto Natales para antes o después del trekking. Quisiera consultar disponibilidad y tarifas en Arte Brisa Patagonia. ¡Gracias!"
+    },
+    "alternatives": {
+        "title": "Te proponemos estas alternativas",
+        "subtitleUnits": "Estas unidades sí están libres en tus fechas y caben a todo tu grupo.",
+        "subtitleDates": "Fechas cercanas (hasta 5 días antes o después), con la misma cantidad de noches y de personas.",
+        "sameDates": "Mismas fechas",
+        "shiftBefore_one": "{{count}} día antes",
+        "shiftBefore_other": "{{count}} días antes",
+        "shiftAfter_one": "{{count}} día después",
+        "shiftAfter_other": "{{count}} días después",
+        "viewUnit": "Ver y verificar",
+        "selectDates": "Usar estas fechas",
+        "searchDates": "Buscar estas fechas",
+        "verifyNote": "Al elegir una opción se vuelve a verificar la disponibilidad y el precio. No se crea ninguna reserva ni pago hasta que tú lo confirmes.",
+        "datesApplied": "Cambiamos las fechas. Pulsa «Verificar disponibilidad» para confirmarlas.",
+        "error": "No pudimos verificar alternativas en este momento, así que no te mostramos ninguna. Escríbenos por WhatsApp y las revisamos contigo.",
+        "none": "No encontramos otras unidades ni fechas cercanas con disponibilidad confirmada para tu grupo."
     }
 }

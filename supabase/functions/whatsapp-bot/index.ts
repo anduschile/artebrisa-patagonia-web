@@ -17,6 +17,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { createHmac } from 'node:crypto'
+import { calcularAlternativasBot, mensajeAlternativas, idiomaDelMarcador, preguntaPersonas, textoGrupoGrande, NOTA_PEDIR_PERSONAS, type AlternativasBot, type Idioma, type Situacion } from './alternativas.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -211,7 +212,7 @@ async function calculateReservationPrice(
 
     // Construir mapa { date: price }
     const overridesMap: Record<string, number> = {}
-    overrides?.forEach(r => {
+    overrides?.forEach((r: { date: string; price: number | string }) => {
         overridesMap[r.date] = Number(r.price)
     })
 
@@ -458,7 +459,7 @@ function parseReservaLista(text: string):
  * ni dispara email — simplemente no se activa el flujo de cotización con precio real.
  */
 function parseCotizar(text: string):
-    | { success: true; data: { unit_code: string; check_in: string; check_out: string } }
+    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##COTIZAR##(\{[^}]*\})/)
@@ -486,7 +487,7 @@ function parseCotizar(text: string):
  * hacer con ella calculando las unidades libres en el servidor.
  */
 function parseListarPrecios(text: string):
-    | { success: true; data: { check_in: string; check_out: string; unit_codes: string[] } }
+    | { success: true; data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##LISTAR_PRECIOS##(\{[^}]*\})/)
@@ -552,7 +553,7 @@ function parseEnviarFotos(text: string):
  * determinista de disponibilidad para este turno.
  */
 function parseVerificarDisponibilidad(text: string):
-    | { success: true; data: { unit_code: string; check_in: string; check_out: string } }
+    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##VERIFICAR_DISPONIBILIDAD##(\{[^}]*\})/)
@@ -705,7 +706,7 @@ async function processReservaLista(
             return { success: false, reason: 'error_verificando_disponibilidad' }
         }
 
-        const activeConflicts = (conflicts || []).filter(r => {
+        const activeConflicts = (conflicts || []).filter((r: { status: string; created_at: string; notes: string | null; check_out: string }) => {
             const isExpiredInquiry = r.status === 'inquiry' &&
                 new Date(r.created_at).getTime() < Date.now() - inquiryExpiryMs(r.notes)
             return !isExpiredInquiry && r.check_out > parsed.check_in
@@ -962,7 +963,7 @@ async function checkUnitAvailability(
         return { error: true }
     }
 
-    const activeConflicts = (conflicts || []).filter(r => {
+    const activeConflicts = (conflicts || []).filter((r: { status: string; created_at: string; notes: string | null; check_out: string }) => {
         const isExpiredInquiry = r.status === 'inquiry' &&
             new Date(r.created_at).getTime() < Date.now() - inquiryExpiryMs(r.notes)
         return !isExpiredInquiry && r.check_out > checkIn
@@ -1359,6 +1360,18 @@ INSTRUCCIONES:
    comprueba la condición de solapamiento de la instrucción 5 para ESA unidad. Si según el
    bloque DISPONIBILIDAD ACTUAL ninguna unidad con capacidad suficiente está libre, díselo al
    huésped directamente, sin marcador y sin frases de espera, y ofrécele revisar otras fechas.
+5i. ALTERNATIVAS VERIFICADAS Y TOTAL DE PERSONAS:
+   - En los marcadores ##VERIFICAR_DISPONIBILIDAD##, ##COTIZAR## y ##LISTAR_PRECIOS## agrega el campo
+     opcional "personas":N (entero: total de adultos y niños) SOLO cuando el turista ya te dijo cuántas
+     personas son. Ejemplo: ##VERIFICAR_DISPONIBILIDAD##{"unit_code":"CODE","check_in":"YYYY-MM-DD","check_out":"YYYY-MM-DD","personas":4}
+     Si no lo sabes, omítelo: nunca lo inventes (el sistema le preguntará al turista cuántas personas son).
+   - En esos mismos marcadores agrega también el campo opcional "idioma" con el código del idioma en que
+     escribe el turista: "es", "en", "de" o "pt". Ejemplo: ...,"personas":4,"idioma":"en"}
+   - Las alternativas de alojamiento (otras unidades u otras fechas) las arma el sistema con datos reales y
+     las redacta él mismo por completo (el marcador dispara ese mensaje; no escribes nada más para ellas).
+     Nunca inventes alternativas, dormitorios ni combinaciones de unidades, y no
+     prometas bloquear ni reservar nada.
+
 6. GENERACIÓN DE RESERVA (##RESERVA_LISTA##):
    Si el turista ha confirmado EXPLÍCITAMENTE (mediante mensajes claros del cliente):
    - Su nombre completo
@@ -2267,11 +2280,86 @@ Deno.serve(async (req: Request) => {
         }
     }
 
+    // ── Alternativas de alojamiento (Lote 5) ────────────────────────────────────
+    // El servidor las calcula (disponibilidad y tarifas verificadas, núcleo común con el sitio web) y el modelo solo las comunica.
+    // Requieren el total de personas (campo opcional "personas" del marcador): sin él no se verifica capacidad y no se ofrece nada.
+    // Nunca crean una reserva ni una solicitud; el flujo normal (##VERIFICAR_DISPONIBILIDAD## → ##RESERVA_LISTA##) sigue intacto.
+    function personasDelMarcador(valor: unknown): number | null {
+        const n = typeof valor === 'string' && /^\d{1,2}$/.test(valor.trim()) ? Number(valor) : valor
+        return typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= 99 ? n : null
+    }
+
+    // null = no corresponde buscar (interruptor apagado o total de personas desconocido). Cualquier otro resultado se comunica con una
+    // plantilla determinística: «ok» lista las alternativas, «error» es una falla de verificación y el resto es ausencia real.
+    async function alternativasParaTurno(personasRaw: unknown, unitId: string | null, checkIn: string, checkOut: string): Promise<AlternativasBot | null> {
+        if (Deno.env.get('ALTERNATIVAS_ENABLED') === 'false') return null // interruptor de emergencia (vale desde la siguiente invocación, sin redeploy)
+        const guests = personasDelMarcador(personasRaw)
+        if (guests === null) return null
+        const alt = await calcularAlternativasBot(supabase, {
+            units: activeUnits, guests, checkIn, checkOut, hoy: getTodayInChile(), unidadSolicitadaId: unitId,
+            bloquea: r => !(r.status === 'inquiry' && new Date(r.created_at).getTime() < Date.now() - inquiryExpiryMs(r.notes)),
+        })
+        console.log(`[whatsapp-bot] alternativas: estado=${alt.estado}${alt.estado === 'ok' ? ` etapa=${alt.etapa} n=${alt.alternativas.length}` : ''}`)
+        return alt
+    }
+
+    // ¿Hay que buscar alternativas porque NINGUNA de las unidades libres tiene capacidad conocida y suficiente para el grupo?
+    // (filtro determinístico: sin personas, o con el interruptor apagado, devuelve false y se mantiene el comportamiento previo).
+    function ningunaLibreCabe(personasRaw: unknown, libres: Array<{ capacity_total: number }>): boolean {
+        if (Deno.env.get('ALTERNATIVAS_ENABLED') === 'false') return false
+        const guests = personasDelMarcador(personasRaw)
+        if (guests === null) return false
+        return !libres.some(u => Number.isInteger(u.capacity_total) && u.capacity_total >= guests)
+    }
+
+    // Hace falta preguntar el total de personas: las alternativas están activas, el dato no se conoce y no se inventa.
+    function faltaPersonas(personasRaw: unknown): boolean {
+        return Deno.env.get('ALTERNATIVAS_ENABLED') !== 'false' && personasDelMarcador(personasRaw) === null
+    }
+
+    // Grupo que supera la capacidad de la unidad individual MÁS GRANDE del catálogo: cambiar fechas no lo soluciona. Se usa la derivación comercial
+    // existente (conversación a 'human' + aviso a Karina por correo y WhatsApp, como ##DERIVAR## de la instrucción 6c): el bot no calcula,
+    // cotiza ni garantiza combinaciones, no crea reservas ni pagos y NO envía alerta técnica a José (es una consulta comercial legítima).
+    // Una sola derivación por turno; con el interruptor ALTERNATIVAS_ENABLED=false (o sin total de personas) no actúa.
+    let grupoGrandeDerivado = false
+    async function derivarGrupoGrande(
+        personasRaw: unknown, idioma: Idioma, checkIn: string, checkOut: string,
+    ): Promise<{ text: string; usedFallback: boolean } | null> {
+        if (Deno.env.get('ALTERNATIVAS_ENABLED') === 'false') return null
+        const guests = personasDelMarcador(personasRaw)
+        if (guests === null) return null
+        const capacidades = activeUnits.map(u => u.capacity_total).filter(c => Number.isInteger(c) && c > 0)
+        if (capacidades.length === 0) return null // capacidades desconocidas: no se afirma nada
+        const maxCap = Math.max(...capacidades)
+        if (guests <= maxCap) return null
+        const text = textoGrupoGrande(idioma, guests, maxCap)
+        if (!grupoGrandeDerivado) {
+            grupoGrandeDerivado = true
+            console.log(`[whatsapp-bot] grupo grande (${guests} > ${maxCap}): derivación comercial a Karina — phone=${phone} conversation_id=${conversation.id}`)
+            await marcarConversacionHumana()
+            await notificarDerivacionAKarina(
+                profileName || phone,
+                phone,
+                conversation.id,
+                `Grupo de ${guests} personas (${checkIn} → ${checkOut}) que supera la capacidad de la unidad más grande (${maxCap}): requiere evaluar una combinación de alojamientos. Último mensaje del huésped: "${body}"`,
+                true
+            )
+        }
+        return { text, usedFallback: false }
+    }
+
+    // Mensaje 100 % determinístico en el idioma del huésped (sin llamada adicional al modelo, que jamás redacta ni completa alternativas).
+    function comunicarAlternativas(
+        alt: AlternativasBot, situacion: Situacion, idioma: Idioma, checkIn: string, checkOut: string,
+    ): { text: string; usedFallback: boolean } {
+        return { text: mensajeAlternativas(alt, situacion, idioma, checkIn, checkOut), usedFallback: false }
+    }
+
     // ── 9. Detectar y procesar ##COTIZAR## (cotización con precio real, 2da llamada) ────
     // processCotizarMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##COTIZAR## crudo que se filtró en la segunda llamada, sin duplicar lógica.
     async function processCotizarMarker(
-        data: { unit_code: string; check_in: string; check_out: string }
+        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { unit_code, check_in, check_out } = data
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/
@@ -2291,6 +2379,9 @@ Deno.serve(async (req: Request) => {
             console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=COTIZAR, check_in=${check_in}, check_out=${check_out})`)
             return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
         }
+
+        const grandeCot = await derivarGrupoGrande(data.personas, idiomaDelMarcador(data.idioma), check_in, check_out)
+        if (grandeCot) return grandeCot
 
         let unitOccupied = false
         let availabilityVerified = false
@@ -2312,7 +2403,14 @@ Deno.serve(async (req: Request) => {
             console.error(`[whatsapp-bot] ##COTIZAR## unidad ocupada, no se cotiza: ${unit_code} ${check_in} ${check_out}`)
             // El artículo va en minúscula porque queda a mitad de oración, después de "Lamentablemente".
             const unidadMinuscula = unidadConArticulo(unit).replace(/^./, c => c.toLowerCase())
-            return { text: `Lamentablemente ${unidadMinuscula} no está disponible del ${formatRangoNatural(check_in, check_out)}. Si quieres, dime otras fechas u otra unidad y te cuento qué tenemos libre 🙂`, usedFallback: false }
+            const altCot = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
+            if (altCot) {
+                return comunicarAlternativas(altCot, { tipo: 'unidad', unidad: unit.name }, idiomaDelMarcador(data.idioma), check_in, check_out)
+            }
+            const baseCot = `Lamentablemente ${unidadMinuscula} no está disponible del ${formatRangoNatural(check_in, check_out)}. Si quieres, dime otras fechas u otra unidad y te cuento qué tenemos libre 🙂`
+            return { text: faltaPersonas(data.personas) ? `${baseCot}
+
+${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: false }
         }
 
         try {
@@ -2388,7 +2486,7 @@ Deno.serve(async (req: Request) => {
     // processListarPreciosMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##LISTAR_PRECIOS## crudo que se filtró en la segunda llamada.
     async function processListarPreciosMarker(
-        data: { check_in: string; check_out: string; unit_codes: string[] }
+        data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { check_in, check_out, unit_codes } = data
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/
@@ -2416,6 +2514,9 @@ Deno.serve(async (req: Request) => {
             return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
         }
 
+        const grandeLista = await derivarGrupoGrande(data.personas, idiomaDelMarcador(data.idioma), check_in, check_out)
+        if (grandeLista) return grandeLista
+
         const occupiedResult = await getOccupiedUnitIds(supabase, check_in, check_out)
 
         if (occupiedResult.error) anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
@@ -2431,7 +2532,13 @@ Deno.serve(async (req: Request) => {
             console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## lista_vacia: libres_calculadas_en_servidor=${knownUnits.map(u => u.code).join(',')}`)
             if (knownUnits.length === 0) {
                 anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
-                return { text: SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
+                const altVacia = await alternativasParaTurno(data.personas, null, check_in, check_out)
+                if (altVacia) {
+                    return comunicarAlternativas(altVacia, { tipo: 'ninguna' }, idiomaDelMarcador(data.idioma), check_in, check_out)
+                }
+                return { text: faltaPersonas(data.personas) ? `${SIN_DISPONIBILIDAD_TEXT}
+
+${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
             }
         }
 
@@ -2449,6 +2556,22 @@ Deno.serve(async (req: Request) => {
             removedOccupiedCodes = knownUnits.filter(u => occupied.has(u.id)).map(u => u.code)
 
             console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## filtro_disponibilidad: pedidas=${knownUnits.map(u => u.code).join(',')} ocupadas_removidas=${removedOccupiedCodes.join(',')} libres=${unitsToPrice.map(u => u.code).join(',')}`)
+        }
+
+        // Filtro determinístico por capacidad (cuando se conoce el total de personas): sólo se cotizan y se entregan al modelo las unidades libres
+        // con capacidad conocida y suficiente. Si ninguna cabe, abajo se buscan alternativas. El total ya sigue el criterio de niños y bebés
+        // (instrucción 6b: el modelo lo informa como plazas ocupadas). Con el interruptor apagado o sin total de personas no se filtra.
+        let removedCapacityCodes: string[] = []
+        if (availabilityVerified && unitsToPrice.length > 0 && !ningunaLibreCabe(data.personas, unitsToPrice)) {
+            const guestsCap = personasDelMarcador(data.personas)
+            if (guestsCap !== null && Deno.env.get('ALTERNATIVAS_ENABLED') !== 'false') {
+                const caben = unitsToPrice.filter(u => Number.isInteger(u.capacity_total) && u.capacity_total >= guestsCap)
+                removedCapacityCodes = unitsToPrice.filter(u => !caben.includes(u)).map(u => u.code)
+                if (removedCapacityCodes.length > 0) {
+                    console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## filtro_capacidad: personas=${guestsCap} sin_capacidad=${removedCapacityCodes.join(',')} aptas=${caben.map(u => u.code).join(',')}`)
+                    unitsToPrice = caben
+                }
+            }
         }
 
         // Precio real por unidad EN PARALELO — son consultas a BD, no llamadas a Claude
@@ -2475,6 +2598,13 @@ Deno.serve(async (req: Request) => {
             })
         }
 
+        // Disponibilidad verificada, pero ninguna unidad libre cabe en el grupo: se buscan alternativas (otras unidades aptas en las mismas
+        // fechas o fechas cercanas); nunca se ofrece una unidad que no cabe ni se combinan unidades.
+        if (availabilityVerified && unitsToPrice.length > 0 && ningunaLibreCabe(data.personas, unitsToPrice)) {
+            const altGrupo = await alternativasParaTurno(data.personas, null, check_in, check_out)
+            if (altGrupo) return comunicarAlternativas(altGrupo, { tipo: 'grupo' }, idiomaDelMarcador(data.idioma), check_in, check_out)
+        }
+
         const failedCodes = unitsToPrice
             .filter((_, i) => settled[i].status === 'rejected')
             .map(u => u.code)
@@ -2485,7 +2615,14 @@ Deno.serve(async (req: Request) => {
 
         if (priced.length === 0) {
             if (unitsToPrice.length === 0) {
-                return { text: 'Lamentablemente no tenemos disponibilidad en esas fechas en las unidades que consultaste. Si quieres, dime otras fechas y te cuento qué tenemos libre 🙂', usedFallback: false }
+                const altNinguna = availabilityVerified ? await alternativasParaTurno(data.personas, null, check_in, check_out) : null
+                if (altNinguna) {
+                    return comunicarAlternativas(altNinguna, { tipo: 'consultadas' }, idiomaDelMarcador(data.idioma), check_in, check_out)
+                }
+                const baseNinguna = 'Lamentablemente no tenemos disponibilidad en esas fechas en las unidades que consultaste. Si quieres, dime otras fechas y te cuento qué tenemos libre 🙂'
+                return { text: availabilityVerified && faltaPersonas(data.personas) ? `${baseNinguna}
+
+${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseNinguna, usedFallback: false }
             }
             return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'precio_no_verificado')
         }
@@ -2502,11 +2639,17 @@ Deno.serve(async (req: Request) => {
             ? `\n\nEstas unidades NO están disponibles para esas fechas, no las ofrezcas: ${removedOccupiedCodes.join(', ')}.`
             : ''
 
+        const capacityRemovedNote = removedCapacityCodes.length > 0
+            ? `
+
+Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofrezcas: ${removedCapacityCodes.join(', ')}.`
+            : ''
+
         const capacityNote = listaVacia
             ? '\n\nOfrece solo las unidades en cuya capacidad real quepa el grupo (revisa ESTABLECIMIENTOS y las Tiny Houses de 2 personas); si ninguna cabe, dile con calidez que no tenemos disponibilidad para el grupo en esas fechas.'
             : ''
 
-        const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}${capacityNote}`
+        const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}${capacityRemovedNote}${capacityNote}`
 
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
@@ -2696,7 +2839,7 @@ Deno.serve(async (req: Request) => {
     // processVerificarDisponibilidadMarker se reutiliza también desde Guard 12b (paso 12b)
     // para reprocesar un marcador ##VERIFICAR_DISPONIBILIDAD## crudo filtrado en la 2da llamada.
     async function processVerificarDisponibilidadMarker(
-        data: { unit_code: string; check_in: string; check_out: string }
+        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { unit_code, check_in, check_out } = data
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/
@@ -2717,6 +2860,9 @@ Deno.serve(async (req: Request) => {
             return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
         }
 
+        const grandeVerif = await derivarGrupoGrande(data.personas, idiomaDelMarcador(data.idioma), check_in, check_out)
+        if (grandeVerif) return grandeVerif
+
         const availabilityCheck = await checkUnitAvailability(supabase, unit.id, check_in, check_out)
 
         if (availabilityCheck.error) {
@@ -2731,6 +2877,13 @@ Deno.serve(async (req: Request) => {
         })
 
         console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## resultado: unit_code=${unit_code} check_in=${check_in} check_out=${check_out} disponible=${availabilityCheck.disponible}`)
+
+        if (!availabilityCheck.disponible) {
+            const altVerif = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
+            if (altVerif) {
+                return comunicarAlternativas(altVerif, { tipo: 'unidad', unidad: unit.name }, idiomaDelMarcador(data.idioma), check_in, check_out)
+            }
+        }
 
         const occupiedResult = await getOccupiedUnitIds(supabase, check_in, check_out)
         let libresSuffix = ''
@@ -2756,7 +2909,9 @@ Deno.serve(async (req: Request) => {
         const availNote = (availabilityCheck.disponible
             ? `IMPORTANTE — ANULA LA INSTRUCCIÓN 5 PARA ESTE TURNO: ya verificaste de forma determinista (consulta real a la base de datos, no una lectura del bloque de contexto) que ${unit_code} SÍ está disponible para el rango ${check_in} → ${check_out}. Confírmaselo al turista con naturalidad. NO uses ningún marcador (##COTIZAR##, ##LISTAR_PRECIOS##, ##RESERVA_LISTA##, ##VERIFICAR_DISPONIBILIDAD##, etc.) en esta respuesta bajo ninguna circunstancia, aunque otra instrucción diga lo contrario — responde solo en texto natural, y si te faltan datos para cotizar o completar la reserva, pídeselos en este mismo mensaje. Si corresponde según la instrucción 5d, agrega el marcador <!--FECHA_MENCIONADA:YYYY-MM-DD--> al final.`
             : `IMPORTANTE — ANULA LA INSTRUCCIÓN 5 PARA ESTE TURNO: ya verificaste de forma determinista (consulta real a la base de datos, no una lectura del bloque de contexto) que ${unit_code} NO está disponible para el rango ${check_in} → ${check_out}: hay un conflicto real en el sistema. NO confirmes disponibilidad para esa unidad y esas fechas bajo ninguna circunstancia, aunque el bloque DISPONIBILIDAD ACTUAL te haya parecido ambiguo. Informa al turista con calidez que esas fechas específicas ya están ocupadas para esa unidad, y ofrécele alternativas (otra unidad disponible para esas fechas, u otras fechas para la misma unidad) usando el bloque DISPONIBILIDAD ACTUAL que ya tienes en tu contexto. NO uses ningún marcador en esta respuesta bajo ninguna circunstancia — responde solo en texto natural. Si corresponde según la instrucción 5d, agrega el marcador <!--FECHA_MENCIONADA:YYYY-MM-DD--> al final.`
-        ) + libresSuffix
+        ) + libresSuffix + (!availabilityCheck.disponible && faltaPersonas(data.personas) ? `
+
+${NOTA_PEDIR_PERSONAS}` : '')
 
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)

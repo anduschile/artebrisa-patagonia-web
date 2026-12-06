@@ -74,7 +74,10 @@ class FakeDb {
         if (q.order) out.sort((a, b) => (a[q.order[0]] < b[q.order[0]] ? -1 : 1) * (q.order[1] ? 1 : -1))
         if (q.limit) out = out.slice(0, q.limit)
         if (q.single) return { data: out[0] ?? null, error: null }
-        return { data: out, error: null }
+        // Lote 5: conteo exacto (Prefer: count=exact) y límite de filas del servidor simulable (db.maxRows) para probar lecturas recortadas.
+        const total = out.length
+        if (this.maxRows != null && q.countExact && out.length > this.maxRows) out = out.slice(0, this.maxRows)
+        return q.countExact ? { data: out, error: null, count: total } : { data: out, error: null }
     }
     client() {
         const db = this
@@ -83,7 +86,7 @@ class FakeDb {
                 const q = { table, action: 'select', filters: [], payload: null }
                 const run = () => Promise.resolve(db.exec(q))
                 const b = {
-                    select(cols) { q.cols = cols; return b },
+                    select(cols, opts) { q.cols = cols; q.countExact = opts?.count === 'exact'; return b },
                     insert(p) { q.action = 'insert'; q.payload = p; return b },
                     update(p) { q.action = 'update'; q.payload = p; return b },
                     order(c, o) { q.order = [c, o?.ascending !== false]; return b },

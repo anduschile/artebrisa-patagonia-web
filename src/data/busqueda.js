@@ -16,7 +16,7 @@ export async function buscarUnidades(client, { check_in, check_out, guests }, ah
 
     const maxCapacity = capacidadMaximaCatalogo(units)
     if (maxCapacity !== null && guests > maxCapacity) {
-        return { available: [], maxCapacity, overCapacity: true }
+        return { available: [], maxCapacity, overCapacity: true, units }
     }
 
     let ocupadas
@@ -32,5 +32,5 @@ export async function buscarUnidades(client, { check_in, check_out, guests }, ah
             return !ocupadas.has(unit.id) && cap !== null && cap >= guests
         })
         .sort((a, b) => (capacidadUnidad(a) - guests) - (capacidadUnidad(b) - guests))
-    return { available, maxCapacity, overCapacity: false }
+    return { available, maxCapacity, overCapacity: false, units }
 }

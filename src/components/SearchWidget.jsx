@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { searchUnits, cotizarUnidades } from '../data/units'
+import { searchUnits, cotizarUnidades, searchAlternatives, alternativasActivas } from '../data/units'
+import AlternativasAlojamiento, { AlternativasNoVerificadas, SinAlternativas } from './AlternativasAlojamiento'
 import { armarParametrosEstadia } from '../data/estadiaUrl'
 import { UsdEstimate } from './PriceTag'
 import { enteroDesde } from '../data/capacidad'
@@ -135,6 +136,13 @@ export default function SearchWidget() {
     const reportedResults = useRef(null)
     const searchSeq = useRef(0)                          // ignora respuestas de búsquedas ya reemplazadas
     const [presentacion, setPresentacion] = useState(null) // { id, seq, registrada } de la búsqueda cuyo resultado se acaba de mostrar
+    // Alternativas (Lote 5): solo cuando no hay disponibilidad. { estado: 'cargando'|'ok'|'sin_alternativas'|'error', etapa, alternativas, clave }
+    const [alt, setAlt] = useState(null)
+    const altSeq = useRef(0) // cada cálculo de alternativas toma un número: solo vale el último y solo mientras no cambie el formulario
+    // Las alternativas pertenecen a UNA búsqueda (fechas y huéspedes con que se calcularon). Cualquier cambio del formulario las
+    // invalida y descarta las respuestas pendientes; además nunca se muestran si no coinciden con el formulario actual.
+    const invalidarAlternativas = () => { altSeq.current += 1; setAlt(null) }
+    const altVigente = alt && alt.busqueda && alt.busqueda.checkIn === checkIn && alt.busqueda.checkOut === checkOut && alt.busqueda.guests === guests ? alt : null
 
     // Confirmación de presentación: solo DESPUÉS de que React pintó el resultado (también vacío o de error) y solo si
     // esa búsqueda sigue siendo la vigente. Una respuesta obsoleta nunca llega aquí (no cambia el estado visible).
@@ -151,11 +159,45 @@ export default function SearchWidget() {
         }
     }, [results])
 
+    // Lo que muestran los resultados (texto «Sin disponibilidad», exceso de capacidad, cabecera) corresponde SIEMPRE a la búsqueda
+    // ejecutada (`stay`), no a lo que el visitante esté editando en el formulario antes de buscar de nuevo.
+    const ejecutada = stay ?? { checkIn, checkOut, guests }
+    const nightsEjecutada = ejecutada.checkIn && ejecutada.checkOut && ejecutada.checkOut > ejecutada.checkIn
+        ? Math.round((new Date(ejecutada.checkOut) - new Date(ejecutada.checkIn)) / 86400000)
+        : null
+
     const nights = checkIn && checkOut && checkOut > checkIn
         ? Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000)
         : null
 
-    async function handleSearch(e) {
+    // Alternativas verificadas (disponibilidad y tarifas reales, Lotes 2 y 3). Nunca reserva ni cobra nada.
+    async function cargarAlternativas(seq, b, units) {
+        if (!alternativasActivas()) return // interruptor VITE_ALTERNATIVAS=false: comportamiento previo
+        const token = ++altSeq.current
+        const vigente = () => seq === searchSeq.current && token === altSeq.current
+        setAlt({ estado: 'cargando', busqueda: b })
+        try {
+            const r = await searchAlternatives({ checkIn: b.checkIn, checkOut: b.checkOut, guests: b.guests, hoy: today, units })
+            if (!vigente()) return
+            setAlt({ estado: r.estado === 'ok' ? 'ok' : r.estado === 'sin_alternativas' ? 'sin_alternativas' : 'nada', etapa: r.etapa, alternativas: r.alternativas, clave: String(token), busqueda: b })
+        } catch (err) {
+            console.error('No se pudieron verificar las alternativas:', err)
+            if (vigente()) setAlt({ estado: 'error', busqueda: b })
+        }
+    }
+
+    // El visitante elige fechas alternativas: se cargan en el formulario y se vuelve a verificar TODO (disponibilidad y precio).
+    // Solo con las alternativas vigentes y con los huéspedes con que se calcularon (nunca con valores del formulario que hayan cambiado después).
+    function seleccionarAlternativa(a) {
+        const b = altVigente?.busqueda
+        if (!b || !altVigente.alternativas.includes(a)) return
+        setCheckIn(a.checkIn)
+        setCheckOut(a.checkOut)
+        setGuests(b.guests)
+        ejecutarBusqueda({ checkIn: a.checkIn, checkOut: a.checkOut, guests: b.guests })
+    }
+
+    function handleSearch(e) {
         e.preventDefault()
 
         if (!checkIn || !checkOut) {
@@ -166,9 +208,14 @@ export default function SearchWidget() {
             setFormError(t('search.errorOrder'))
             return
         }
+        ejecutarBusqueda({ checkIn, checkOut, guests })
+    }
 
+    async function ejecutarBusqueda({ checkIn, checkOut, guests }) {
+        const nights = Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000)
         setFormError(null)
         setApiError(null)
+        invalidarAlternativas()
         setResults(null)
         setOverCapacity(null)
         setQuotes(null)
@@ -184,7 +231,7 @@ export default function SearchWidget() {
         const vigente = () => seq === searchSeq.current
 
         try {
-            const { available, maxCapacity, overCapacity: excede } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
+            const { available, maxCapacity, overCapacity: excede, units: catalogo } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
             if (!vigente()) {
                 // Reemplazada antes de mostrarse: se registra lo comprobado, sin presentación ni precios.
                 registrar(excede ? { tipo: 'ninguna', motivo: 'capacity' }
@@ -205,6 +252,7 @@ export default function SearchWidget() {
             if (excede) {
                 registrar({ tipo: 'ninguna', motivo: 'capacity' })
                 setOverCapacity({ max: maxCapacity })
+                setStay(busqueda)
                 setResults([])
                 setPresentacion({ id, seq, registrada })
                 return
@@ -231,6 +279,7 @@ export default function SearchWidget() {
             setQuoteError(fallaTarifas)
             setResults(available)
             setPresentacion({ id, seq, registrada })
+            if (available.length === 0) cargarAlternativas(seq, busqueda, catalogo)
             setTimeout(() => {
                 document.getElementById('search-results')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
             }, 80)
@@ -272,6 +321,7 @@ export default function SearchWidget() {
                                     value={checkIn}
                                     onChange={e => {
                                         setCheckIn(e.target.value)
+                                        invalidarAlternativas()
                                         if (checkOut && checkOut <= e.target.value) setCheckOut('')
                                     }}
                                     required
@@ -287,7 +337,7 @@ export default function SearchWidget() {
                                     type="date"
                                     min={checkIn || today}
                                     value={checkOut}
-                                    onChange={e => setCheckOut(e.target.value)}
+                                    onChange={e => { setCheckOut(e.target.value); invalidarAlternativas() }}
                                     required
                                     className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"
                                 />
@@ -301,7 +351,7 @@ export default function SearchWidget() {
                                     type="number"
                                     min={1}
                                     value={guests}
-                                    onChange={e => setGuests(enteroDesde(e.target.value, 1))}
+                                    onChange={e => { setGuests(enteroDesde(e.target.value, 1)); invalidarAlternativas() }}
                                     className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"
                                 />
                             </div>
@@ -357,7 +407,7 @@ export default function SearchWidget() {
                                         {t('search.overCapacityBody', { max: overCapacity.max })}
                                     </p>
                                     <a
-                                        href={buildWaUrl(`Hola! Somos un grupo de ${guests} personas y quisiéramos consultar opciones de alojamiento del ${checkIn} al ${checkOut}.`)}
+                                        href={buildWaUrl(`Hola! Somos un grupo de ${ejecutada.guests} personas y quisiéramos consultar opciones de alojamiento del ${ejecutada.checkIn} al ${ejecutada.checkOut}.`)}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="inline-flex items-center gap-2 px-5 py-2.5 bg-green-600 hover:bg-green-700 text-white font-bold text-sm rounded-xl transition-colors"
@@ -366,6 +416,7 @@ export default function SearchWidget() {
                                     </a>
                                 </div>
                             ) : results.length === 0 ? (
+                                <>
                                 <div className="text-center py-12 px-4 bg-white rounded-2xl shadow-md border border-slate-100">
                                     <p className="text-4xl mb-3">😔</p>
                                     <h3 className="font-bold text-slate-800 text-lg mb-2">
@@ -373,14 +424,29 @@ export default function SearchWidget() {
                                     </h3>
                                     <p className="text-slate-500 text-sm max-w-sm mx-auto">
                                         {t('search.noResultsPrefix')}{' '}
-                                        <strong>{t('search.guestsCount', { count: guests })}</strong>{' '}
+                                        <strong>{t('search.guestsCount', { count: ejecutada.guests })}</strong>{' '}
                                         {t('search.noResultsBetween')}{' '}
-                                        <strong>{formatDate(checkIn, lang)}</strong>{' '}
+                                        <strong>{formatDate(ejecutada.checkIn, lang)}</strong>{' '}
                                         {t('search.noResultsAnd')}{' '}
-                                        <strong>{formatDate(checkOut, lang)}</strong>.{' '}
+                                        <strong>{formatDate(ejecutada.checkOut, lang)}</strong>.{' '}
                                         {t('search.noResultsSuffix')}
                                     </p>
                                 </div>
+                                {altVigente?.estado === 'cargando' && (
+                                    <p className="mt-4 text-sm text-slate-500 animate-pulse" data-testid="alternativas-cargando">{t('search.searching')}</p>
+                                )}
+                                {altVigente?.estado === 'ok' && (
+                                    <AlternativasAlojamiento
+                                        alternativas={altVigente.alternativas} etapa={altVigente.etapa} huespedes={altVigente.busqueda.guests}
+                                        fuente={source} claveMedicion={altVigente.clave}
+                                        onSeleccionar={seleccionarAlternativa} etiquetaSeleccion={t('alternatives.searchDates')}
+                                    />
+                                )}
+                                {altVigente?.estado === 'sin_alternativas' && <SinAlternativas />}
+                                {altVigente?.estado === 'error' && (
+                                    <AlternativasNoVerificadas mensajeWhatsApp={`Hola! Somos ${altVigente.busqueda.guests} personas y quisiéramos consultar alternativas de alojamiento cerca del ${altVigente.busqueda.checkIn} al ${altVigente.busqueda.checkOut}.`} />
+                                )}
+                                </>
                             ) : (
                                 <>
                                     <div className="flex items-center justify-between mb-4">
@@ -388,7 +454,7 @@ export default function SearchWidget() {
                                             {t('search.resultsCount', { count: results.length })}
                                         </h3>
                                         <span className="text-sm text-slate-500">
-                                            {t('search.nights', { count: nights })} · {t('search.guestsCount', { count: guests })}
+                                            {t('search.nights', { count: nightsEjecutada })} · {t('search.guestsCount', { count: ejecutada.guests })}
                                         </span>
                                     </div>
                                     <div className="space-y-4">

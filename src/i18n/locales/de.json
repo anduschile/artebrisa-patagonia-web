@@ -432,5 +432,22 @@
     "whatsapp": {
         "prefill": "Hallo! Ich möchte mich nach Verfügbarkeit und Preisen bei Arte Brisa Patagonia in Puerto Natales, Chile, erkundigen. Vielen Dank!",
         "prefillTrek": "Hallo! Ich plane den W-Trek und suche eine Unterkunft in Puerto Natales für vor oder nach der Wanderung. Ich möchte mich nach Verfügbarkeit und Preisen bei Arte Brisa Patagonia erkundigen. Vielen Dank!"
+    },
+    "alternatives": {
+        "title": "Das können wir Ihnen alternativ anbieten",
+        "subtitleUnits": "Diese Unterkünfte sind an Ihren Daten frei und bieten Platz für Ihre ganze Gruppe.",
+        "subtitleDates": "Nahe Daten (bis zu 5 Tage früher oder später) mit gleicher Anzahl an Nächten und Gästen.",
+        "sameDates": "Gleiche Daten",
+        "shiftBefore_one": "{{count}} Tag früher",
+        "shiftBefore_other": "{{count}} Tage früher",
+        "shiftAfter_one": "{{count}} Tag später",
+        "shiftAfter_other": "{{count}} Tage später",
+        "viewUnit": "Ansehen und prüfen",
+        "selectDates": "Diese Daten verwenden",
+        "searchDates": "Diese Daten suchen",
+        "verifyNote": "Bei Auswahl einer Option werden Verfügbarkeit und Preis erneut geprüft. Es wird keine Buchung und keine Zahlung ausgelöst, bevor Sie sie bestätigen.",
+        "datesApplied": "Wir haben die Daten geändert. Klicken Sie auf „Verfügbarkeit prüfen“, um sie zu bestätigen.",
+        "error": "Wir konnten Alternativen derzeit nicht prüfen und zeigen deshalb keine an. Schreiben Sie uns per WhatsApp, dann prüfen wir sie gemeinsam.",
+        "none": "Wir haben keine anderen Unterkünfte oder nahen Daten mit bestätigter Verfügbarkeit für Ihre Gruppe gefunden."
     }
 }
