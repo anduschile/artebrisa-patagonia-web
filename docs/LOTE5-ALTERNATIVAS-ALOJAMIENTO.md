@@ -11,7 +11,7 @@ Rama `feat/lote5-alternativas-alojamiento`, creada desde `origin/main` `4aa4164`
 | Buscador general | Sin resultados solo mostraba «Sin disponibilidad… prueba otras fechas». Exceso de capacidad: mensaje + WhatsApp. |
 | Ficha | Conflicto → aviso rojo «esas fechas no están disponibles», sin salida comercial. |
 | Chatbot | `VERIFICAR_DISPONIBILIDAD`, `COTIZAR` y `LISTAR_PRECIOS` conocen disponibilidad pero **no el total de personas** (el marcador no lo traía), así que no podían respetar la capacidad al ofrecer alternativas. `calculateReservationPrice` cae en silencio a `base_price × noches` si falla la lectura de tarifas. |
-| Caso histórico México (15-oct) | 4 departamentos, 17–18 dic, 11 personas. Ninguna unidad individual admite 11: el sistema **no combina unidades**, por lo que no se ofrece alternativa y se mantiene el flujo previo (exceso de capacidad / derivación a Karina). |
+| Casos históricos | **Estrés (11 personas):** 4 departamentos, 17–18 dic, 11 personas. Es una prueba de estrés (grupo mayor que la unidad individual más grande): el sistema **no combina unidades** y, en el bot, deriva a Karina (sección 11). **Caso real de México:** 4 adultos, del 31-dic-2026 al 2-ene-2027. Lo cubre el escenario de fin de año (alternativa 30-dic → 1-ene: Chilco $200.000, Lupino $200.000, Ciruelillo $240.000; datos simulados), en `tests/whatsapp-bot-alternativas.test.mjs`, prueba «caso histórico fin de año: 4 adultos, 31-dic → 2-ene…». |
 | Pruebas | `@playwright/test` y `embedded-postgres` no estaban instalados en `node_modules` de este equipo (el `search-log-sql` fallaba por eso, antes de este lote); se instalaron con `npm install` (lockfile sin cambios). |
 
 ## 2. Reglas comerciales implementadas
@@ -108,10 +108,19 @@ Resultado final (tras la revisión): `npm test` **272/272 correctas** (incluye `
 
 ## 8. Interruptores y rollback
 
+> **Por defecto ambos interruptores están ENCENDIDOS si no se configuran**: la web solo se apaga con `VITE_ALTERNATIVAS=false` en la compilación y el bot solo con `ALTERNATIVAS_ENABLED=false` (cualquier otro valor, o su ausencia, deja la función activa). Por eso la secuencia de lanzamiento exige configurarlos en `false` antes de fusionar.
+>
+> **Consecuencia de `ALTERNATIVAS_ENABLED=false`**: además de las alternativas, apaga la derivación de grupos grandes a Karina y el filtro de capacidad de `LISTAR_PRECIOS` (ver sección 11). Con el interruptor apagado el bot **vuelve a poder cotizar o verificar unidades donde el grupo no cabe**, como antes del lote; solo la instrucción 6c del prompt (que el modelo derive con `##DERIVAR##`) sigue protegiendo ese caso.
+
 - **Web**: `VITE_ALTERNATIVAS=false` (compilación; probado con un build dedicado: sin tarjetas, sin lecturas extra, mismo mensaje de siempre) apaga la función; rollback completo = revertir el merge del PR (no hay esquema ni datos).
 - **Chatbot**: `ALTERNATIVAS_ENABLED=false` en la función `whatsapp-bot` (vale desde la siguiente invocación, sin redeploy; probado en los tres marcadores: restaura el texto, las llamadas al modelo y la ausencia de pregunta de personas previos); rollback de código = redeploy de la versión previa (`supabase functions deploy whatsapp-bot` empaqueta `_shared/alternativas.ts`).
 - GA4: los eventos nuevos no afectan a los existentes; dejar sin registrar las dimensiones equivale a no medir.
-- Despliegue sugerido (solo con autorización): revisión independiente → merge → deploy web → deploy `whatsapp-bot` → observar logs `alternativas:` y GA4 `view_alternatives`.
+- **Secuencia de lanzamiento apagado** (cada paso solo con autorización expresa):
+  1. Configurar **ANTES de fusionar** `VITE_ALTERNATIVAS=false` (Vercel, producción) y `ALTERNATIVAS_ENABLED=false` (secreto de la función `whatsapp-bot`).
+  2. Fusionar, desplegar la web y desplegar `whatsapp-bot`. Con ambos apagados esto solo verifica que la función arranca y que nada cambió. Observar 24 a 48 horas los correos de alerta técnica y las respuestas de respaldo del guardián 12b.
+  3. Encender **primero el bot** (cambio en caliente, sin redeploy). Probar desde un número propio con fechas futuras y el escenario de México. El bot no crea reservas ni pagos en estos marcadores.
+  4. Encender **la web después** (requiere un nuevo despliegue, porque es un interruptor de compilación). Registrar antes las dimensiones de GA4.
+  Requisitos previos al paso 3: sección 12 (derivación a humano) y GA4 (sección 12, punto e).
 
 ## 9. Verificaciones previas a la publicación de la rama
 
@@ -146,3 +155,17 @@ Nota sobre la contraprueba de `ReservationWidget`: su invalidación por generaci
 Pruebas anteriores que fijaban el comportamiento previo para grupos de 11 (`whatsapp-bot-alternativas.test.mjs` ×2, `…-r2.test.mjs` ×1) se actualizaron a la nueva directriz (derivación). Contrapruebas contra el código anterior: 7 de 11 pruebas r3 y 2 de 3 E2E fallaron antes de la corrección (el resto son controles). Resultados finales: ver informe de entrega.
 
 Notas: la derivación depende de que el modelo informe `personas`; si no lo informa se mantiene la instrucción 6c del prompt (derivar con `##DERIVAR##`), que no cambió. El tope usa la capacidad máxima de las unidades **activas** leídas en esa invocación.
+
+## 12. Requisitos previos al encendido y decisiones pendientes
+
+**d) Derivación a humano de grupos grandes (riesgo operativo).** Con un grupo de **más de 6 personas** (capacidad de la unidad individual más grande) la conversación pasa a estado `human` y **el bot deja de responder** a ese huésped. El texto que recibe promete que el equipo le escribirá. **Si nadie responde, el lead queda sin atención.** El envío del aviso es best-effort: si Resend o Twilio fallan solo se registra en logs y el huésped igual recibe la promesa.
+
+- Función: `notificarDerivacionAKarina` (`supabase/functions/whatsapp-bot/index.ts`); correo con Resend (asunto «Chat requiere atención humana») y WhatsApp con la plantilla `derivacion_humano_v1`.
+- Variables de entorno que usa (solo nombres): `RESEND_API_KEY`, `KARINA_WHATSAPP_PHONE`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_WHATSAPP_FROM` y, opcional, `TWILIO_CONTENT_SID_DERIVACION_HUMANO` (el código trae un valor por defecto). El correo de destino y el remitente son constantes del código, no variables.
+- **Requisito previo al encendido del bot:** (1) probar de punta a punta que el aviso a Karina llega **por correo y por WhatsApp**; (2) acordar **quién responde y en cuánto tiempo**.
+
+**e) GA4.** Los eventos `view_alternatives` y `select_alternative` se emiten desde el despliegue de la web **con el interruptor encendido**. Las dimensiones personalizadas solo reportan si se registran y **no hay datos retroactivos**. Mínimo recomendado: `alt_stage` y `alt_position`, registradas **antes de encender la web**.
+
+**f) Decisiones pendientes para José** (no se cambió código ni textos por ellas):
+1. `textoGrupoGrande` (mensaje al huésped en los cuatro idiomas) lleva un emoji.
+2. Mantener **un solo interruptor** para alternativas, derivación de grupos grandes y filtro de capacidad, o **separarlos** (hoy `ALTERNATIVAS_ENABLED=false` apaga los tres).
