@@ -78,17 +78,20 @@ test('2) mismo caso con unidades pedidas explícitamente y grupo de 4 que no cab
     bot.restore()
 })
 
-test('2) si el grupo no cabe en NINGUNA unidad del catálogo: ausencia real, mensaje localizado sin alternativas ni combinar unidades', async () => {
+test('2) si el grupo no cabe en NINGUNA unidad del catálogo: derivación comercial a Karina (no «otras fechas»), mensaje localizado, sin combinar unidades', async () => {
     const bot = await loadBot()
     const antes = { reservas: bot.db.reservations.length }
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 11, idioma: 'en' })))
     await bot.send('We are 11')
     assert.equal(bot.claude.calls.length, 1)
     const msg = bot.guestMessages()[0]
-    assert.match(msg, /^Unfortunately we have no free unit with enough capacity for your group/)
-    assert.match(msg, /couldn't find verified alternatives/)
+    assert.match(msg, /Arte Brisa team/)
+    assert.doesNotMatch(msg, /alternatives|nearby dates/)
     assert.equal(lineas(msg).length, 0)
-    sinEfectos(bot, antes)
+    assert.equal(bot.db.reservations.length, antes.reservas)
+    assert.equal(bot.conv().status, 'human')
+    assert.equal(bot.karinaNotices().length, 1)
+    assert.equal(bot.joseAlerts().length, 0)
     bot.restore()
 })
 

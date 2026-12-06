@@ -165,6 +165,17 @@ export function introFallback(i: Idioma, s: Situacion, etapa: 'otras_unidades' |
         de: { otras_unidades: 'Diese anderen Unterkünfte sind zu denselben Daten frei:', fechas_cercanas: 'Diese nahegelegenen Daten sind nachweislich verfügbar:' },
         pt: { otras_unidades: 'Estas outras unidades estão livres nas mesmas datas:', fechas_cercanas: 'Estas datas próximas têm disponibilidade verificada:' },
     }[i][etapa]
+    // Si se encontró una unidad apta LIBRE en las fechas originales, jamás se afirma que no hay ninguna unidad libre y luego se ofrece una:
+    // para «ninguna» y «grupo» la introducción es neutra y sólo describe lo que se encontró.
+    if (etapa === 'otras_unidades' && (s.tipo === 'ninguna' || s.tipo === 'grupo')) {
+        const r = rangoLoc(checkIn, checkOut, i)
+        return {
+            es: `Para tu grupo ${r} encontré estas unidades libres con capacidad suficiente:`,
+            en: `For your group ${r} I found these free units with enough capacity:`,
+            de: `Für Ihre Gruppe habe ich ${r} diese freien Unterkünfte mit ausreichender Kapazität gefunden:`,
+            pt: `Para o seu grupo ${r} encontrei estas unidades livres com capacidade suficiente:`,
+        }[i]
+    }
     return `${contextoLoc(i, s, checkIn, checkOut)} ${origen}`
 }
 
@@ -218,4 +229,17 @@ export function mensajeAlternativas(alt: AlternativasBot, s: Situacion, i: Idiom
     if (alt.estado === 'ok') return textoAlternativas(alt, i, introFallback(i, s, alt.etapa, checkIn, checkOut))
     if (alt.estado === 'error') return textoErrorAlternativas(i, s, checkIn, checkOut)
     return textoSinAlternativas(i, s, checkIn, checkOut)
+}
+
+/**
+ * Grupo que supera la capacidad de la unidad individual más grande: eso NO se arregla cambiando fechas. Se deriva a Karina (equipo) para
+ * evaluar una combinación de alojamientos; el bot no calcula, cotiza ni garantiza combinaciones. Mensaje localizado y sin promesas de plazo.
+ */
+export function textoGrupoGrande(i: Idioma, personas: number, maxCapacidad: number): string {
+    return {
+        es: `Para un grupo de ${personas} personas necesitamos combinar más de un alojamiento (nuestra unidad más grande admite hasta ${maxCapacidad}). Eso lo coordina directamente el equipo de Arte Brisa: ya les pasé tu consulta y te escribirán para ver la mejor combinación 😊`,
+        en: `For a group of ${personas} people we would need to combine more than one accommodation (our largest unit sleeps up to ${maxCapacidad}). The Arte Brisa team coordinates that directly: I've passed your enquiry on to them and they will write to you to work out the best combination 😊`,
+        de: `Für eine Gruppe von ${personas} Personen müssen wir mehrere Unterkünfte kombinieren (unsere größte Einheit bietet Platz für bis zu ${maxCapacidad}). Das koordiniert das Arte-Brisa-Team direkt: Ich habe Ihre Anfrage weitergegeben und man wird sich bei Ihnen melden, um die beste Kombination zu finden 😊`,
+        pt: `Para um grupo de ${personas} pessoas precisamos combinar mais de uma acomodação (nossa maior unidade comporta até ${maxCapacidad}). Isso é coordenado diretamente pela equipe da Arte Brisa: já repassei a sua consulta e eles entrarão em contato para ver a melhor combinação 😊`,
+    }[i]
 }

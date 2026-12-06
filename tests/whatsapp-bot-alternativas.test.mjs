@@ -46,16 +46,18 @@ test('sin otras unidades: fechas cercanas con las mismas noches; la plantilla in
     bot.restore()
 })
 
-test('caso histórico México: 11 personas, todo ocupado → sin alternativas, sin combinar unidades, sin segunda llamada ni derivación', async () => {
+test('caso histórico México: 11 personas, todo ocupado → derivación a Karina para evaluar una combinación (sin alternativas ni segunda llamada)', async () => {
     const bot = await loadBot()
     for (const u of ['u1', 'u2', 'u3']) ocupar(bot, u)
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 11 })))
     await bot.send('Somos 11 personas, necesitamos 4 departamentos')
     assert.equal(bot.claude.calls.length, 1)
     const msg = bot.guestMessages()[0]
-    assert.match(msg, /^Lamentablemente no tenemos disponibilidad del .*\. No encontré alternativas verificadas para tu grupo/)
+    assert.match(msg, /11 personas.*equipo de Arte Brisa/)
+    assert.doesNotMatch(msg, /alternativas verificadas|fechas/)
+    assert.equal(bot.karinaNotices().length, 1)
     assert.equal(msg.split('\n').filter(l => l.startsWith('- ')).length, 0)
-    assert.equal(bot.conv().status, 'bot')
+    assert.equal(bot.conv().status, 'human')
     bot.restore()
 })
 
@@ -81,14 +83,16 @@ test('caso histórico fin de año: 4 adultos, 31-dic → 2-ene; alternativas 30-
     bot.restore()
 })
 
-test('capacidad insuficiente con una unidad concreta (VERIFICAR, 11 personas): se informa ausencia real, sin ofrecer nada ni combinar', async () => {
+test('capacidad insuficiente con una unidad concreta (VERIFICAR, 11 personas): derivación a Karina, sin ofrecer nada ni combinar', async () => {
     const bot = await loadBot()
     ocupar(bot, 'u1')
     bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 11 })))
     await bot.send('Somos 11')
     assert.equal(bot.claude.calls.length, 1)
     const msg = bot.guestMessages()[0]
-    assert.match(msg, /No encontré alternativas verificadas para tu grupo/)
+    assert.match(msg, /equipo de Arte Brisa/)
+    assert.doesNotMatch(msg, /alternativas verificadas/)
+    assert.equal(bot.conv().status, 'human')
     assert.equal(msg.split('\n').filter(l => l.startsWith('- ')).length, 0)
     bot.restore()
 })

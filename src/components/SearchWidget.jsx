@@ -159,6 +159,13 @@ export default function SearchWidget() {
         }
     }, [results])
 
+    // Lo que muestran los resultados (texto «Sin disponibilidad», exceso de capacidad, cabecera) corresponde SIEMPRE a la búsqueda
+    // ejecutada (`stay`), no a lo que el visitante esté editando en el formulario antes de buscar de nuevo.
+    const ejecutada = stay ?? { checkIn, checkOut, guests }
+    const nightsEjecutada = ejecutada.checkIn && ejecutada.checkOut && ejecutada.checkOut > ejecutada.checkIn
+        ? Math.round((new Date(ejecutada.checkOut) - new Date(ejecutada.checkIn)) / 86400000)
+        : null
+
     const nights = checkIn && checkOut && checkOut > checkIn
         ? Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000)
         : null
@@ -245,6 +252,7 @@ export default function SearchWidget() {
             if (excede) {
                 registrar({ tipo: 'ninguna', motivo: 'capacity' })
                 setOverCapacity({ max: maxCapacity })
+                setStay(busqueda)
                 setResults([])
                 setPresentacion({ id, seq, registrada })
                 return
@@ -399,7 +407,7 @@ export default function SearchWidget() {
                                         {t('search.overCapacityBody', { max: overCapacity.max })}
                                     </p>
                                     <a
-                                        href={buildWaUrl(`Hola! Somos un grupo de ${guests} personas y quisiéramos consultar opciones de alojamiento del ${checkIn} al ${checkOut}.`)}
+                                        href={buildWaUrl(`Hola! Somos un grupo de ${ejecutada.guests} personas y quisiéramos consultar opciones de alojamiento del ${ejecutada.checkIn} al ${ejecutada.checkOut}.`)}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="inline-flex items-center gap-2 px-5 py-2.5 bg-green-600 hover:bg-green-700 text-white font-bold text-sm rounded-xl transition-colors"
@@ -416,11 +424,11 @@ export default function SearchWidget() {
                                     </h3>
                                     <p className="text-slate-500 text-sm max-w-sm mx-auto">
                                         {t('search.noResultsPrefix')}{' '}
-                                        <strong>{t('search.guestsCount', { count: guests })}</strong>{' '}
+                                        <strong>{t('search.guestsCount', { count: ejecutada.guests })}</strong>{' '}
                                         {t('search.noResultsBetween')}{' '}
-                                        <strong>{formatDate(checkIn, lang)}</strong>{' '}
+                                        <strong>{formatDate(ejecutada.checkIn, lang)}</strong>{' '}
                                         {t('search.noResultsAnd')}{' '}
-                                        <strong>{formatDate(checkOut, lang)}</strong>.{' '}
+                                        <strong>{formatDate(ejecutada.checkOut, lang)}</strong>.{' '}
                                         {t('search.noResultsSuffix')}
                                     </p>
                                 </div>
@@ -446,7 +454,7 @@ export default function SearchWidget() {
                                             {t('search.resultsCount', { count: results.length })}
                                         </h3>
                                         <span className="text-sm text-slate-500">
-                                            {t('search.nights', { count: nights })} · {t('search.guestsCount', { count: guests })}
+                                            {t('search.nights', { count: nightsEjecutada })} · {t('search.guestsCount', { count: ejecutada.guests })}
                                         </span>
                                     </div>
                                     <div className="space-y-4">

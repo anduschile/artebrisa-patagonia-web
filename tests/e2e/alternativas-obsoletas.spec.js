@@ -120,3 +120,46 @@ test.describe('Lote 5 · alternativas obsoletas en la ficha', () => {
         expect(net.writes).toEqual([])
     })
 })
+
+test.describe('Lote 5 (cierre) · coherencia de «Sin disponibilidad» con la búsqueda ejecutada', () => {
+    const bloque = page => page.locator('#search-results .text-center').first()
+
+    test('editar fechas o huéspedes sin buscar de nuevo NO cambia el texto de «Sin disponibilidad»', async ({ page, net }) => {
+        net.reservations = ocupar(checkIn, checkOut)
+        await abrirHome(page)
+        await buscar(page, { checkIn, checkOut, guests: 2 })
+        await expect(bloque(page)).toBeVisible()
+        const original = await bloque(page).innerText()
+        await form(page).locator('input[type="number"]').fill('5')
+        await form(page).locator('input[type="date"]').nth(0).fill(isoInDays(70))
+        await form(page).locator('input[type="date"]').nth(1).fill(isoInDays(75))
+        await expect(bloque(page)).toBeVisible()
+        expect(await bloque(page).innerText()).toBe(original)
+        expect(net.writes).toEqual([])
+    })
+
+    test('exceso de capacidad: el enlace a WhatsApp conserva los huéspedes y fechas de la búsqueda, no los del formulario editado', async ({ page, net }) => {
+        await abrirHome(page)
+        await buscar(page, { checkIn, checkOut, guests: 60 })
+        const enlace = page.getByTestId('exceso-capacidad').locator('a')
+        await expect(enlace).toBeVisible()
+        const href = await enlace.getAttribute('href')
+        expect(decodeURIComponent(href)).toContain('60 personas')
+        await form(page).locator('input[type="number"]').fill('3')
+        await form(page).locator('input[type="date"]').nth(1).fill(isoInDays(66))
+        expect(await enlace.getAttribute('href')).toBe(href)
+        expect(net.writes).toEqual([])
+    })
+
+    test('tras un resultado normal, una búsqueda con exceso de capacidad muestra SUS datos (no los de la anterior)', async ({ page, net }) => {
+        await abrirHome(page)
+        await buscar(page, { checkIn, checkOut, guests: 2 })
+        await buscar(page, { checkIn: isoInDays(80), checkOut: isoInDays(83), guests: 60 })
+        const enlace = page.getByTestId('exceso-capacidad').locator('a')
+        await expect(enlace).toBeVisible()
+        const href = decodeURIComponent(await enlace.getAttribute('href'))
+        expect(href).toContain('60 personas')
+        expect(href).toContain(isoInDays(80))
+        expect(net.writes).toEqual([])
+    })
+})
