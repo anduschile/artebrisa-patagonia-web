@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { searchUnits, cotizarUnidades, searchAlternatives } from '../data/units'
+import { searchUnits, cotizarUnidades, searchAlternatives, alternativasActivas } from '../data/units'
 import AlternativasAlojamiento, { AlternativasNoVerificadas, SinAlternativas } from './AlternativasAlojamiento'
 import { armarParametrosEstadia } from '../data/estadiaUrl'
 import { UsdEstimate } from './PriceTag'
@@ -160,6 +160,7 @@ export default function SearchWidget() {
 
     // Alternativas verificadas (disponibilidad y tarifas reales, Lotes 2 y 3). Nunca reserva ni cobra nada.
     async function cargarAlternativas(seq, b, units) {
+        if (!alternativasActivas()) return // interruptor VITE_ALTERNATIVAS=false: comportamiento previo
         setAlt({ estado: 'cargando' })
         try {
             const r = await searchAlternatives({ checkIn: b.checkIn, checkOut: b.checkOut, guests: b.guests, hoy: today, units })

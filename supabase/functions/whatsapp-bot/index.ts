@@ -17,7 +17,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { createHmac } from 'node:crypto'
-import { calcularAlternativasBot, bloqueAlternativas, textoAlternativas, respuestaRespetaAlternativas, type AlternativasBot } from './alternativas.ts'
+import { calcularAlternativasBot, textoAlternativas, introFallback, introValida, promptIntroduccion, idiomaDelMarcador, preguntaPersonas, NOTA_PEDIR_PERSONAS, type AlternativasBot, type Idioma, type Situacion } from './alternativas.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -459,7 +459,7 @@ function parseReservaLista(text: string):
  * ni dispara email — simplemente no se activa el flujo de cotización con precio real.
  */
 function parseCotizar(text: string):
-    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown } }
+    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##COTIZAR##(\{[^}]*\})/)
@@ -487,7 +487,7 @@ function parseCotizar(text: string):
  * hacer con ella calculando las unidades libres en el servidor.
  */
 function parseListarPrecios(text: string):
-    | { success: true; data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown } }
+    | { success: true; data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##LISTAR_PRECIOS##(\{[^}]*\})/)
@@ -553,7 +553,7 @@ function parseEnviarFotos(text: string):
  * determinista de disponibilidad para este turno.
  */
 function parseVerificarDisponibilidad(text: string):
-    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown } }
+    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##VERIFICAR_DISPONIBILIDAD##(\{[^}]*\})/)
@@ -1364,10 +1364,13 @@ INSTRUCCIONES:
    - En los marcadores ##VERIFICAR_DISPONIBILIDAD##, ##COTIZAR## y ##LISTAR_PRECIOS## agrega el campo
      opcional "personas":N (entero: total de adultos y niños) SOLO cuando el turista ya te dijo cuántas
      personas son. Ejemplo: ##VERIFICAR_DISPONIBILIDAD##{"unit_code":"CODE","check_in":"YYYY-MM-DD","check_out":"YYYY-MM-DD","personas":4}
-     Si no lo sabes, omítelo: nunca lo inventes.
-   - Si el sistema te entrega un bloque ALTERNATIVAS VERIFICADAS POR EL SISTEMA, esas son las únicas
-     alternativas válidas: comunícalas tal cual, sin cambiar unidades, fechas ni montos, sin agregar otras,
-     sin inventar dormitorios ni combinar unidades, y sin prometer bloquear ni reservar nada.
+     Si no lo sabes, omítelo: nunca lo inventes (el sistema le preguntará al turista cuántas personas son).
+   - En esos mismos marcadores agrega también el campo opcional "idioma" con el código del idioma en que
+     escribe el turista: "es", "en", "de" o "pt". Ejemplo: ...,"personas":4,"idioma":"en"}
+   - Las alternativas de alojamiento (otras unidades u otras fechas) las arma el sistema con datos reales y
+     las agrega él mismo a tu mensaje: tú solo escribes una introducción breve, sin cifras, montos, fechas
+     ni nombres de unidades. Nunca inventes alternativas, dormitorios ni combinaciones de unidades, y no
+     prometas bloquear ni reservar nada.
 
 6. GENERACIÓN DE RESERVA (##RESERVA_LISTA##):
    Si el turista ha confirmado EXPLÍCITAMENTE (mediante mensajes claros del cliente):
@@ -2298,30 +2301,41 @@ Deno.serve(async (req: Request) => {
         return alt.estado === 'ok' ? alt : null
     }
 
+    // Hace falta preguntar el total de personas: las alternativas están activas, el dato no se conoce y no se inventa.
+    function faltaPersonas(personasRaw: unknown): boolean {
+        return Deno.env.get('ALTERNATIVAS_ENABLED') !== 'false' && personasDelMarcador(personasRaw) === null
+    }
+
+    // El modelo solo aporta una introducción breve (validada por introValida); la lista comercial la arma el servidor con una
+    // plantilla en el idioma del huésped. Si la introducción no vale o la llamada falla, se usa la introducción localizada.
     async function comunicarAlternativas(
-        alt: Extract<AlternativasBot, { estado: 'ok' }>, situacion: string, introFallback: string,
+        alt: Extract<AlternativasBot, { estado: 'ok' }>, situacion: Situacion, idioma: Idioma, checkIn: string, checkOut: string,
     ): Promise<{ text: string; usedFallback: boolean }> {
-        const nota = `IMPORTANTE — ANULA LAS INSTRUCCIONES DE MARCADORES PARA ESTE TURNO: ${situacion} NO uses ningún marcador en esta respuesta bajo ninguna circunstancia; responde solo en texto natural.\n\n${bloqueAlternativas(alt)}`
+        const fallback = introFallback(idioma, situacion, alt.etapa, checkIn, checkOut)
+        const nota = `IMPORTANTE — ANULA LAS INSTRUCCIONES DE MARCADORES PARA ESTE TURNO: NO uses ningún marcador en esta respuesta bajo ninguna circunstancia; responde solo en texto natural.
+
+${promptIntroduccion(situacion, alt.etapa)}`
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
         try {
             const { text: secondText } = await callClaude({
                 model: CLAUDE_MODEL,
-                max_tokens: 1024,
+                max_tokens: 300,
                 stop_sequences: ['##'],
-                system: `${systemPrompt}\n\n${nota}`,
+                system: `${systemPrompt}
+
+${nota}`,
                 messages: sanitizedMessages,
             }, controller.signal)
-            if (!secondText.trim()) throw new Error('respuesta vacía')
-            if (!respuestaRespetaAlternativas(secondText, alt)) {
-                console.error('[whatsapp-bot] alternativas: la respuesta del modelo menciona montos o marcadores no verificados; se usa el texto determinístico')
-                return { text: textoAlternativas(alt, introFallback), usedFallback: true }
+            if (!introValida(secondText, activeUnits.flatMap(u => [u.name, u.code]))) {
+                console.error('[whatsapp-bot] alternativas: la introducción del modelo no cumple las reglas; se usa la introducción localizada')
+                return { text: textoAlternativas(alt, idioma, fallback), usedFallback: true }
             }
-            return { text: secondText, usedFallback: false }
+            return { text: textoAlternativas(alt, idioma, secondText), usedFallback: false }
         } catch (e) {
             const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : (e as Error).message
-            console.error(`[whatsapp-bot] alternativas: segunda llamada falló (${reason}); se usa el texto determinístico`)
-            return { text: textoAlternativas(alt, introFallback), usedFallback: true }
+            console.error(`[whatsapp-bot] alternativas: segunda llamada falló (${reason}); se usa la introducción localizada`)
+            return { text: textoAlternativas(alt, idioma, fallback), usedFallback: true }
         } finally {
             clearTimeout(timeoutId)
         }
@@ -2331,7 +2345,7 @@ Deno.serve(async (req: Request) => {
     // processCotizarMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##COTIZAR## crudo que se filtró en la segunda llamada, sin duplicar lógica.
     async function processCotizarMarker(
-        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown }
+        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { unit_code, check_in, check_out } = data
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/
@@ -2374,11 +2388,12 @@ Deno.serve(async (req: Request) => {
             const unidadMinuscula = unidadConArticulo(unit).replace(/^./, c => c.toLowerCase())
             const altCot = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
             if (altCot) {
-                return await comunicarAlternativas(altCot,
-                    `ya verificaste de forma determinista que ${unit_code} NO está disponible del ${check_in} al ${check_out}. No ofrezcas esa unidad para esas fechas; informa con calidez que no está disponible y presenta las alternativas verificadas.`,
-                    `Lamentablemente ${unidadMinuscula} no está disponible del ${formatRangoNatural(check_in, check_out)}. Estas son opciones verificadas:`)
+                return await comunicarAlternativas(altCot, { tipo: 'unidad', unidad: unit.name }, idiomaDelMarcador(data.idioma), check_in, check_out)
             }
-            return { text: `Lamentablemente ${unidadMinuscula} no está disponible del ${formatRangoNatural(check_in, check_out)}. Si quieres, dime otras fechas u otra unidad y te cuento qué tenemos libre 🙂`, usedFallback: false }
+            const baseCot = `Lamentablemente ${unidadMinuscula} no está disponible del ${formatRangoNatural(check_in, check_out)}. Si quieres, dime otras fechas u otra unidad y te cuento qué tenemos libre 🙂`
+            return { text: faltaPersonas(data.personas) ? `${baseCot}
+
+${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: false }
         }
 
         try {
@@ -2454,7 +2469,7 @@ Deno.serve(async (req: Request) => {
     // processListarPreciosMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##LISTAR_PRECIOS## crudo que se filtró en la segunda llamada.
     async function processListarPreciosMarker(
-        data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown }
+        data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { check_in, check_out, unit_codes } = data
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/
@@ -2499,11 +2514,11 @@ Deno.serve(async (req: Request) => {
                 anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
                 const altVacia = await alternativasParaTurno(data.personas, null, check_in, check_out)
                 if (altVacia) {
-                    return await comunicarAlternativas(altVacia,
-                        `ya verificaste de forma determinista que NINGUNA unidad está libre del ${check_in} al ${check_out}. Informa con calidez que no hay disponibilidad en esas fechas y presenta las alternativas verificadas.`,
-                        `Lamentablemente no tenemos disponibilidad del ${formatRangoNatural(check_in, check_out)}. Estas son opciones cercanas verificadas:`)
+                    return await comunicarAlternativas(altVacia, { tipo: 'ninguna' }, idiomaDelMarcador(data.idioma), check_in, check_out)
                 }
-                return { text: SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
+                return { text: faltaPersonas(data.personas) ? `${SIN_DISPONIBILIDAD_TEXT}
+
+${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
             }
         }
 
@@ -2559,11 +2574,12 @@ Deno.serve(async (req: Request) => {
             if (unitsToPrice.length === 0) {
                 const altNinguna = availabilityVerified ? await alternativasParaTurno(data.personas, null, check_in, check_out) : null
                 if (altNinguna) {
-                    return await comunicarAlternativas(altNinguna,
-                        `ya verificaste de forma determinista que las unidades consultadas NO están disponibles del ${check_in} al ${check_out}. No las ofrezcas para esas fechas; informa con calidez y presenta las alternativas verificadas.`,
-                        `Lamentablemente las unidades que consultaste no están disponibles del ${formatRangoNatural(check_in, check_out)}. Estas son opciones verificadas:`)
+                    return await comunicarAlternativas(altNinguna, { tipo: 'consultadas' }, idiomaDelMarcador(data.idioma), check_in, check_out)
                 }
-                return { text: 'Lamentablemente no tenemos disponibilidad en esas fechas en las unidades que consultaste. Si quieres, dime otras fechas y te cuento qué tenemos libre 🙂', usedFallback: false }
+                const baseNinguna = 'Lamentablemente no tenemos disponibilidad en esas fechas en las unidades que consultaste. Si quieres, dime otras fechas y te cuento qué tenemos libre 🙂'
+                return { text: availabilityVerified && faltaPersonas(data.personas) ? `${baseNinguna}
+
+${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseNinguna, usedFallback: false }
             }
             return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'precio_no_verificado')
         }
@@ -2774,7 +2790,7 @@ Deno.serve(async (req: Request) => {
     // processVerificarDisponibilidadMarker se reutiliza también desde Guard 12b (paso 12b)
     // para reprocesar un marcador ##VERIFICAR_DISPONIBILIDAD## crudo filtrado en la 2da llamada.
     async function processVerificarDisponibilidadMarker(
-        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown }
+        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { unit_code, check_in, check_out } = data
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/
@@ -2813,10 +2829,7 @@ Deno.serve(async (req: Request) => {
         if (!availabilityCheck.disponible) {
             const altVerif = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
             if (altVerif) {
-                const unidadMin = unidadConArticulo(unit).replace(/^./, c => c.toLowerCase())
-                return await comunicarAlternativas(altVerif,
-                    `ya verificaste de forma determinista que ${unit_code} NO está disponible del ${check_in} al ${check_out}: hay un conflicto real en el sistema. No confirmes disponibilidad para esa unidad y esas fechas; informa con calidez que no está disponible y presenta las alternativas verificadas.`,
-                    `Lamentablemente ${unidadMin} no está disponible del ${formatRangoNatural(check_in, check_out)}. Estas son opciones verificadas:`)
+                return await comunicarAlternativas(altVerif, { tipo: 'unidad', unidad: unit.name }, idiomaDelMarcador(data.idioma), check_in, check_out)
             }
         }
 
@@ -2844,7 +2857,9 @@ Deno.serve(async (req: Request) => {
         const availNote = (availabilityCheck.disponible
             ? `IMPORTANTE — ANULA LA INSTRUCCIÓN 5 PARA ESTE TURNO: ya verificaste de forma determinista (consulta real a la base de datos, no una lectura del bloque de contexto) que ${unit_code} SÍ está disponible para el rango ${check_in} → ${check_out}. Confírmaselo al turista con naturalidad. NO uses ningún marcador (##COTIZAR##, ##LISTAR_PRECIOS##, ##RESERVA_LISTA##, ##VERIFICAR_DISPONIBILIDAD##, etc.) en esta respuesta bajo ninguna circunstancia, aunque otra instrucción diga lo contrario — responde solo en texto natural, y si te faltan datos para cotizar o completar la reserva, pídeselos en este mismo mensaje. Si corresponde según la instrucción 5d, agrega el marcador <!--FECHA_MENCIONADA:YYYY-MM-DD--> al final.`
             : `IMPORTANTE — ANULA LA INSTRUCCIÓN 5 PARA ESTE TURNO: ya verificaste de forma determinista (consulta real a la base de datos, no una lectura del bloque de contexto) que ${unit_code} NO está disponible para el rango ${check_in} → ${check_out}: hay un conflicto real en el sistema. NO confirmes disponibilidad para esa unidad y esas fechas bajo ninguna circunstancia, aunque el bloque DISPONIBILIDAD ACTUAL te haya parecido ambiguo. Informa al turista con calidez que esas fechas específicas ya están ocupadas para esa unidad, y ofrécele alternativas (otra unidad disponible para esas fechas, u otras fechas para la misma unidad) usando el bloque DISPONIBILIDAD ACTUAL que ya tienes en tu contexto. NO uses ningún marcador en esta respuesta bajo ninguna circunstancia — responde solo en texto natural. Si corresponde según la instrucción 5d, agrega el marcador <!--FECHA_MENCIONADA:YYYY-MM-DD--> al final.`
-        ) + libresSuffix
+        ) + libresSuffix + (!availabilityCheck.disponible && faltaPersonas(data.personas) ? `
+
+${NOTA_PEDIR_PERSONAS}` : '')
 
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)

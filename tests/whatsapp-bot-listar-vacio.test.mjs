@@ -5,7 +5,11 @@ import { loadBot, claudeOk, ymdFromToday } from './helpers/bot-harness.mjs'
 
 const IN = ymdFromToday(30), OUT = ymdFromToday(33)
 const listar = (obj) => `##LISTAR_PRECIOS##${JSON.stringify(obj)}`
+import { preguntaPersonas } from '../supabase/functions/whatsapp-bot/alternativas.ts'
 const SIN_DISPO = 'Lamentablemente no tenemos disponibilidad en esas fechas. Si tienes flexibilidad, dime otras fechas y las reviso.'
+const SIN_DISPO_PREGUNTA = `${SIN_DISPO}
+
+${preguntaPersonas('es')}`
 const occupy = (bot, unitId) => bot.db.reservations.push({ unit_id: unitId, check_in: IN, check_out: OUT, status: 'confirmed', created_at: new Date().toISOString(), notes: null })
 
 test('lista vacía y TODAS las unidades ocupadas: texto fijo, sin segunda llamada, sin derivar ni alertar', async () => {
@@ -14,7 +18,7 @@ test('lista vacía y TODAS las unidades ocupadas: texto fijo, sin segunda llamad
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })))
     await bot.send('Somos 8 personas')
     assert.equal(bot.claude.calls.length, 1)
-    assert.deepEqual(bot.guestMessages(), [SIN_DISPO])
+    assert.deepEqual(bot.guestMessages(), [SIN_DISPO_PREGUNTA]) // Lote 5: sin "personas" se pide el dato con naturalidad
     assert.equal(bot.conv().status, 'bot')
     assert.equal(bot.joseAlerts().length, 0)
     assert.equal(bot.karinaNotices().length, 0)
@@ -97,7 +101,7 @@ test('Guard 12b: marcador LISTAR_PRECIOS vacío filtrado en una segunda llamada 
         claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })),
     )
     await bot.send('hola')
-    assert.deepEqual(bot.guestMessages(), [SIN_DISPO])
+    assert.deepEqual(bot.guestMessages(), [SIN_DISPO_PREGUNTA]) // Lote 5: sin "personas" se pide el dato con naturalidad
     assert.equal(bot.conv().status, 'bot')
     assert.equal(bot.joseAlerts().length, 0)
     bot.restore()

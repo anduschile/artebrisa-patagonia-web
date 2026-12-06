@@ -18,3 +18,4 @@ scripts/mapa-huecos/.env.eval
 scripts/mapa-huecos/output/
 dist-envio/
 dist-ga/
+dist-off/

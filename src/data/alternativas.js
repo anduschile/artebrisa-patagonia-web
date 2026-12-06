@@ -17,6 +17,9 @@ export { VENTANA_DIAS, MAX_ALTERNATIVAS } from '../../supabase/functions/_shared
 // Interruptor de emergencia de compilación: VITE_ALTERNATIVAS='false' apaga la función (el sitio vuelve al mensaje de siempre).
 const apagado = () => (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_ALTERNATIVAS === 'false')
 
+/** false con VITE_ALTERNATIVAS='false': los widgets ni siquiera muestran el estado «buscando alternativas» (comportamiento previo exacto). */
+export const alternativasActivas = () => !apagado()
+
 const COLUMNAS_UNIDAD = 'id, name, code, unit_type, capacity_total, bed_config, description, description_en, description_de, description_pt, base_price, is_active'
 
 /** Dos rangos [a1,a2) y [b1,b2) se solapan (misma regla de intervalo semiabierto que el resto del sitio). */

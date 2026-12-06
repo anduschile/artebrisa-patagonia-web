@@ -145,6 +145,8 @@ export async function getAvailableUnits(params, client = supabase) {
     return (await searchUnits(params, client)).available
 }
 
+export { alternativasActivas } from './alternativas'
+
 /**
  * Alternativas verificadas cuando no hay disponibilidad (Lote 5; ver src/data/alternativas.js).
  * Lanza si la disponibilidad o las tarifas no se pueden verificar: el llamador informa sin inventar nada.

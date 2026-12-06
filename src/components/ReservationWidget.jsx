@@ -5,7 +5,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { getWebChannelId } from '../data/channels'
 import { findOrCreateGuest } from '../data/guests'
 import { getConflicts, createInquiryReservation } from '../data/reservations'
-import { cotizarUnidades, searchAlternatives } from '../data/units'
+import { cotizarUnidades, searchAlternatives, alternativasActivas } from '../data/units'
 import AlternativasAlojamiento, { AlternativasNoVerificadas, SinAlternativas } from './AlternativasAlojamiento'
 import { leerParametrosEstadia } from '../data/estadiaUrl'
 import { validarCotizacion, cambioDePrecioPendiente } from '../data/cotizacion'
@@ -494,6 +494,7 @@ export default function ReservationWidget({ unit }) {
     const [avisoFechas, setAvisoFechas] = useState(false) // se acaban de cargar fechas alternativas: falta verificarlas
     const seleccionRef = useRef(false)
     async function cargarAlternativasFicha({ gen, checkIn: ci, checkOut: co, guests }) {
+        if (!alternativasActivas()) return // interruptor VITE_ALTERNATIVAS=false: comportamiento previo
         setAlt({ estado: 'cargando', gen })
         try {
             const r = await searchAlternatives({ checkIn: ci, checkOut: co, guests, hoy: todayStr(), unidadSolicitadaId: unit.id })

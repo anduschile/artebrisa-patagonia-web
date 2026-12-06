@@ -104,38 +104,105 @@ export async function calcularAlternativasBot(supabase: any, p: {
     }
 }
 
-const MESES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
-const fechaEs = (ymd: string) => { const [y, m, d] = ymd.split('-').map(Number); return `${d} de ${MESES[m - 1]} de ${y}` }
-const lineaDesplazamiento = (d: number) => d === 0 ? 'mismas fechas' : `${Math.abs(d)} ${Math.abs(d) === 1 ? 'día' : 'días'} ${d < 0 ? 'antes' : 'después'}`
+// ── Presentación (Lote 5, revisión): PLANTILLA DETERMINÍSTICA en 4 idiomas ───────────────────────────────────────────────
+// La lista comercial (unidades, fechas, noches, capacidad, montos y orden) la arma SIEMPRE el servidor con una plantilla. El
+// modelo solo puede aportar una introducción breve y conversacional que debe pasar `introValida` (sin cifras, montos, fechas,
+// nombres de unidades, listas, marcadores ni promesas); si no la pasa, o la llamada falla, se usa la introducción localizada.
+export type Idioma = 'es' | 'en' | 'de' | 'pt'
+export const IDIOMAS: Idioma[] = ['es', 'en', 'de', 'pt']
 
-/** Bloque de datos verificados que se inyecta en el prompt de la segunda llamada: el modelo lo comunica, no lo modifica. */
-export function bloqueAlternativas(a: Extract<AlternativasBot, { estado: 'ok' }>): string {
-    const lineas = a.alternativas.map((x, i) =>
-        `${i + 1}. ${x.name} [${x.code}] — del ${x.checkIn} al ${x.checkOut} (${x.nights} ${x.nights === 1 ? 'noche' : 'noches'}; ${lineaDesplazamiento(x.desplazamiento)}) — capacidad máxima ${x.capacidad} personas — total ${formatoClp(x.total)} CLP (${formatoClp(x.promedio)}/noche)`).join('\n')
-    const origen = a.etapa === 'otras_unidades'
-        ? 'Son OTRAS unidades libres en las MISMAS fechas.'
-        : 'Son fechas cercanas (hasta 5 días antes o después) con la misma cantidad de noches y de personas.'
-    return `ALTERNATIVAS VERIFICADAS POR EL SISTEMA (consulta real a la base de datos con disponibilidad y tarifas reales; ${origen})\n${lineas}\n\nREGLAS ESTRICTAS PARA ESTAS ALTERNATIVAS: preséntalas en el MISMO idioma en que te escribe el turista, con calidez y sin cambiar nada: mismas unidades, fechas, montos (copia los montos exactos, en CLP, sin convertirlos ni redondearlos) y orden. No agregues otras opciones, no inventes dormitorios, camas ni equipamiento, no sugieras combinar unidades y no prometas bloquear ni reservar nada. Dile que son opciones sujetas a confirmar y que, si le interesa una, avísanos cuál y verificamos otra vez la disponibilidad antes de continuar con la reserva. NO uses ningún marcador en esta respuesta.`
+/** Idioma que el modelo declara en el marcador (campo opcional "idioma"). Sin dato válido, español (el idioma base del negocio). */
+export function idiomaDelMarcador(v: unknown): Idioma {
+    const s = typeof v === 'string' ? v.trim().toLowerCase().slice(0, 2) : ''
+    return (IDIOMAS as string[]).includes(s) ? (s as Idioma) : 'es'
 }
 
-/** Texto determinístico (español) cuando la segunda llamada falla o su respuesta no respeta los datos verificados. */
-export function textoAlternativas(a: Extract<AlternativasBot, { estado: 'ok' }>, introduccion: string): string {
+const LOCALE: Record<Idioma, string> = { es: 'es-CL', en: 'en-US', de: 'de-DE', pt: 'pt-BR' }
+const fechaLoc = (ymd: string, i: Idioma) => new Date(`${ymd}T12:00:00Z`).toLocaleDateString(LOCALE[i], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' })
+export const rangoLoc = (ci: string, co: string, i: Idioma) => {
+    const a = fechaLoc(ci, i), b = fechaLoc(co, i)
+    return { es: `del ${a} al ${b}`, en: `from ${a} to ${b}`, de: `vom ${a} bis ${b}`, pt: `de ${a} a ${b}` }[i]
+}
+const noches = (n: number, i: Idioma) => `${n} ${{ es: ['noche', 'noches'], en: ['night', 'nights'], de: ['Nacht', 'Nächte'], pt: ['noite', 'noites'] }[i][n === 1 ? 0 : 1]}`
+const desplazamiento = (d: number, i: Idioma) => {
+    if (d === 0) return { es: 'mismas fechas', en: 'same dates', de: 'gleiche Daten', pt: 'mesmas datas' }[i]
+    const n = Math.abs(d), uno = n === 1, antes = d < 0
+    return {
+        es: `${n} ${uno ? 'día' : 'días'} ${antes ? 'antes' : 'después'}`,
+        en: `${n} ${uno ? 'day' : 'days'} ${antes ? 'earlier' : 'later'}`,
+        de: `${n} ${uno ? 'Tag' : 'Tage'} ${antes ? 'früher' : 'später'}`,
+        pt: `${n} ${uno ? 'dia' : 'dias'} ${antes ? 'antes' : 'depois'}`,
+    }[i]
+}
+const capacidadLoc = (n: number, i: Idioma) => ({ es: `hasta ${n} personas`, en: `up to ${n} guests`, de: `bis zu ${n} Personen`, pt: `até ${n} pessoas` }[i])
+const totalLoc = (monto: number, i: Idioma) => `${formatoClp(monto)} CLP ${{ es: 'en total', en: 'total', de: 'insgesamt', pt: 'no total' }[i]}`
+
+const CIERRE: Record<Idioma, string> = {
+    es: 'Son opciones sujetas a confirmación: si te interesa una, dime cuál y la verifico otra vez antes de seguir con la reserva 😊',
+    en: "These options are subject to confirmation: if one interests you, tell me which one and I'll check availability again before we continue with the booking 😊",
+    de: 'Das sind unverbindliche Optionen: Wenn Sie an einer interessiert sind, sagen Sie mir welche, dann prüfe ich die Verfügbarkeit noch einmal, bevor wir mit der Buchung fortfahren 😊',
+    pt: 'São opções sujeitas a confirmação: se alguma lhe interessar, diga qual e eu verifico a disponibilidade novamente antes de seguirmos com a reserva 😊',
+}
+
+export type Situacion = { tipo: 'unidad'; unidad: string } | { tipo: 'ninguna' } | { tipo: 'consultadas' }
+
+/** Introducción localizada (la usa el servidor si el modelo no aporta una válida). Incluye el contexto y el origen de las opciones. */
+export function introFallback(i: Idioma, s: Situacion, etapa: 'otras_unidades' | 'fechas_cercanas', checkIn: string, checkOut: string): string {
+    const r = rangoLoc(checkIn, checkOut, i)
+    const unidad = s.tipo === 'unidad' ? s.unidad : ''
+    const contexto = {
+        es: { unidad: `Lamentablemente ${unidad} no está disponible ${r}.`, ninguna: `Lamentablemente no tenemos disponibilidad ${r}.`, consultadas: `Lamentablemente las unidades que consultaste no están disponibles ${r}.` },
+        en: { unidad: `Unfortunately ${unidad} is not available ${r}.`, ninguna: `Unfortunately we have no availability ${r}.`, consultadas: `Unfortunately the units you asked about are not available ${r}.` },
+        de: { unidad: `Leider ist ${unidad} ${r} nicht verfügbar.`, ninguna: `Leider haben wir ${r} keine Verfügbarkeit.`, consultadas: `Leider sind die angefragten Unterkünfte ${r} nicht verfügbar.` },
+        pt: { unidad: `Infelizmente ${unidad} não está disponível ${r}.`, ninguna: `Infelizmente não temos disponibilidade ${r}.`, consultadas: `Infelizmente as unidades consultadas não estão disponíveis ${r}.` },
+    }[i][s.tipo]
+    const origen = {
+        es: { otras_unidades: 'Estas otras unidades están libres en las mismas fechas:', fechas_cercanas: 'Estas fechas cercanas tienen disponibilidad verificada:' },
+        en: { otras_unidades: 'These other units are free on the same dates:', fechas_cercanas: 'These nearby dates have verified availability:' },
+        de: { otras_unidades: 'Diese anderen Unterkünfte sind zu denselben Daten frei:', fechas_cercanas: 'Diese nahegelegenen Daten sind nachweislich verfügbar:' },
+        pt: { otras_unidades: 'Estas outras unidades estão livres nas mesmas datas:', fechas_cercanas: 'Estas datas próximas têm disponibilidade verificada:' },
+    }[i][etapa]
+    return `${contexto} ${origen}`
+}
+
+/** Mensaje final: introducción + lista fija del servidor + cierre. Todo lo comercial sale de los datos verificados. */
+export function textoAlternativas(a: Extract<AlternativasBot, { estado: 'ok' }>, i: Idioma, intro: string): string {
     const lineas = a.alternativas.map(x =>
-        `- ${x.name}: del ${fechaEs(x.checkIn)} al ${fechaEs(x.checkOut)} (${x.nights} ${x.nights === 1 ? 'noche' : 'noches'}, ${lineaDesplazamiento(x.desplazamiento)}), hasta ${x.capacidad} personas: ${formatoClp(x.total)} en total`).join('\n')
-    return `${introduccion}\n${lineas}\n\nSon opciones sujetas a confirmación: si te interesa una, dime cuál y la verifico otra vez antes de seguir con la reserva 😊`
+        `- ${x.name}: ${rangoLoc(x.checkIn, x.checkOut, i)} (${noches(x.nights, i)}, ${desplazamiento(x.desplazamiento, i)}) · ${capacidadLoc(x.capacidad, i)} · ${totalLoc(x.total, i)}`).join('\n')
+    return `${intro.trim()}\n\n${lineas}\n\n${CIERRE[i]}`
 }
 
-/** Todos los montos en pesos del texto, como enteros: «$120.000», «$ 80000» o cualquier cifra con separador de miles («120.000 CLP»). */
-export function montosDelTexto(texto: string): number[] {
-    return [...texto.matchAll(/\$\s?\d+(?:[.,]\d{3})*|\b\d{1,3}(?:[.,]\d{3})+\b/g)].map(m => Number(m[0].replace(/\D/g, '')))
+/** Pregunta natural por el total de personas cuando hace falta para buscar alternativas (el bot nunca lo inventa). */
+export function preguntaPersonas(i: Idioma): string {
+    return {
+        es: 'Para buscarte alternativas verificadas, ¿me cuentas cuántas personas son (adultos y niños)? 🙂',
+        en: 'To look for verified alternatives, could you tell me how many people are travelling (adults and children)? 🙂',
+        de: 'Um verfügbare Alternativen zu suchen, sagen Sie mir bitte, wie viele Personen reisen (Erwachsene und Kinder)? 🙂',
+        pt: 'Para procurar alternativas verificadas, pode me dizer quantas pessoas são (adultos e crianças)? 🙂',
+    }[i]
 }
+
+/** Instrucción (para el prompt de la segunda llamada) cuando se necesita el total de personas y aún no se conoce. */
+export const NOTA_PEDIR_PERSONAS = 'ADEMÁS: todavía no sabes cuántas personas son. Pídeselo con naturalidad (adultos y niños) para poder buscar alternativas verificadas, y NO ofrezcas ni nombres otras unidades ni otras fechas hasta saberlo. No inventes ese dato.'
+
+/** Instrucción para la segunda llamada: el modelo solo escribe la introducción; la lista la agrega el servidor. */
+export function promptIntroduccion(s: Situacion, etapa: 'otras_unidades' | 'fechas_cercanas'): string {
+    const contexto = s.tipo === 'unidad' ? 'esa unidad no está disponible en esas fechas' : s.tipo === 'ninguna' ? 'no hay ninguna unidad libre en esas fechas' : 'las unidades consultadas no están disponibles en esas fechas'
+    const origen = etapa === 'otras_unidades' ? 'otras unidades libres en las mismas fechas' : 'fechas cercanas con disponibilidad verificada'
+    return `ALTERNATIVAS VERIFICADAS: el sistema ya encontró alternativas reales (${origen}) y las agregará él mismo, con unidades, fechas, capacidad y montos, justo después de tu mensaje. Tú escribe SOLO una introducción de una o dos frases cortas y cálidas, en el MISMO idioma en que te escribe el turista, que diga que ${contexto} y que a continuación van opciones verificadas. REGLAS ESTRICTAS: sin ningún número ni monto ni fecha, sin nombres de unidades, sin listas, sin mencionar dormitorios ni camas, sin sugerir combinar unidades, sin prometer bloquear ni reservar nada y sin ningún marcador. No agregues despedida ni preguntas: el sistema agrega el cierre.`
+}
+
+const PROHIBIDAS = /dormitor|bedroom|schlafzimmer|quartos?|habitaci|zimmer|reserv(é|e|amos|ado|ada|ed)(?!\p{L})|reserviert|bloque(é|o|amos)(?!\p{L})|blocked|gebucht|combin|kombin/iu
 
 /**
- * La respuesta del modelo solo vale si: (a) todo monto en pesos que menciona es uno verificado (total o promedio por noche),
- * y (b) no contiene marcadores. Si no, se usa el texto determinístico. No intenta interpretar fechas ni unidades libres.
+ * La introducción del modelo solo vale si es breve, de una sola línea de texto y NO contiene: cifras (montos, fechas, noches,
+ * capacidades), signos de peso, marcadores, enlaces, viñetas, nombres o códigos de unidades, ni promesas de reserva/dormitorios/combinación.
  */
-export function respuestaRespetaAlternativas(texto: string, a: Extract<AlternativasBot, { estado: 'ok' }>): boolean {
-    if (texto.includes('##')) return false
-    const permitidos = new Set<number>(a.alternativas.flatMap(x => [Math.round(x.total), Math.round(x.promedio)]))
-    return montosDelTexto(texto).every(m => permitidos.has(m))
+export function introValida(texto: string, nombresUnidades: string[]): boolean {
+    const t = texto.trim()
+    if (t.length === 0 || t.length > 400) return false
+    if (/\d/.test(t) || /[$€£]|##|https?:|www\./i.test(t) || /^\s*[-•*·]/m.test(t)) return false
+    if (PROHIBIDAS.test(t)) return false
+    const bajo = t.toLowerCase()
+    return !nombresUnidades.some(n => n && bajo.includes(n.toLowerCase()))
 }

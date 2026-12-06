@@ -9,8 +9,10 @@ const REMOTE = process.env.BASE_URL
 const PORT = Number(process.env.E2E_PORT || 4173)
 const PORT_ENVIO = Number(process.env.E2E_PORT_ENVIO || 4174)
 const PORT_GA = Number(process.env.E2E_PORT_GA || 4175)
+const PORT_OFF = Number(process.env.E2E_PORT_OFF || 4176)
 const baseURL = REMOTE || `http://127.0.0.1:${PORT}`
 const ENVIO = /(envio-unico|telemetria-busquedas)\.spec\.js/
+const INTERRUPTOR = /alternativas-interruptor\.spec\.js/ // build aparte con VITE_ALTERNATIVAS=false
 const MEDICION = /alternativas-medicion\.spec\.js/ // build aparte con un ID de GA4 ficticio: se observa window.dataLayer (la red sigue aislada)
 
 export default defineConfig({
@@ -34,11 +36,12 @@ export default defineConfig({
         serviceWorkers: 'block',
     },
     projects: [
-        { name: 'escritorio', testIgnore: [ENVIO, MEDICION], use: { ...devices['Desktop Chrome'] } },
-        { name: 'movil', testIgnore: [ENVIO, MEDICION], use: { ...devices['Pixel 7'] } },
+        { name: 'escritorio', testIgnore: [ENVIO, MEDICION, INTERRUPTOR], use: { ...devices['Desktop Chrome'] } },
+        { name: 'movil', testIgnore: [ENVIO, MEDICION, INTERRUPTOR], use: { ...devices['Pixel 7'] } },
         // Solo local/CI (no contra un sitio desplegado): compilación sin la guardia de solo lectura para poder
         // probar el envío en curso; la red sigue aislada y las llamadas del envío se retienen.
         ...(REMOTE ? [] : [{ name: 'medicion-ga', testMatch: MEDICION, use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${PORT_GA}` } }]),
+        ...(REMOTE ? [] : [{ name: 'interruptor-alternativas', testMatch: INTERRUPTOR, use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${PORT_OFF}` } }]),
         ...(REMOTE ? [] : [{ name: 'envio-aislado', testMatch: ENVIO, use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${PORT_ENVIO}` } }]),
     ],
     webServer: REMOTE ? undefined : [{
@@ -79,6 +82,21 @@ export default defineConfig({
             VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
             VITE_READ_ONLY: 'true',
             VITE_GA4_ID: 'G-E2EFICTICIO',
+            VITE_GADS_ID: '',
+            VITE_MP_PUBLIC_KEY: '',
+        },
+    }, {
+        // Interruptor de emergencia del Lote 5: compilación con VITE_ALTERNATIVAS=false (el sitio debe comportarse como antes del lote).
+        command: `npx vite build --outDir dist-off && npx vite preview --outDir dist-off --host 127.0.0.1 --port ${PORT_OFF} --strictPort`,
+        url: `http://127.0.0.1:${PORT_OFF}`,
+        reuseExistingServer: !process.env.CI && !process.env.E2E_NO_REUSE,
+        timeout: 180_000,
+        env: {
+            VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',
+            VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
+            VITE_READ_ONLY: 'true',
+            VITE_ALTERNATIVAS: 'false',
+            VITE_GA4_ID: '',
             VITE_GADS_ID: '',
             VITE_MP_PUBLIC_KEY: '',
         },
