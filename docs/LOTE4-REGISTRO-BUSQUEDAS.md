@@ -52,7 +52,7 @@ Archivos nuevos: `supabase/migrations/20261206_core_search_log.sql`, `supabase/f
 | `totals` | jsonb | `{código: total CLP entero}` solo de tarifas verificadas |
 | `rates_status` | text | `ok`, `partial`, `error` (fallo técnico al leer tarifas), `invalid` (cotización inválida), `not_requested` |
 | `error_code` | text null | `availability_error`, `rates_error`, `quote_invalid`, `availability_unverified`, `unexpected_error` (lista cerrada, nunca texto libre) |
-| `client_version` | text null | formato controlado: `local`, commit hexadecimal (7–40) o versión `x.y.z`; nunca texto libre (CHECK + validador) |
+| `client_version` | text null | **siempre `null`**: el navegador no es de fiar (una cadena numérica podría ser un teléfono) y el servidor no tiene una forma simple de acreditar la versión. La función ignora cualquier valor recibido y la tabla (`CHECK`) solo admite `null`. Columna reservada por si más adelante el servidor puede acreditar la versión sin mantenimiento por despliegue |
 | `rendered_at` | timestamptz null | ver «Semántica» |
 
 Tablas auxiliares: `core_search_log_quota (day, bucket, n)` (cuota diaria atómica) y `core_search_daily_summary` (resumen por día/fuente/alcance).
@@ -88,7 +88,7 @@ Búsquedas web reemplazadas por una más nueva **sí se registran** (con lo comp
 
 **Acceso**: RLS activada **sin políticas** en las tres tablas + `REVOKE ALL … FROM anon, authenticated, PUBLIC` sobre tablas y funciones; solo `service_role` ejecuta las funciones (`SECURITY DEFINER`, `search_path=''`). No hay lectura ni escritura directa por PostgREST. Probado en un PostgreSQL real: `anon` y `authenticated` reciben `42501` en SELECT/INSERT/UPDATE/DELETE y en EXECUTE; el catálogo no muestra privilegios para `PUBLIC`.
 
-**`log-search` (público)**: validación estricta (campos, tipos, tamaños ≤ 4 KB, fechas calendario, rango −1 día…+800 días, estadía ≤ 60 noches, noches = fechas, unidades únicas, con formato y **existentes en `core_units`** (si no pueden leerse, 500 sin registrar), `client_version` de formato controlado, importes enteros plausibles 1.000–2.000.000 CLP por noche, coherencia resultado/unidades/importes/tarifas/error). **La fuente `chatbot` es imposible desde el endpoint público** (validación + SQL: el bucket público no acepta `chatbot`). Deduplicación por UUID (un id repetido no duplica ni consume cuota). Errores devueltos al navegador sin detalle.
+**`log-search` (público)**: validación estricta (campos, tipos, tamaños ≤ 4 KB, fechas calendario, rango −1 día…+800 días, estadía ≤ 60 noches, noches = fechas, unidades únicas, con formato y **existentes en `core_units`** (si no pueden leerse, 500 sin registrar), `client_version` ignorado (se guarda `null`; un valor del navegador nunca se almacena), importes enteros plausibles 1.000–2.000.000 CLP por noche, coherencia resultado/unidades/importes/tarifas/error). **La fuente `chatbot` es imposible desde el endpoint público** (validación + SQL: el bucket público no acepta `chatbot`). Deduplicación por UUID (un id repetido no duplica ni consume cuota). Errores devueltos al navegador sin detalle.
 
 **Límite diario atómico** (en SQL, por bucket): `INSERT … ON CONFLICT DO UPDATE … WHERE n < límite`. Probado con 60 escrituras simultáneas reales (30 conexiones) y límite 25 → exactamente 25 filas; 40 intentos simultáneos con el mismo UUID → 1 fila y 1 de cuota. Límites iniciales propuestos: **2.000/día web** (`SEARCH_LOG_DAILY_LIMIT`) y **1.500/día chatbot** (`SEARCH_LOG_BOT_DAILY_LIMIT`); el tráfico normal esperado es de decenas a pocos cientos de búsquedas diarias. Superado el límite la función responde 429 y el sitio lo ignora.
 
@@ -101,7 +101,7 @@ Búsquedas web reemplazadas por una más nueva **sí se registran** (con lo comp
 - `nuevoIdBusqueda()` nunca lanza: con la telemetría apagada devuelve `null` sin tocar `crypto`; con ella activa usa `crypto.randomUUID` y, si falta o falla, `getRandomValues`; sin ninguna, devuelve `null` y esa búsqueda simplemente no se registra (la búsqueda del visitante no se ve afectada).
 - `ReservationWidget.jsx`: solo `handleCheckAvailability` (clic explícito: incluye los retornos anticipados por cotización cargando, error de tarifas, cotización inválida o cambio de precio pendiente, registrados como «disponibilidad no verificada») y el exceso de capacidad con fechas válidas. No se registran la auto-verificación de llegada, los cambios de fecha, las consultas de tarifas ni la doble verificación previa al pago. La confirmación usa la generación `generacionRef` (Lote 3): un cambio de fechas/personas posterior invalida la confirmación.
 - **Apagado y sin escrituras en el preview**: se envía solo con `VITE_SEARCH_LOG='true'`, `VITE_READ_ONLY` distinto de `'true'` y URL de Supabase válida. Los previews (`VITE_READ_ONLY=true`) no emiten nada aunque la variable estuviera activada.
-- `vite.config.js` define `__CLIENT_VERSION__` (hash corto de `VERCEL_GIT_COMMIT_SHA`; `local` fuera de Vercel).
+- El cliente ya no envía versión (`client_version: null`): no hay ningún valor del navegador que almacenar ni mantenimiento por despliegue.
 
 ## 7. Integración con el chatbot
 

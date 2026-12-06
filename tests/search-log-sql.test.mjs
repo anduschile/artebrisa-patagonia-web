@@ -15,7 +15,7 @@ const dia = n => { const d = new Date(Date.now() + n * 86400000); return d.toISO
 const evento = (o = {}) => ({
     id: randomUUID(), source: 'web_home', scope: 'general', lang: 'es', check_in: dia(30), check_out: dia(33), guests: 2, nights: 3,
     result: 'available', none_reason: null, result_count: 2, unit_codes: ['CAB1', 'TINY1'], totals: { CAB1: 270000, TINY1: 210000 },
-    rates_status: 'ok', error_code: null, client_version: 'abc1234', ...o,
+    rates_status: 'ok', error_code: null, client_version: null, ...o,
 })
 const registrar = (p, { limite = 1000, bucket = 'public', rendered = false } = {}) =>
     pg.consulta('select core_search_log_register($1::jsonb,$2,$3,$4) as r', [JSON.stringify(p), limite, bucket, rendered], { role: 'service_role' })
@@ -405,7 +405,7 @@ test('las restricciones aceptan los errores de ficha (tarifas, cotización invá
     const dbOk = async (o, esperado) => {
         const e = evento({ ...base, ...o })
         const ins = await pg.consulta(`insert into core_search_log (id, source, scope, check_in, check_out, nights, result, none_reason, result_count, unit_codes, totals, rates_status, error_code, client_version)
-            values ($1,$2,$3,$4,$5,3,$6,null,$7,$8,$9::jsonb,$10,$11,'abc1234')`,
+            values ($1,$2,$3,$4,$5,3,$6,null,$7,$8,$9::jsonb,$10,$11,null)`,
             [e.id, e.source, e.scope, e.check_in, e.check_out, e.result, e.result_count, e.unit_codes, JSON.stringify(e.totals), e.rates_status, e.error_code], { role: 'service_role' })
         assert.equal(ins.ok, esperado, `${JSON.stringify(o)} → ${ins.error}`)
     }
@@ -426,10 +426,14 @@ test('las restricciones aceptan los errores de ficha (tarifas, cotización invá
     await dbOk({ ...disp, rates_status: 'partial', totals: {} }, false)
     await dbOk({ ...disp, rates_status: 'not_requested', totals: { CAB1: 270000 } }, false)
     await dbOk({ ...disp, rates_status: 'invalid', totals: {} }, false)
-    // client_version: solo formatos controlados
-    for (const [v, ok] of [['local', true], ['abc1234', true], ['v1.2.3', true], ['1.0.0', true], ['Juan Perez', false], ['<script>', false], ['abc123', false], ['ZZZZZZZ', false], ['jurra@mail.com', false]]) {
+    // client_version: nunca se almacena. La función ignora lo que reciba (teléfono, documento, versión) y guarda null;
+    // además, la tabla rechaza cualquier valor no nulo (última línea de defensa).
+    for (const v of ['912345678', '5691234567', '12345678', '123456785', 'abc1234', 'v1.2.3', 'local', 'Juan Perez', 'jurra@mail.com']) {
         const e = evento({ client_version: v })
-        const r = await registrar(e)
-        assert.equal(r.ok, ok, `${v} → ${r.error}`)
+        assert.equal((await registrar(e)).rows[0].r, 'inserted', v)
+        assert.equal((await pg.root.query('select client_version from core_search_log where id = $1', [e.id])).rows[0].client_version, null, v)
+        const dir = await pg.consulta(`insert into core_search_log (id, source, scope, check_in, check_out, nights, result, none_reason, result_count, unit_codes, totals, rates_status, error_code, client_version)
+            values ($1,'web_home','general',$2,$3,3,'none','occupied',0,'{}','{}','not_requested',null,$4)`, [randomUUID(), dia(30), dia(33), v], { role: 'service_role' })
+        assert.equal(dir.ok, false, v)
     }
 })

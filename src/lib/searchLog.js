@@ -14,7 +14,6 @@ export function telemetriaHabilitada({ flag, readOnly, url }) {
 }
 
 const env = () => (typeof import.meta !== 'undefined' && import.meta.env) || {}
-const versionCliente = () => (typeof __CLIENT_VERSION__ !== 'undefined' ? __CLIENT_VERSION__ : 'local')
 
 /**
  * UUID v4 aleatorio para UNA búsqueda. Segura: nunca lanza y no hace nada si la telemetría está apagada (devuelve null,
@@ -55,7 +54,7 @@ export function armarEventoBusqueda(d) {
         type: 'log', id: d.id, source: d.source, scope: d.scope, lang: d.lang ?? null,
         check_in: d.checkIn, check_out: d.checkOut,
         guests: Number.isInteger(d.guests) && d.guests >= 1 && d.guests <= 99 ? d.guests : null,
-        nights: noches, client_version: versionCliente(),
+        nights: noches, client_version: null, // la versión NO la aporta el navegador: el servidor no confía en ella y guarda null
     }
     const r = d.resultado
     if (r.tipo === 'disponible') {

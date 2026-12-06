@@ -14,8 +14,6 @@ export const MAX_NOCHES = 60
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const ISO = /^\d{4}-\d{2}-\d{2}$/
 const CODIGO_UNIDAD = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
-// Formatos controlados: 'local', un commit (hex en minúscula, 7–40) o versión semántica. Nunca texto libre.
-const VERSION = /^(local|[0-9a-f]{7,40}|v?[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})$/
 
 const CAMPOS_LOG = new Set([
   'type', 'id', 'source', 'scope', 'lang', 'check_in', 'check_out', 'guests', 'nights', 'result', 'none_reason',
@@ -166,7 +164,8 @@ export function validarEvento(body: unknown, opts: { hoy: string; origen: 'publi
   if (rates === 'partial' && !(nTotales >= 1 && nTotales < codes.length)) return rechazo('tarifas_incoherentes')
   if ((rates === 'error' || rates === 'invalid' || rates === 'not_requested') && nTotales !== 0) return rechazo('tarifas_incoherentes')
 
-  if (b.client_version != null && !(typeof b.client_version === 'string' && VERSION.test(b.client_version))) return rechazo('version_invalida')
+  // client_version: el navegador puede enviar cualquier cosa, así que NO se confía en él: se ignora el valor recibido y se guarda null
+  // (no hay una forma simple de acreditar la versión desde el servidor). El registro funciona igual.
 
   return {
     ok: true,
@@ -187,7 +186,7 @@ export function validarEvento(body: unknown, opts: { hoy: string; origen: 'publi
       totals,
       rates_status: rates,
       error_code: errorCode,
-      client_version: (b.client_version as string | null | undefined) ?? null,
+      client_version: null,
     },
   }
 }

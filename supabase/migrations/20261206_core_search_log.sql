@@ -67,8 +67,8 @@ create table if not exists public.core_search_log (
     jsonb_typeof(totals) = 'object'
     and (totals = '{}'::jsonb or (result = 'available' and rates_status in ('ok','partial')))
   ),
-  -- Formatos controlados: 'local', un commit (hex 7–40) o una versión semántica. Nunca texto libre.
-  constraint core_search_log_version_chk  check (client_version is null or client_version ~ '^(local|[0-9a-f]{7,40}|v?[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})$'),
+  -- La versión del cliente NO se almacena: el navegador no es de fiar (una cadena numérica podría ser un teléfono). Siempre null.
+  constraint core_search_log_version_chk  check (client_version is null),
   constraint core_search_log_rendered_chk check (rendered_at is null or rendered_at >= created_at)
 );
 
@@ -185,7 +185,7 @@ begin
     (p ->> 'check_in')::date, (p ->> 'check_out')::date, (p ->> 'guests')::smallint, (p ->> 'nights')::smallint,
     p ->> 'result', p ->> 'none_reason',
     coalesce((p ->> 'result_count')::smallint, 0), v_codes, coalesce(p -> 'totals', '{}'::jsonb),
-    coalesce(p ->> 'rates_status', 'not_requested'), p ->> 'error_code', p ->> 'client_version',
+    coalesce(p ->> 'rates_status', 'not_requested'), p ->> 'error_code', null,
     case when p_rendered then now() else null end
   )
   on conflict (id) do nothing;

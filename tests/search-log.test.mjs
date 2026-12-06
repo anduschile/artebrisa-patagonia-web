@@ -115,7 +115,6 @@ test('validación: coherencia de resultado, unidades, tarifas e importes', () =>
         'error sin código': base({ result: 'error', result_count: 0, unit_codes: [], totals: {}, rates_status: 'not_requested' }),
         'error con código libre (texto)': base({ result: 'error', error_code: 'connect ECONNREFUSED 10.0.0.1:5432', result_count: 0, unit_codes: [], totals: {}, rates_status: 'not_requested' }),
         'resultado inválido': base({ result: 'maybe' }),
-        'versión con caracteres raros': base({ client_version: '<script>' }),
         'unidad scope unit con tarifas ok sin importe': base({ source: 'web_unit', scope: 'unit', result_count: 1, unit_codes: ['CAB-LUPINO'], totals: {} }),
         'demasiadas unidades': base({ unit_codes: Array.from({ length: 21 }, (_, i) => `U${i}`), result_count: 21, totals: {} }),
     }
@@ -354,13 +353,16 @@ test('validación: unit_codes solo admite códigos REALES de alojamiento (no bas
     assert.equal(validarEvento(ninguna(), { hoy: HOY, origen: 'publico' }).ok, true)
 })
 
-test('validación: client_version solo admite formatos controlados (commit, versión o «local»)', () => {
-    for (const v of ['local', 'abc1234', 'abc123def456', '5e25fba0cf911ed3beb0e32ab8ce5d1d0743a149', 'v1.2.3', '1.0.0', null, undefined]) {
-        assert.equal(val(base({ client_version: v })).ok, true, String(v))
+test('validación: client_version NUNCA se almacena: cualquier valor del navegador (teléfono, documento, versión) se ignora y la fila guarda null', () => {
+    const valores = ['5691234567', '912345678', '+56912345678', '123456789', '0123456789', 'abc1234', '5e25fba0cf911ed3beb0e32ab8ce5d1d0743a149', 'v1.2.3', '1.0.0', 'local',
+        '12345678', '12.345.678-5', '123456785', 'Ana Pérez', 'jurra@correo.cl', '<script>', 'a'.repeat(500), 123, 912345678, {}, [], true, '', null, undefined]
+    for (const v of valores) {
+        const r = val(base({ client_version: v }))
+        assert.equal(r.ok, true, JSON.stringify(v))       // el registro funciona aunque la versión no pueda acreditarse
+        assert.equal(r.fila.client_version, null, JSON.stringify(v))
+        assert.doesNotMatch(JSON.stringify(r.fila), /912345678|5691234567|123456785|Ana|correo/)
     }
-    for (const v of ['Juan Perez', 'jurra@correo.cl', '+56911111111', '<script>alert(1)</script>', 'abc123', 'ABCDEF1234', 'zzzzzzz', 'a'.repeat(41), '1.2', '../../etc', '', ' local', 'local\n', 123, {}, []]) {
-        assert.equal(val(base({ client_version: v })).ok, false, JSON.stringify(v))
-    }
+    assert.equal(val(base({ client_version: undefined })).fila.client_version, null)
 })
 
 test('validación: coherencia entre rates_status, unidades e importes cotizados', () => {
@@ -406,7 +408,7 @@ test('validación: errores de la ficha — tarifas, cotización inválida y disp
 
 test('validación: valores arbitrarios y datos personales simulados en CUALQUIER campo se rechazan', () => {
     const pii = ['Ana Pérez', 'ana.perez@correo.cl', '+56 9 1234 5678', '12.345.678-5', '4111 1111 1111 1111', 'Calle Falsa 123', '1.2.3.4', 'Mozilla/5.0', 'sess-8f3a9b']
-    const campos = ['source', 'scope', 'lang', 'result', 'none_reason', 'rates_status', 'error_code', 'client_version', 'check_in', 'check_out', 'guests', 'nights', 'result_count', 'id']
+    const campos = ['source', 'scope', 'lang', 'result', 'none_reason', 'rates_status', 'error_code', 'check_in', 'check_out', 'guests', 'nights', 'result_count', 'id']
     for (const dato of pii) for (const campo of campos) {
         const r = val(base({ [campo]: dato }))
         assert.equal(r.ok, false, `${campo}=${dato}`)
