@@ -493,18 +493,26 @@ export default function ReservationWidget({ unit }) {
     const [alt, setAlt] = useState(null)
     const [avisoFechas, setAvisoFechas] = useState(false) // se acaban de cargar fechas alternativas: falta verificarlas
     const seleccionRef = useRef(false)
+    // Cada cálculo toma además un número propio: consultas repetidas dentro de la MISMA generación (p. ej. varios clics por exceso de
+    // capacidad) no pueden pisarse con una respuesta antigua. Las alternativas llevan la clave (unidad, fechas, personas) de su cálculo.
+    const altTokenRef = useRef(0)
     async function cargarAlternativasFicha({ gen, checkIn: ci, checkOut: co, guests }) {
         if (!alternativasActivas()) return // interruptor VITE_ALTERNATIVAS=false: comportamiento previo
-        setAlt({ estado: 'cargando', gen })
+        const token = ++altTokenRef.current
+        const clave = claveDispRef.current
+        const vigente = () => token === altTokenRef.current && gen === generacionRef.current && clave === claveDispRef.current
+        setAlt({ estado: 'cargando', gen, clave })
         try {
             const r = await searchAlternatives({ checkIn: ci, checkOut: co, guests, hoy: todayStr(), unidadSolicitadaId: unit.id })
-            if (gen !== generacionRef.current) return // el visitante ya cambió fechas o personas: respuesta obsoleta
-            setAlt({ estado: r.estado === 'ok' ? 'ok' : r.estado === 'sin_alternativas' ? 'sin_alternativas' : 'nada', etapa: r.etapa, alternativas: r.alternativas, gen }) // 'nada': capacidad o entrada inválida (ya informadas arriba)
+            if (!vigente()) return // el visitante ya cambió fechas o personas, o hay una consulta más nueva: respuesta obsoleta
+            setAlt({ estado: r.estado === 'ok' ? 'ok' : r.estado === 'sin_alternativas' ? 'sin_alternativas' : 'nada', etapa: r.etapa, alternativas: r.alternativas, gen, clave, huespedes: guests, entrada: ci, salida: co }) // 'nada': capacidad o entrada inválida (ya informadas arriba)
         } catch (err) {
             console.error('No se pudieron verificar las alternativas:', err)
-            if (gen === generacionRef.current) setAlt({ estado: 'error', gen })
+            if (vigente()) setAlt({ estado: 'error', gen, clave, huespedes: guests, entrada: ci, salida: co })
         }
     }
+    // Solo se muestran las alternativas calculadas para la unidad, fechas y personas vigentes.
+    const altVigente = alt && alt.clave === claveDisp ? alt : null
     // Fechas alternativas de ESTA unidad: se cargan en el formulario; el visitante vuelve a verificar con el botón habitual.
     function seleccionarAlternativa(a) {
         seleccionRef.current = true
@@ -521,6 +529,7 @@ export default function ReservationWidget({ unit }) {
     useEffect(() => {
         // Cualquier cambio de fechas o personas invalida avisos y consultas de disponibilidad anteriores.
         generacionRef.current += 1
+        altTokenRef.current += 1
         setConflictMsg(null)
         setAlt(null)
         setAvisoFechas(seleccionRef.current)
@@ -923,19 +932,19 @@ export default function ReservationWidget({ unit }) {
                         {loading ? t('booking.verifying') : t('booking.checkAvailability')}
                     </button>
 
-                    {alt?.estado === 'cargando' && (
+                    {altVigente?.estado === 'cargando' && (
                         <p className="text-xs text-slate-500 animate-pulse" data-testid="alternativas-cargando">{t('booking.verifying')}</p>
                     )}
-                    {alt?.estado === 'ok' && (
+                    {altVigente?.estado === 'ok' && (
                         <AlternativasAlojamiento
-                            alternativas={alt.alternativas} etapa={alt.etapa} huespedes={Number(adults) + Number(children)}
-                            fuente="web_unit" claveMedicion={`ficha-${alt.gen}`} unidadActualId={unit.id}
+                            alternativas={altVigente.alternativas} etapa={altVigente.etapa} huespedes={altVigente.huespedes}
+                            fuente="web_unit" claveMedicion={`ficha-${altVigente.gen}`} unidadActualId={unit.id}
                             onSeleccionar={seleccionarAlternativa} etiquetaSeleccion={t('alternatives.selectDates')}
                         />
                     )}
-                    {alt?.estado === 'sin_alternativas' && <SinAlternativas />}
-                    {alt?.estado === 'error' && (
-                        <AlternativasNoVerificadas mensajeWhatsApp={`Hola! Quisiera consultar alternativas para ${unit.name || unit.code} cerca del ${checkIn} al ${checkOut}, para ${Number(adults) + Number(children)} personas.`} />
+                    {altVigente?.estado === 'sin_alternativas' && <SinAlternativas />}
+                    {altVigente?.estado === 'error' && (
+                        <AlternativasNoVerificadas mensajeWhatsApp={`Hola! Quisiera consultar alternativas para ${unit.name || unit.code} cerca del ${altVigente.entrada} al ${altVigente.salida}, para ${altVigente.huespedes} personas.`} />
                     )}
                 </form>
             )}

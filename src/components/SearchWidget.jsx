@@ -138,6 +138,11 @@ export default function SearchWidget() {
     const [presentacion, setPresentacion] = useState(null) // { id, seq, registrada } de la búsqueda cuyo resultado se acaba de mostrar
     // Alternativas (Lote 5): solo cuando no hay disponibilidad. { estado: 'cargando'|'ok'|'sin_alternativas'|'error', etapa, alternativas, clave }
     const [alt, setAlt] = useState(null)
+    const altSeq = useRef(0) // cada cálculo de alternativas toma un número: solo vale el último y solo mientras no cambie el formulario
+    // Las alternativas pertenecen a UNA búsqueda (fechas y huéspedes con que se calcularon). Cualquier cambio del formulario las
+    // invalida y descarta las respuestas pendientes; además nunca se muestran si no coinciden con el formulario actual.
+    const invalidarAlternativas = () => { altSeq.current += 1; setAlt(null) }
+    const altVigente = alt && alt.busqueda && alt.busqueda.checkIn === checkIn && alt.busqueda.checkOut === checkOut && alt.busqueda.guests === guests ? alt : null
 
     // Confirmación de presentación: solo DESPUÉS de que React pintó el resultado (también vacío o de error) y solo si
     // esa búsqueda sigue siendo la vigente. Una respuesta obsoleta nunca llega aquí (no cambia el estado visible).
@@ -161,22 +166,28 @@ export default function SearchWidget() {
     // Alternativas verificadas (disponibilidad y tarifas reales, Lotes 2 y 3). Nunca reserva ni cobra nada.
     async function cargarAlternativas(seq, b, units) {
         if (!alternativasActivas()) return // interruptor VITE_ALTERNATIVAS=false: comportamiento previo
-        setAlt({ estado: 'cargando' })
+        const token = ++altSeq.current
+        const vigente = () => seq === searchSeq.current && token === altSeq.current
+        setAlt({ estado: 'cargando', busqueda: b })
         try {
             const r = await searchAlternatives({ checkIn: b.checkIn, checkOut: b.checkOut, guests: b.guests, hoy: today, units })
-            if (seq !== searchSeq.current) return
-            setAlt({ estado: r.estado === 'ok' ? 'ok' : r.estado === 'sin_alternativas' ? 'sin_alternativas' : 'nada', etapa: r.etapa, alternativas: r.alternativas, clave: String(seq) })
+            if (!vigente()) return
+            setAlt({ estado: r.estado === 'ok' ? 'ok' : r.estado === 'sin_alternativas' ? 'sin_alternativas' : 'nada', etapa: r.etapa, alternativas: r.alternativas, clave: String(token), busqueda: b })
         } catch (err) {
             console.error('No se pudieron verificar las alternativas:', err)
-            if (seq === searchSeq.current) setAlt({ estado: 'error' })
+            if (vigente()) setAlt({ estado: 'error', busqueda: b })
         }
     }
 
     // El visitante elige fechas alternativas: se cargan en el formulario y se vuelve a verificar TODO (disponibilidad y precio).
+    // Solo con las alternativas vigentes y con los huéspedes con que se calcularon (nunca con valores del formulario que hayan cambiado después).
     function seleccionarAlternativa(a) {
+        const b = altVigente?.busqueda
+        if (!b || !altVigente.alternativas.includes(a)) return
         setCheckIn(a.checkIn)
         setCheckOut(a.checkOut)
-        ejecutarBusqueda({ checkIn: a.checkIn, checkOut: a.checkOut, guests })
+        setGuests(b.guests)
+        ejecutarBusqueda({ checkIn: a.checkIn, checkOut: a.checkOut, guests: b.guests })
     }
 
     function handleSearch(e) {
@@ -197,7 +208,7 @@ export default function SearchWidget() {
         const nights = Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000)
         setFormError(null)
         setApiError(null)
-        setAlt(null)
+        invalidarAlternativas()
         setResults(null)
         setOverCapacity(null)
         setQuotes(null)
@@ -302,6 +313,7 @@ export default function SearchWidget() {
                                     value={checkIn}
                                     onChange={e => {
                                         setCheckIn(e.target.value)
+                                        invalidarAlternativas()
                                         if (checkOut && checkOut <= e.target.value) setCheckOut('')
                                     }}
                                     required
@@ -317,7 +329,7 @@ export default function SearchWidget() {
                                     type="date"
                                     min={checkIn || today}
                                     value={checkOut}
-                                    onChange={e => setCheckOut(e.target.value)}
+                                    onChange={e => { setCheckOut(e.target.value); invalidarAlternativas() }}
                                     required
                                     className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"
                                 />
@@ -331,7 +343,7 @@ export default function SearchWidget() {
                                     type="number"
                                     min={1}
                                     value={guests}
-                                    onChange={e => setGuests(enteroDesde(e.target.value, 1))}
+                                    onChange={e => { setGuests(enteroDesde(e.target.value, 1)); invalidarAlternativas() }}
                                     className="w-full px-3 py-2.5 rounded-xl border border-slate-200 text-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-primary-400 focus:border-transparent"
                                 />
                             </div>
@@ -412,19 +424,19 @@ export default function SearchWidget() {
                                         {t('search.noResultsSuffix')}
                                     </p>
                                 </div>
-                                {alt?.estado === 'cargando' && (
+                                {altVigente?.estado === 'cargando' && (
                                     <p className="mt-4 text-sm text-slate-500 animate-pulse" data-testid="alternativas-cargando">{t('search.searching')}</p>
                                 )}
-                                {alt?.estado === 'ok' && (
+                                {altVigente?.estado === 'ok' && (
                                     <AlternativasAlojamiento
-                                        alternativas={alt.alternativas} etapa={alt.etapa} huespedes={stay?.guests ?? guests}
-                                        fuente={source} claveMedicion={alt.clave}
+                                        alternativas={altVigente.alternativas} etapa={altVigente.etapa} huespedes={altVigente.busqueda.guests}
+                                        fuente={source} claveMedicion={altVigente.clave}
                                         onSeleccionar={seleccionarAlternativa} etiquetaSeleccion={t('alternatives.searchDates')}
                                     />
                                 )}
-                                {alt?.estado === 'sin_alternativas' && <SinAlternativas />}
-                                {alt?.estado === 'error' && (
-                                    <AlternativasNoVerificadas mensajeWhatsApp={`Hola! Somos ${guests} personas y quisiéramos consultar alternativas de alojamiento cerca del ${checkIn} al ${checkOut}.`} />
+                                {altVigente?.estado === 'sin_alternativas' && <SinAlternativas />}
+                                {altVigente?.estado === 'error' && (
+                                    <AlternativasNoVerificadas mensajeWhatsApp={`Hola! Somos ${altVigente.busqueda.guests} personas y quisiéramos consultar alternativas de alojamiento cerca del ${altVigente.busqueda.checkIn} al ${altVigente.busqueda.checkOut}.`} />
                                 )}
                                 </>
                             ) : (

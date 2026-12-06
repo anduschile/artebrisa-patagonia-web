@@ -35,14 +35,25 @@ test.describe('Lote 5 · medición de alternativas', () => {
         await cerrarAvisoCookies(page)
         await buscar(page)
         await expect(page.locator('[data-testid="alternativa"]:visible').first()).toBeVisible()
-        // Re-render: cambiar el número de personas y esperar un instante no debe volver a medir.
-        await page.locator('form:has(input[type="date"]):has(input[type="number"])').first().locator('input[type="number"]').fill('3')
+        // Re-render sin cambiar la búsqueda: no debe volver a medir.
+        await page.getByRole('heading', { name: 'Sin disponibilidad para esas fechas' }).click()
         await page.waitForTimeout(500)
 
         const vistas = await eventos(page, 'view_alternatives')
         expect(vistas).toHaveLength(1)
         expect(vistas[0]).toMatchObject({ search_source: 'web_home', alt_stage: 'nearby_dates', alt_count: 3 })
         sinDatos(vistas[0], 'view_alternatives')
+        expect(await eventos(page, 'select_alternative')).toHaveLength(0)
+
+        // Cambiar los huéspedes invalida las alternativas (no se muestran ni se miden); una búsqueda nueva las presenta de nuevo (nueva medición).
+        const numero = page.locator('form:has(input[type="date"]):has(input[type="number"])').first().locator('input[type="number"]')
+        await numero.fill('3')
+        await expect(page.locator('[data-testid="alternativa"]:visible')).toHaveCount(0)
+        await page.waitForTimeout(300)
+        expect(await eventos(page, 'view_alternatives')).toHaveLength(1)
+        await numero.press('Enter')
+        await expect(page.locator('[data-testid="alternativa"]:visible').first()).toBeVisible()
+        await expect.poll(async () => (await eventos(page, 'view_alternatives')).length).toBe(2)
         expect(await eventos(page, 'select_alternative')).toHaveLength(0)
 
         await page.locator('[data-testid="alternativa-seleccionar"]:visible').first().click()
@@ -53,7 +64,7 @@ test.describe('Lote 5 · medición de alternativas', () => {
         expect(elegidas[0].alt_shift_days).toBeGreaterThanOrEqual(1)
         sinDatos(elegidas[0], 'select_alternative')
         // La búsqueda verificada con disponibilidad no vuelve a presentar alternativas.
-        expect(await eventos(page, 'view_alternatives')).toHaveLength(1)
+        expect(await eventos(page, 'view_alternatives')).toHaveLength(2)
     })
 
     test('búsqueda con disponibilidad o con capacidad insuficiente: ningún evento de alternativas', async ({ page, net }) => {

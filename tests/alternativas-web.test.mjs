@@ -135,7 +135,7 @@ test('lectura de reservas recortada por el límite de filas se completa por pagi
 
 test('entradas inválidas no consultan nada', async () => {
     const c = cliente({ core_units: UNIDADES, core_reservations: [], core_unit_daily_rates: [] })
-    for (const p of [{ guests: 0 }, { guests: 1.5 }, { checkOut: '2026-12-17' }]) {
+    for (const p of [{ guests: 0 }, { guests: 1.5 }, { checkOut: '2026-12-17' }, { checkIn: '2026-12-05', checkOut: '2026-12-08' }]) {
         const r = await buscar(c, { checkIn: '2026-12-17', checkOut: '2026-12-19', guests: 2, ...p })
         assert.equal(r.estado, 'entrada_invalida')
     }

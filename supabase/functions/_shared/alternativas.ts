@@ -5,8 +5,8 @@
 // ordena y filtra lo que esas funciones confirman.
 //
 // Criterios comerciales:
-//  1. Otras unidades libres para las fechas originales (solo cuando se consultó una unidad concreta),
-//     respetando la capacidad total solicitada.
+//  1. Otras unidades libres para las fechas originales (con o sin una unidad concreta consultada; la unidad consultada
+//     se excluye de esta etapa), respetando la capacidad total solicitada. Se prefieren a cualquier cambio de fechas.
 //  2. Si no hay, fechas cercanas (±5 días): misma cantidad de noches y de huéspedes, nunca pasadas.
 //  3. Máximo 3, ordenadas por menor desplazamiento de fechas, menor precio total y capacidad más ajustada.
 //  4. Una alternativa sin precio verificado se descarta (no se muestra «consultar»: no se puede confirmar).
@@ -145,7 +145,7 @@ export function buscarAlternativas(p: ParametrosAlternativas): ResultadoAlternat
     const max = p.max ?? MAX_ALTERNATIVAS
     const vacio = (estado: ResultadoAlternativas['estado']): ResultadoAlternativas => ({ estado, etapa: null, alternativas: [], descartadasSinPrecio: 0 })
     const noches = nochesEntre(p.checkIn, p.checkOut)
-    if (noches === 0 || !Number.isInteger(p.guests) || p.guests < 1 || Number.isNaN(utc(p.hoy))) return vacio('entrada_invalida')
+    if (noches === 0 || !Number.isInteger(p.guests) || p.guests < 1 || Number.isNaN(utc(p.hoy)) || p.checkIn < p.hoy) return vacio('entrada_invalida') // fechas originales pasadas o inválidas: no se ofrece nada
 
     // Solo unidades con capacidad conocida y suficiente para TODO el grupo: nunca se reparte entre unidades.
     const aptas = p.units
@@ -161,15 +161,14 @@ export function buscarAlternativas(p: ParametrosAlternativas): ResultadoAlternat
         return construir(tipo, x.u, x.cap, p.guests, ci, co, desp, q)
     }
 
-    // Etapa 1: otras unidades, mismas fechas (solo con una unidad consultada; en la búsqueda general ya son el resultado principal).
-    if (p.unidadSolicitadaId) {
-        const otras = aptas
-            .filter(x => x.u.id !== p.unidadSolicitadaId)
-            .map(x => evaluar('otra_unidad', x, p.checkIn, p.checkOut, 0))
-            .filter((a): a is Alternativa => a !== null)
-            .sort(compararAlternativas)
-        if (otras.length > 0) return { estado: 'ok', etapa: 'otras_unidades', alternativas: otras.slice(0, max), descartadasSinPrecio: descartadas }
-    }
+    // Etapa 1: unidades aptas libres en las MISMAS fechas (aunque no haya una unidad consultada concreta: p. ej. cuando las unidades
+    // consultadas están ocupadas pero otras sirven). Solo se excluye la unidad consultada, si la hay. Tiene prioridad sobre cambiar fechas.
+    const otras = aptas
+        .filter(x => !p.unidadSolicitadaId || x.u.id !== p.unidadSolicitadaId)
+        .map(x => evaluar('otra_unidad', x, p.checkIn, p.checkOut, 0))
+        .filter((a): a is Alternativa => a !== null)
+        .sort(compararAlternativas)
+    if (otras.length > 0) return { estado: 'ok', etapa: 'otras_unidades', alternativas: otras.slice(0, max), descartadasSinPrecio: descartadas }
 
     // Etapa 2: fechas cercanas con la misma cantidad de noches y de huéspedes (incluye la unidad consultada).
     const cercanas: Alternativa[] = []

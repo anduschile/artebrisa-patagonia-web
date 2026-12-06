@@ -76,7 +76,7 @@ test('etapa 1 respeta la capacidad total: un grupo de 5 no se ofrece en unidades
     assert.ok(r.alternativas.every(a => a.capacidad >= 5))
 })
 
-test('búsqueda general: no hay etapa 1 (las libres ya son el resultado principal); pasa directo a fechas cercanas', () => {
+test('búsqueda general con TODO ocupado en las fechas originales: pasa a fechas cercanas', () => {
     const todas = CATALOGO.map(u => ({ code: u.code, desde: '2026-12-17', hasta: '2026-12-19' }))
     const r = run({ esc: { ocupadas: todas } })
     assert.equal(r.etapa, 'fechas_cercanas')
@@ -163,7 +163,7 @@ test('un día fuera de la ventana no cuenta (6 días de desplazamiento no se ofr
 
 test('entradas inválidas: huéspedes, fechas o "hoy"', () => {
     const base = { units: CATALOGO, checkIn: '2026-12-17', checkOut: '2026-12-19', hoy: HOY, guests: 2, ...escenario() }
-    for (const m of [{ guests: 0 }, { guests: 2.5 }, { guests: NaN }, { checkOut: '2026-12-17' }, { checkIn: 'x' }, { hoy: 'x' }]) {
+    for (const m of [{ guests: 0 }, { guests: 2.5 }, { guests: NaN }, { checkOut: '2026-12-17' }, { checkIn: 'x' }, { hoy: 'x' }, { checkIn: '2026-12-05', checkOut: '2026-12-08' }]) {
         assert.equal(buscarAlternativas({ ...base, ...m }).estado, 'entrada_invalida', JSON.stringify(m))
     }
 })
@@ -177,4 +177,39 @@ test('el orden es determinista (empates por fecha anterior y código)', () => {
 test('formato CLP', () => {
     assert.equal(formatoClp(1234567), '$1.234.567')
     assert.equal(formatoClp(90000), '$90.000')
+})
+
+test('prioridad de fechas originales SIN unidad consultada: si otras unidades aptas están libres, no se ofrecen fechas cercanas (revisión 2)', () => {
+    const ocupadas = [{ code: 'DEP-1', desde: '2026-12-17', hasta: '2026-12-19' }, { code: 'DEP-4', desde: '2026-12-17', hasta: '2026-12-19' }]
+    const r = run({ guests: 4, esc: { ocupadas } }) // sin unidadSolicitadaId
+    assert.equal(r.etapa, 'otras_unidades')
+    assert.ok(r.alternativas.length > 0 && r.alternativas.every(a => a.tipo === 'otra_unidad' && a.desplazamiento === 0 && a.checkIn === '2026-12-17'))
+    assert.ok(r.alternativas.every(a => a.capacidad >= 4))
+    assert.ok(!r.alternativas.some(a => a.code === 'DEP-1' || a.code === 'DEP-4'), 'las ocupadas no aparecen')
+})
+
+test('la unidad consultada se excluye de la etapa 1 pero no hay etapa 1 vacía si el resto está ocupado', () => {
+    const ocupadas = CATALOGO.filter(u => u.code !== 'DEP-2').map(u => ({ code: u.code, desde: '2026-12-17', hasta: '2026-12-19' }))
+    const r = run({ unidadSolicitadaId: 'DEP-2', esc: { ocupadas } }) // DEP-2 libre pero es la consultada
+    assert.equal(r.etapa, 'fechas_cercanas')
+})
+
+test('fechas originales pasadas o inválidas se rechazan en el núcleo (entrada_invalida, sin alternativas)', () => {
+    const base = { units: CATALOGO, guests: 2, hoy: HOY, ...escenario() }
+    for (const [ci, co] of [['2026-12-05', '2026-12-08'], ['2025-01-01', '2025-01-03'], ['2026-02-30', '2026-12-10'], ['2026-12-20', '2026-12-20']]) {
+        const r = buscarAlternativas({ ...base, checkIn: ci, checkOut: co })
+        assert.equal(r.estado, 'entrada_invalida', `${ci}→${co}`)
+        assert.equal(r.alternativas.length, 0)
+    }
+    // hoy mismo sí es válido
+    assert.notEqual(buscarAlternativas({ ...base, checkIn: HOY, checkOut: '2026-12-08' }).estado, 'entrada_invalida')
+})
+
+test('ninguna pieza de alternativas escribe en la base ni llama a funciones: solo lecturas (sin reservas, bloqueos, solicitudes ni pagos)', async () => {
+    const { readFileSync } = await import('node:fs')
+    const archivos = ['supabase/functions/_shared/alternativas.ts', 'supabase/functions/whatsapp-bot/alternativas.ts', 'src/data/alternativas.js', 'src/components/AlternativasAlojamiento.jsx']
+    for (const f of archivos) {
+        const src = readFileSync(new URL(`../${f}`, import.meta.url), 'utf8')
+        assert.doesNotMatch(src, /\.(insert|update|upsert|delete|rpc)\s*\(|fetch\s*\(|createInquiryReservation|createPayment|mercadopago|flow\.cl/i, f)
+    }
 })

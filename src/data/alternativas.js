@@ -34,7 +34,7 @@ const solapa = (r, ci, co) => r.check_in < co && r.check_out > ci
 export async function buscarAlternativasAlojamiento(client, { checkIn, checkOut, guests, hoy, unidadSolicitadaId = null, units = null, ahoraMs = Date.now() }) {
     if (apagado()) return { estado: 'desactivado', etapa: null, alternativas: [], units: units ?? [] }
     const noches = nochesEntre(checkIn, checkOut)
-    if (noches === 0 || !Number.isInteger(guests) || guests < 1) return { estado: 'entrada_invalida', etapa: null, alternativas: [], units: units ?? [] }
+    if (noches === 0 || !Number.isInteger(guests) || guests < 1 || checkIn < hoy) return { estado: 'entrada_invalida', etapa: null, alternativas: [], units: units ?? [] }
 
     const catalogo = units ?? await leerPaginasCompletas(() => client.from('core_units').select(COLUMNAS_UNIDAD, { count: 'exact' }).eq('is_active', true))
     const aptas = catalogo.filter(u => { const c = capacidadUnidad(u); return c !== null && c >= guests })

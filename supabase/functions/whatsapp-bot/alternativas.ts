@@ -1,5 +1,5 @@
 // Alternativas de alojamiento para el chatbot (Lote 5). Las calcula SIEMPRE el servidor con el núcleo común
-// (_shared/alternativas.ts, el mismo del sitio web) y datos verificados; el modelo solo las comunica.
+// (_shared/alternativas.ts, el mismo del sitio web) y datos verificados; y el modelo no interviene en su redacción.
 //
 // Lectores estrictos: una lectura con error, sin conteo exacto o recortada por el límite de filas del servidor LANZA un error
 // (jamás se interpreta como disponibilidad) y las tarifas NO caen en silencio a base_price × noches (a diferencia de
@@ -42,7 +42,7 @@ export async function calcularAlternativasBot(supabase: any, p: {
 }): Promise<AlternativasBot> {
     try {
         const noches = nochesEntre(p.checkIn, p.checkOut)
-        if (noches === 0 || !Number.isInteger(p.guests) || p.guests < 1) return { estado: 'entrada_invalida' }
+        if (noches === 0 || !Number.isInteger(p.guests) || p.guests < 1 || p.checkIn < p.hoy) return { estado: 'entrada_invalida' }
         const aptas = p.units.filter(u => Number.isInteger(u.capacity_total) && u.capacity_total >= p.guests)
         if (aptas.length === 0) return { estado: 'capacidad' }
 
@@ -105,9 +105,8 @@ export async function calcularAlternativasBot(supabase: any, p: {
 }
 
 // ── Presentación (Lote 5, revisión): PLANTILLA DETERMINÍSTICA en 4 idiomas ───────────────────────────────────────────────
-// La lista comercial (unidades, fechas, noches, capacidad, montos y orden) la arma SIEMPRE el servidor con una plantilla. El
-// modelo solo puede aportar una introducción breve y conversacional que debe pasar `introValida` (sin cifras, montos, fechas,
-// nombres de unidades, listas, marcadores ni promesas); si no la pasa, o la llamada falla, se usa la introducción localizada.
+// Todo el mensaje (introducción, lista y cierre) sale de plantillas del servidor con datos verificados: el modelo NO participa ni
+// hay una llamada adicional. El idioma lo declara el modelo en el marcador (campo "idioma"); sin dato válido, español.
 export type Idioma = 'es' | 'en' | 'de' | 'pt'
 export const IDIOMAS: Idioma[] = ['es', 'en', 'de', 'pt']
 
@@ -144,25 +143,51 @@ const CIERRE: Record<Idioma, string> = {
     pt: 'São opções sujeitas a confirmação: se alguma lhe interessar, diga qual e eu verifico a disponibilidade novamente antes de seguirmos com a reserva 😊',
 }
 
-export type Situacion = { tipo: 'unidad'; unidad: string } | { tipo: 'ninguna' } | { tipo: 'consultadas' }
+export type Situacion = { tipo: 'unidad'; unidad: string } | { tipo: 'ninguna' } | { tipo: 'consultadas' } | { tipo: 'grupo' }
 
-/** Introducción localizada (la usa el servidor si el modelo no aporta una válida). Incluye el contexto y el origen de las opciones. */
-export function introFallback(i: Idioma, s: Situacion, etapa: 'otras_unidades' | 'fechas_cercanas', checkIn: string, checkOut: string): string {
-    const r = rangoLoc(checkIn, checkOut, i)
+/** Primera frase: qué pasó con las fechas originales (en el idioma del huésped). */
+function contextoLoc(i: Idioma, s: Situacion, ci: string, co: string): string {
+    const r = rangoLoc(ci, co, i)
     const unidad = s.tipo === 'unidad' ? s.unidad : ''
-    const contexto = {
-        es: { unidad: `Lamentablemente ${unidad} no está disponible ${r}.`, ninguna: `Lamentablemente no tenemos disponibilidad ${r}.`, consultadas: `Lamentablemente las unidades que consultaste no están disponibles ${r}.` },
-        en: { unidad: `Unfortunately ${unidad} is not available ${r}.`, ninguna: `Unfortunately we have no availability ${r}.`, consultadas: `Unfortunately the units you asked about are not available ${r}.` },
-        de: { unidad: `Leider ist ${unidad} ${r} nicht verfügbar.`, ninguna: `Leider haben wir ${r} keine Verfügbarkeit.`, consultadas: `Leider sind die angefragten Unterkünfte ${r} nicht verfügbar.` },
-        pt: { unidad: `Infelizmente ${unidad} não está disponível ${r}.`, ninguna: `Infelizmente não temos disponibilidade ${r}.`, consultadas: `Infelizmente as unidades consultadas não estão disponíveis ${r}.` },
+    return {
+        es: { unidad: `Lamentablemente ${unidad} no está disponible ${r}.`, ninguna: `Lamentablemente no tenemos disponibilidad ${r}.`, consultadas: `Lamentablemente las unidades que consultaste no están disponibles ${r}.`, grupo: `Lamentablemente no tenemos una unidad libre con capacidad para tu grupo ${r}.` },
+        en: { unidad: `Unfortunately ${unidad} is not available ${r}.`, ninguna: `Unfortunately we have no availability ${r}.`, consultadas: `Unfortunately the units you asked about are not available ${r}.`, grupo: `Unfortunately we have no free unit with enough capacity for your group ${r}.` },
+        de: { unidad: `Leider ist ${unidad} ${r} nicht verfügbar.`, ninguna: `Leider haben wir ${r} keine Verfügbarkeit.`, consultadas: `Leider sind die angefragten Unterkünfte ${r} nicht verfügbar.`, grupo: `Leider haben wir ${r} keine freie Unterkunft mit ausreichender Kapazität für Ihre Gruppe.` },
+        pt: { unidad: `Infelizmente ${unidad} não está disponível ${r}.`, ninguna: `Infelizmente não temos disponibilidade ${r}.`, consultadas: `Infelizmente as unidades consultadas não estão disponíveis ${r}.`, grupo: `Infelizmente não temos uma unidade livre com capacidade para o seu grupo ${r}.` },
     }[i][s.tipo]
+}
+
+/** Introducción localizada y determinística: contexto + origen de las opciones. */
+export function introFallback(i: Idioma, s: Situacion, etapa: 'otras_unidades' | 'fechas_cercanas', checkIn: string, checkOut: string): string {
     const origen = {
         es: { otras_unidades: 'Estas otras unidades están libres en las mismas fechas:', fechas_cercanas: 'Estas fechas cercanas tienen disponibilidad verificada:' },
         en: { otras_unidades: 'These other units are free on the same dates:', fechas_cercanas: 'These nearby dates have verified availability:' },
         de: { otras_unidades: 'Diese anderen Unterkünfte sind zu denselben Daten frei:', fechas_cercanas: 'Diese nahegelegenen Daten sind nachweislich verfügbar:' },
         pt: { otras_unidades: 'Estas outras unidades estão livres nas mesmas datas:', fechas_cercanas: 'Estas datas próximas têm disponibilidade verificada:' },
     }[i][etapa]
-    return `${contexto} ${origen}`
+    return `${contextoLoc(i, s, checkIn, checkOut)} ${origen}`
+}
+
+/** Sin alternativas verificadas (ausencia REAL de disponibilidad para el grupo): no se inventa nada. */
+export function textoSinAlternativas(i: Idioma, s: Situacion, checkIn: string, checkOut: string): string {
+    const cola = {
+        es: 'No encontré alternativas verificadas para tu grupo ni en las mismas fechas ni en fechas cercanas (±5 días). Si quieres, dime otras fechas y las reviso 🙂',
+        en: "I couldn't find verified alternatives for your group on the same dates or on nearby dates (±5 days). If you like, tell me other dates and I'll check them 🙂",
+        de: 'Ich habe für Ihre Gruppe weder zu denselben noch zu nahegelegenen Daten (±5 Tage) nachweislich verfügbare Alternativen gefunden. Nennen Sie mir gern andere Daten, dann prüfe ich sie 🙂',
+        pt: 'Não encontrei alternativas verificadas para o seu grupo nas mesmas datas nem em datas próximas (±5 dias). Se quiser, diga-me outras datas e eu verifico 🙂',
+    }[i]
+    return `${contextoLoc(i, s, checkIn, checkOut)} ${cola}`
+}
+
+/** Falla de verificación (lectura de disponibilidad o tarifas): NO es ausencia de disponibilidad y no se ofrece nada sin confirmar. */
+export function textoErrorAlternativas(i: Idioma, s: Situacion, checkIn: string, checkOut: string): string {
+    const cola = {
+        es: 'En este momento no pude verificar alternativas, así que prefiero no ofrecerte opciones sin confirmar. Inténtalo de nuevo en unos minutos o dime otras fechas 🙂',
+        en: "Right now I couldn't verify alternatives, so I'd rather not offer unconfirmed options. Please try again in a few minutes or tell me other dates 🙂",
+        de: 'Im Moment konnte ich keine Alternativen überprüfen und möchte Ihnen daher keine unbestätigten Optionen anbieten. Versuchen Sie es in ein paar Minuten erneut oder nennen Sie mir andere Daten 🙂',
+        pt: 'Neste momento não consegui verificar alternativas, então prefiro não oferecer opções não confirmadas. Tente novamente em alguns minutos ou diga-me outras datas 🙂',
+    }[i]
+    return `${contextoLoc(i, s, checkIn, checkOut)} ${cola}`
 }
 
 /** Mensaje final: introducción + lista fija del servidor + cierre. Todo lo comercial sale de los datos verificados. */
@@ -185,24 +210,12 @@ export function preguntaPersonas(i: Idioma): string {
 /** Instrucción (para el prompt de la segunda llamada) cuando se necesita el total de personas y aún no se conoce. */
 export const NOTA_PEDIR_PERSONAS = 'ADEMÁS: todavía no sabes cuántas personas son. Pídeselo con naturalidad (adultos y niños) para poder buscar alternativas verificadas, y NO ofrezcas ni nombres otras unidades ni otras fechas hasta saberlo. No inventes ese dato.'
 
-/** Instrucción para la segunda llamada: el modelo solo escribe la introducción; la lista la agrega el servidor. */
-export function promptIntroduccion(s: Situacion, etapa: 'otras_unidades' | 'fechas_cercanas'): string {
-    const contexto = s.tipo === 'unidad' ? 'esa unidad no está disponible en esas fechas' : s.tipo === 'ninguna' ? 'no hay ninguna unidad libre en esas fechas' : 'las unidades consultadas no están disponibles en esas fechas'
-    const origen = etapa === 'otras_unidades' ? 'otras unidades libres en las mismas fechas' : 'fechas cercanas con disponibilidad verificada'
-    return `ALTERNATIVAS VERIFICADAS: el sistema ya encontró alternativas reales (${origen}) y las agregará él mismo, con unidades, fechas, capacidad y montos, justo después de tu mensaje. Tú escribe SOLO una introducción de una o dos frases cortas y cálidas, en el MISMO idioma en que te escribe el turista, que diga que ${contexto} y que a continuación van opciones verificadas. REGLAS ESTRICTAS: sin ningún número ni monto ni fecha, sin nombres de unidades, sin listas, sin mencionar dormitorios ni camas, sin sugerir combinar unidades, sin prometer bloquear ni reservar nada y sin ningún marcador. No agregues despedida ni preguntas: el sistema agrega el cierre.`
-}
-
-const PROHIBIDAS = /dormitor|bedroom|schlafzimmer|quartos?|habitaci|zimmer|reserv(é|e|amos|ado|ada|ed)(?!\p{L})|reserviert|bloque(é|o|amos)(?!\p{L})|blocked|gebucht|combin|kombin/iu
-
 /**
- * La introducción del modelo solo vale si es breve, de una sola línea de texto y NO contiene: cifras (montos, fechas, noches,
- * capacidades), signos de peso, marcadores, enlaces, viñetas, nombres o códigos de unidades, ni promesas de reserva/dormitorios/combinación.
+ * Mensaje determinístico completo (sin llamada adicional al modelo): lista fija del servidor, o el aviso localizado de
+ * «sin alternativas verificadas» / «no se pudo verificar». Nada de lo comercial lo redacta el modelo.
  */
-export function introValida(texto: string, nombresUnidades: string[]): boolean {
-    const t = texto.trim()
-    if (t.length === 0 || t.length > 400) return false
-    if (/\d/.test(t) || /[$€£]|##|https?:|www\./i.test(t) || /^\s*[-•*·]/m.test(t)) return false
-    if (PROHIBIDAS.test(t)) return false
-    const bajo = t.toLowerCase()
-    return !nombresUnidades.some(n => n && bajo.includes(n.toLowerCase()))
+export function mensajeAlternativas(alt: AlternativasBot, s: Situacion, i: Idioma, checkIn: string, checkOut: string): string {
+    if (alt.estado === 'ok') return textoAlternativas(alt, i, introFallback(i, s, alt.etapa, checkIn, checkOut))
+    if (alt.estado === 'error') return textoErrorAlternativas(i, s, checkIn, checkOut)
+    return textoSinAlternativas(i, s, checkIn, checkOut)
 }
