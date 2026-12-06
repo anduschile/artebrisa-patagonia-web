@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { searchUnits, cotizarUnidades } from '../data/units'
+import { searchUnits, cotizarUnidades, searchAlternatives } from '../data/units'
+import AlternativasAlojamiento, { AlternativasNoVerificadas, SinAlternativas } from './AlternativasAlojamiento'
 import { armarParametrosEstadia } from '../data/estadiaUrl'
 import { UsdEstimate } from './PriceTag'
 import { enteroDesde } from '../data/capacidad'
@@ -135,6 +136,8 @@ export default function SearchWidget() {
     const reportedResults = useRef(null)
     const searchSeq = useRef(0)                          // ignora respuestas de búsquedas ya reemplazadas
     const [presentacion, setPresentacion] = useState(null) // { id, seq, registrada } de la búsqueda cuyo resultado se acaba de mostrar
+    // Alternativas (Lote 5): solo cuando no hay disponibilidad. { estado: 'cargando'|'ok'|'sin_alternativas'|'error', etapa, alternativas, clave }
+    const [alt, setAlt] = useState(null)
 
     // Confirmación de presentación: solo DESPUÉS de que React pintó el resultado (también vacío o de error) y solo si
     // esa búsqueda sigue siendo la vigente. Una respuesta obsoleta nunca llega aquí (no cambia el estado visible).
@@ -155,7 +158,27 @@ export default function SearchWidget() {
         ? Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000)
         : null
 
-    async function handleSearch(e) {
+    // Alternativas verificadas (disponibilidad y tarifas reales, Lotes 2 y 3). Nunca reserva ni cobra nada.
+    async function cargarAlternativas(seq, b, units) {
+        setAlt({ estado: 'cargando' })
+        try {
+            const r = await searchAlternatives({ checkIn: b.checkIn, checkOut: b.checkOut, guests: b.guests, hoy: today, units })
+            if (seq !== searchSeq.current) return
+            setAlt({ estado: r.estado === 'ok' ? 'ok' : r.estado === 'sin_alternativas' ? 'sin_alternativas' : 'nada', etapa: r.etapa, alternativas: r.alternativas, clave: String(seq) })
+        } catch (err) {
+            console.error('No se pudieron verificar las alternativas:', err)
+            if (seq === searchSeq.current) setAlt({ estado: 'error' })
+        }
+    }
+
+    // El visitante elige fechas alternativas: se cargan en el formulario y se vuelve a verificar TODO (disponibilidad y precio).
+    function seleccionarAlternativa(a) {
+        setCheckIn(a.checkIn)
+        setCheckOut(a.checkOut)
+        ejecutarBusqueda({ checkIn: a.checkIn, checkOut: a.checkOut, guests })
+    }
+
+    function handleSearch(e) {
         e.preventDefault()
 
         if (!checkIn || !checkOut) {
@@ -166,9 +189,14 @@ export default function SearchWidget() {
             setFormError(t('search.errorOrder'))
             return
         }
+        ejecutarBusqueda({ checkIn, checkOut, guests })
+    }
 
+    async function ejecutarBusqueda({ checkIn, checkOut, guests }) {
+        const nights = Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000)
         setFormError(null)
         setApiError(null)
+        setAlt(null)
         setResults(null)
         setOverCapacity(null)
         setQuotes(null)
@@ -184,7 +212,7 @@ export default function SearchWidget() {
         const vigente = () => seq === searchSeq.current
 
         try {
-            const { available, maxCapacity, overCapacity: excede } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
+            const { available, maxCapacity, overCapacity: excede, units: catalogo } = await searchUnits({ check_in: checkIn, check_out: checkOut, guests })
             if (!vigente()) {
                 // Reemplazada antes de mostrarse: se registra lo comprobado, sin presentación ni precios.
                 registrar(excede ? { tipo: 'ninguna', motivo: 'capacity' }
@@ -231,6 +259,7 @@ export default function SearchWidget() {
             setQuoteError(fallaTarifas)
             setResults(available)
             setPresentacion({ id, seq, registrada })
+            if (available.length === 0) cargarAlternativas(seq, busqueda, catalogo)
             setTimeout(() => {
                 document.getElementById('search-results')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
             }, 80)
@@ -366,6 +395,7 @@ export default function SearchWidget() {
                                     </a>
                                 </div>
                             ) : results.length === 0 ? (
+                                <>
                                 <div className="text-center py-12 px-4 bg-white rounded-2xl shadow-md border border-slate-100">
                                     <p className="text-4xl mb-3">😔</p>
                                     <h3 className="font-bold text-slate-800 text-lg mb-2">
@@ -381,6 +411,21 @@ export default function SearchWidget() {
                                         {t('search.noResultsSuffix')}
                                     </p>
                                 </div>
+                                {alt?.estado === 'cargando' && (
+                                    <p className="mt-4 text-sm text-slate-500 animate-pulse" data-testid="alternativas-cargando">{t('search.searching')}</p>
+                                )}
+                                {alt?.estado === 'ok' && (
+                                    <AlternativasAlojamiento
+                                        alternativas={alt.alternativas} etapa={alt.etapa} huespedes={stay?.guests ?? guests}
+                                        fuente={source} claveMedicion={alt.clave}
+                                        onSeleccionar={seleccionarAlternativa} etiquetaSeleccion={t('alternatives.searchDates')}
+                                    />
+                                )}
+                                {alt?.estado === 'sin_alternativas' && <SinAlternativas />}
+                                {alt?.estado === 'error' && (
+                                    <AlternativasNoVerificadas mensajeWhatsApp={`Hola! Somos ${guests} personas y quisiéramos consultar alternativas de alojamiento cerca del ${checkIn} al ${checkOut}.`} />
+                                )}
+                                </>
                             ) : (
                                 <>
                                     <div className="flex items-center justify-between mb-4">

@@ -8,8 +8,10 @@ import { defineConfig, devices } from '@playwright/test'
 const REMOTE = process.env.BASE_URL
 const PORT = Number(process.env.E2E_PORT || 4173)
 const PORT_ENVIO = Number(process.env.E2E_PORT_ENVIO || 4174)
+const PORT_GA = Number(process.env.E2E_PORT_GA || 4175)
 const baseURL = REMOTE || `http://127.0.0.1:${PORT}`
 const ENVIO = /(envio-unico|telemetria-busquedas)\.spec\.js/
+const MEDICION = /alternativas-medicion\.spec\.js/ // build aparte con un ID de GA4 ficticio: se observa window.dataLayer (la red sigue aislada)
 
 export default defineConfig({
     testDir: './tests/e2e',
@@ -32,10 +34,11 @@ export default defineConfig({
         serviceWorkers: 'block',
     },
     projects: [
-        { name: 'escritorio', testIgnore: ENVIO, use: { ...devices['Desktop Chrome'] } },
-        { name: 'movil', testIgnore: ENVIO, use: { ...devices['Pixel 7'] } },
+        { name: 'escritorio', testIgnore: [ENVIO, MEDICION], use: { ...devices['Desktop Chrome'] } },
+        { name: 'movil', testIgnore: [ENVIO, MEDICION], use: { ...devices['Pixel 7'] } },
         // Solo local/CI (no contra un sitio desplegado): compilación sin la guardia de solo lectura para poder
         // probar el envío en curso; la red sigue aislada y las llamadas del envío se retienen.
+        ...(REMOTE ? [] : [{ name: 'medicion-ga', testMatch: MEDICION, use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${PORT_GA}` } }]),
         ...(REMOTE ? [] : [{ name: 'envio-aislado', testMatch: ENVIO, use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${PORT_ENVIO}` } }]),
     ],
     webServer: REMOTE ? undefined : [{
@@ -62,6 +65,20 @@ export default defineConfig({
             VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
             VITE_SEARCH_LOG: 'true', // telemetría de búsquedas ACTIVA solo aquí; la red la intercepta (nunca llega a log-search real)
             VITE_GA4_ID: '',
+            VITE_GADS_ID: '',
+            VITE_MP_PUBLIC_KEY: '',
+        },
+    }, {
+        // Medición de alternativas (Lote 5): GA4 con un ID ficticio para poder leer window.dataLayer; el script de Google está bloqueado por la red aislada.
+        command: `npx vite build --outDir dist-ga && npx vite preview --outDir dist-ga --host 127.0.0.1 --port ${PORT_GA} --strictPort`,
+        url: `http://127.0.0.1:${PORT_GA}`,
+        reuseExistingServer: !process.env.CI && !process.env.E2E_NO_REUSE,
+        timeout: 180_000,
+        env: {
+            VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',
+            VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
+            VITE_READ_ONLY: 'true',
+            VITE_GA4_ID: 'G-E2EFICTICIO',
             VITE_GADS_ID: '',
             VITE_MP_PUBLIC_KEY: '',
         },

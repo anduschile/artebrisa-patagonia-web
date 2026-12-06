@@ -2,6 +2,7 @@ import { supabase } from '../lib/supabaseClient'
 import { buscarUnidades } from './busqueda'
 import { leerTarifas, cotizarUnidades as cotizarConCliente } from './cotizacion'
 import { sumarDias } from '../lib/fechaLocal'
+import { buscarAlternativasAlojamiento } from './alternativas'
 
 /**
  * Obtiene unidades activas filtradas por tipo desde core_units.
@@ -142,4 +143,12 @@ export function searchUnits(params, client = supabase) {
 /** Compatibilidad: solo las unidades disponibles. */
 export async function getAvailableUnits(params, client = supabase) {
     return (await searchUnits(params, client)).available
+}
+
+/**
+ * Alternativas verificadas cuando no hay disponibilidad (Lote 5; ver src/data/alternativas.js).
+ * Lanza si la disponibilidad o las tarifas no se pueden verificar: el llamador informa sin inventar nada.
+ */
+export function searchAlternatives(params, client = supabase) {
+    return buscarAlternativasAlojamiento(client, params)
 }

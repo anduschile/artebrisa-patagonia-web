@@ -5,7 +5,8 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { getWebChannelId } from '../data/channels'
 import { findOrCreateGuest } from '../data/guests'
 import { getConflicts, createInquiryReservation } from '../data/reservations'
-import { cotizarUnidades } from '../data/units'
+import { cotizarUnidades, searchAlternatives } from '../data/units'
+import AlternativasAlojamiento, { AlternativasNoVerificadas, SinAlternativas } from './AlternativasAlojamiento'
 import { leerParametrosEstadia } from '../data/estadiaUrl'
 import { validarCotizacion, cambioDePrecioPendiente } from '../data/cotizacion'
 import { formatCLP } from '../data/unitDefaults'
@@ -488,6 +489,27 @@ export default function ReservationWidget({ unit }) {
     const generacionRef = useRef(0)
     const [presentacion, setPresentacion] = useState(null) // { id, gen, registrada }: resultado de «Verificar disponibilidad» ya mostrado
     const enviandoRef = useRef(false) // envío de la solicitud en curso (síncrono: cubre doble clic y Enter repetido)
+    // Alternativas (Lote 5): solo cuando la unidad no está disponible o no cabe el grupo. { estado, etapa, alternativas, gen }
+    const [alt, setAlt] = useState(null)
+    const [avisoFechas, setAvisoFechas] = useState(false) // se acaban de cargar fechas alternativas: falta verificarlas
+    const seleccionRef = useRef(false)
+    async function cargarAlternativasFicha({ gen, checkIn: ci, checkOut: co, guests }) {
+        setAlt({ estado: 'cargando', gen })
+        try {
+            const r = await searchAlternatives({ checkIn: ci, checkOut: co, guests, hoy: todayStr(), unidadSolicitadaId: unit.id })
+            if (gen !== generacionRef.current) return // el visitante ya cambió fechas o personas: respuesta obsoleta
+            setAlt({ estado: r.estado === 'ok' ? 'ok' : r.estado === 'sin_alternativas' ? 'sin_alternativas' : 'nada', etapa: r.etapa, alternativas: r.alternativas, gen }) // 'nada': capacidad o entrada inválida (ya informadas arriba)
+        } catch (err) {
+            console.error('No se pudieron verificar las alternativas:', err)
+            if (gen === generacionRef.current) setAlt({ estado: 'error', gen })
+        }
+    }
+    // Fechas alternativas de ESTA unidad: se cargan en el formulario; el visitante vuelve a verificar con el botón habitual.
+    function seleccionarAlternativa(a) {
+        seleccionRef.current = true
+        setError(null); setCapacityMax(null)
+        setCheckIn(a.checkIn); setCheckOut(a.checkOut)
+    }
     // Confirmación de presentación (Lote 4): después de que React pintó el resultado (paso 2, «no disponible», error o
     // exceso de capacidad) y solo si ninguna fecha ni persona cambió desde entonces (misma generación).
     useEffect(() => {
@@ -499,6 +521,9 @@ export default function ReservationWidget({ unit }) {
         // Cualquier cambio de fechas o personas invalida avisos y consultas de disponibilidad anteriores.
         generacionRef.current += 1
         setConflictMsg(null)
+        setAlt(null)
+        setAvisoFechas(seleccionRef.current)
+        seleccionRef.current = false
         if (step === 1) setLoading(false)
     }, [claveDisp])
 
@@ -509,7 +534,10 @@ export default function ReservationWidget({ unit }) {
         const err = validateDates()
         if (err) {
             const g = validarHuespedes({ adults, children, capacidad: capacidadUnidad(unit) })
-            if (!g.ok && g.motivo === 'excede') setCapacityMax(g.max)
+            if (!g.ok && g.motivo === 'excede') {
+                setCapacityMax(g.max)
+                cargarAlternativasFicha({ gen: generacionRef.current, checkIn: prefillOk.checkIn, checkOut: prefillOk.checkOut, guests: Number(adults) + Number(children) })
+            }
             setError(err)
             return
         }
@@ -517,7 +545,11 @@ export default function ReservationWidget({ unit }) {
         const gen = generacionRef.current
         const vigenteAun = () => vigente && claveDispRef.current === clave && generacionRef.current === gen
         getConflicts({ unit_id: unit.id, check_in: prefillOk.checkIn, check_out: prefillOk.checkOut })
-            .then(c => { if (vigenteAun() && c.length > 0) setConflictMsg(t('booking.errors.unavailable')) })
+            .then(c => {
+                if (!vigenteAun() || c.length === 0) return
+                setConflictMsg(t('booking.errors.unavailable'))
+                cargarAlternativasFicha({ gen, checkIn: prefillOk.checkIn, checkOut: prefillOk.checkOut, guests: Number(adults) + Number(children) })
+            })
             .catch(e => { if (vigenteAun()) setError(t('booking.errors.availability', { message: e.message })) })
         return () => { vigente = false }
     }, [unit.id])
@@ -553,6 +585,7 @@ export default function ReservationWidget({ unit }) {
                     const registrada = registrarBusqueda({ id, source: 'web_unit', scope: 'unit', lang, checkIn, checkOut, guests: Number(adults) + Number(children), resultado: { tipo: 'ninguna', motivo: 'capacity' } })
                     setError(err)
                     setPresentacion({ id, gen: generacionRef.current, registrada })
+                    cargarAlternativasFicha({ gen: generacionRef.current, checkIn, checkOut, guests: Number(adults) + Number(children) })
                     return
                 }
             }
@@ -604,6 +637,7 @@ export default function ReservationWidget({ unit }) {
             })
             if (conflicts.length > 0) {
                 setConflictMsg(t('booking.errors.unavailable'))
+                cargarAlternativasFicha({ gen, checkIn, checkOut, guests: Number(adults) + Number(children) })
             } else {
                 setStep(2)
             }
@@ -661,6 +695,7 @@ export default function ReservationWidget({ unit }) {
                 setConflictMsg(t('booking.errors.justTaken'))
                 setStep(1)
                 setLoading(false)
+                cargarAlternativasFicha({ gen: generacionRef.current, checkIn, checkOut, guests: Number(adults) + Number(children) })
                 return
             }
 
@@ -788,6 +823,10 @@ export default function ReservationWidget({ unit }) {
                         <p role="status" data-testid="aviso-url" className="text-xs bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2">{t('booking.urlInvalid')}</p>
                     )}
 
+                    {avisoFechas && (
+                        <p role="status" data-testid="aviso-fechas-alternativas" className="text-xs bg-primary-50 border border-primary-100 text-primary-700 rounded-lg px-3 py-2">{t('alternatives.datesApplied')}</p>
+                    )}
+
                     {nights > 0 && (
                         <div className="space-y-2">
                             <p className="text-xs text-primary-600 font-semibold text-center bg-primary-50 rounded-lg py-1.5 line-clamp-1">
@@ -882,6 +921,21 @@ export default function ReservationWidget({ unit }) {
                     >
                         {loading ? t('booking.verifying') : t('booking.checkAvailability')}
                     </button>
+
+                    {alt?.estado === 'cargando' && (
+                        <p className="text-xs text-slate-500 animate-pulse" data-testid="alternativas-cargando">{t('booking.verifying')}</p>
+                    )}
+                    {alt?.estado === 'ok' && (
+                        <AlternativasAlojamiento
+                            alternativas={alt.alternativas} etapa={alt.etapa} huespedes={Number(adults) + Number(children)}
+                            fuente="web_unit" claveMedicion={`ficha-${alt.gen}`} unidadActualId={unit.id}
+                            onSeleccionar={seleccionarAlternativa} etiquetaSeleccion={t('alternatives.selectDates')}
+                        />
+                    )}
+                    {alt?.estado === 'sin_alternativas' && <SinAlternativas />}
+                    {alt?.estado === 'error' && (
+                        <AlternativasNoVerificadas mensajeWhatsApp={`Hola! Quisiera consultar alternativas para ${unit.name || unit.code} cerca del ${checkIn} al ${checkOut}, para ${Number(adults) + Number(children)} personas.`} />
+                    )}
                 </form>
             )}
 
