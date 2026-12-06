@@ -17,6 +17,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { createHmac } from 'node:crypto'
+import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -1954,6 +1955,21 @@ Deno.serve(async (req: Request) => {
         return data === true
     }
 
+    // ── Registro interno de consultas comerciales deterministas (Lote 4) ──────────────────────────────
+    // Solo resultados comprobados por el servidor. Se acumulan durante el turno (deduplicadas) y se registran al final.
+    // No afecta a las respuestas, prompts ni a la lógica del bot. Apagado salvo SEARCH_LOG_ENABLED='true'.
+    const busquedasDelTurno = new Map<string, BusquedaBot>()
+    let envioAceptadoPorProveedor = false
+    // `soloSiFalta`: no sobrescribe una consulta ya comprobada (un fallo posterior, p. ej. de la 2.ª llamada al modelo,
+    // no debe degradar el precio verificado a «sin importe» ni a error de tarifas).
+    function anotarBusqueda(b: BusquedaBot, soloSiFalta = false) {
+        try {
+            const clave = claveBusqueda(b)
+            if (soloSiFalta && busquedasDelTurno.has(clave)) return
+            busquedasDelTurno.set(clave, b)
+        } catch { /* nunca interfiere con el flujo */ }
+    }
+
     let conversationLockAcquired = await tryAcquireConversationLock()
 
     if (!conversationLockAcquired) {
@@ -2290,7 +2306,9 @@ Deno.serve(async (req: Request) => {
             console.error('[whatsapp-bot] ##COTIZAR## error verificando disponibilidad previa al cálculo:', availErr)
         }
 
+        if (!availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
         if (unitOccupied) {
+            anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
             console.error(`[whatsapp-bot] ##COTIZAR## unidad ocupada, no se cotiza: ${unit_code} ${check_in} ${check_out}`)
             // El artículo va en minúscula porque queda a mitad de oración, después de "Lamentablemente".
             const unidadMinuscula = unidadConArticulo(unit).replace(/^./, c => c.toLowerCase())
@@ -2298,7 +2316,10 @@ Deno.serve(async (req: Request) => {
         }
 
         try {
-            const totalPrice = await calculateReservationPrice(supabase, unit.id, check_in, check_out, Number(unit.base_price))
+            const precioMeta = { usedBasePriceFallback: false }
+            const totalPrice = await calculateReservationPrice(supabase, unit.id, check_in, check_out, Number(unit.base_price), precioMeta)
+            // Disponibilidad comprobada; el importe solo se registra como válido si las tarifas se leyeron (no el respaldo base).
+            if (availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: precioMeta.usedBasePriceFallback ? null : totalPrice }] } })
             const nights = Math.ceil((new Date(check_out).getTime() - new Date(check_in).getTime()) / (24 * 60 * 60 * 1000))
             const avgPrice = Math.round(totalPrice / nights)
 
@@ -2331,6 +2352,9 @@ Deno.serve(async (req: Request) => {
             }
         } catch (e) {
             const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : (e as Error).message
+            // Solo si el cálculo del precio lanzó ANTES de anotar. Si el precio ya estaba comprobado y anotado, el fallo es de la
+            // generación de la respuesta (2.ª llamada al modelo) y el resultado comprobado se conserva intacto.
+            if (availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: null }] } }, true)
             console.error(`[whatsapp-bot] ##COTIZAR## segunda llamada falló (${reason})`)
 
             const motivo = fallbackReasonFromError(e)
@@ -2394,6 +2418,8 @@ Deno.serve(async (req: Request) => {
 
         const occupiedResult = await getOccupiedUnitIds(supabase, check_in, check_out)
 
+        if (occupiedResult.error) anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
+
         if (listaVacia) {
             if (occupiedResult.error) {
                 // Sin lista del modelo y sin poder verificar disponibilidad: no hay nada seguro que ofrecer.
@@ -2404,6 +2430,7 @@ Deno.serve(async (req: Request) => {
             knownUnits = activeUnits.filter(u => !occupiedResult.occupied.has(u.id))
             console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## lista_vacia: libres_calculadas_en_servidor=${knownUnits.map(u => u.code).join(',')}`)
             if (knownUnits.length === 0) {
+                anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
                 return { text: SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
             }
         }
@@ -2427,15 +2454,26 @@ Deno.serve(async (req: Request) => {
         // Precio real por unidad EN PARALELO — son consultas a BD, no llamadas a Claude
         const settled = await Promise.allSettled(
             unitsToPrice.map(async unit => {
-                const totalPrice = await calculateReservationPrice(supabase, unit.id, check_in, check_out, Number(unit.base_price))
+                const precioMeta = { usedBasePriceFallback: false }
+                const totalPrice = await calculateReservationPrice(supabase, unit.id, check_in, check_out, Number(unit.base_price), precioMeta)
                 const nights = Math.ceil((new Date(check_out).getTime() - new Date(check_in).getTime()) / (24 * 60 * 60 * 1000))
-                return { code: unit.code, totalPrice, nights, avgPrice: Math.round(totalPrice / nights) }
+                return { code: unit.code, totalPrice, nights, avgPrice: Math.round(totalPrice / nights), tarifaLeida: !precioMeta.usedBasePriceFallback }
             })
         )
 
         const priced = settled
-            .filter((r): r is PromiseFulfilledResult<{ code: string; totalPrice: number; nights: number; avgPrice: number }> => r.status === 'fulfilled')
+            .filter((r): r is PromiseFulfilledResult<{ code: string; totalPrice: number; nights: number; avgPrice: number; tarifaLeida: boolean }> => r.status === 'fulfilled')
             .map(r => r.value)
+
+        // Registro interno: solo con disponibilidad verificada; importes únicamente de tarifas realmente leídas.
+        if (availabilityVerified) {
+            anotarBusqueda({
+                scope: 'general', checkIn: check_in, checkOut: check_out,
+                resultado: unitsToPrice.length === 0
+                    ? { tipo: 'ninguna', motivo: 'occupied' }
+                    : { tipo: 'disponible', unidades: unitsToPrice.map(u => ({ code: u.code, total: priced.find(p => p.code === u.code && p.tarifaLeida)?.totalPrice ?? null })) },
+            })
+        }
 
         const failedCodes = unitsToPrice
             .filter((_, i) => settled[i].status === 'rejected')
@@ -2682,8 +2720,15 @@ Deno.serve(async (req: Request) => {
         const availabilityCheck = await checkUnitAvailability(supabase, unit.id, check_in, check_out)
 
         if (availabilityCheck.error) {
+            anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
             return await derivarAHumanoDeterministico('VERIFICAR_DISPONIBILIDAD', 'error_bd_disponibilidad')
         }
+        anotarBusqueda({
+            scope: 'unit', checkIn: check_in, checkOut: check_out,
+            resultado: availabilityCheck.disponible
+                ? { tipo: 'disponible', unidades: [{ code: unit_code, total: null }], tarifas: 'no_calculadas' }
+                : { tipo: 'ninguna', motivo: 'occupied' },
+        })
 
         console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## resultado: unit_code=${unit_code} check_in=${check_in} check_out=${check_out} disponible=${availabilityCheck.disponible}`)
 
@@ -3198,6 +3243,7 @@ Deno.serve(async (req: Request) => {
 
         // TEMPORAL DIAGNÓSTICO — REMOVER
         console.log('[BOT-FLOW] Respuesta enviada a Twilio, status:', twilioSend.status)
+        envioAceptadoPorProveedor = twilioSend.ok // evidencia del envío: Twilio aceptó el mensaje (no es entrega ni lectura)
 
         if (!twilioSend.ok) {
             const errText = await twilioSend.text()
@@ -3219,6 +3265,15 @@ Deno.serve(async (req: Request) => {
 
         if (releaseLockErr) {
             console.error(`[whatsapp-bot] Error liberando lock de conversación (se autolibera por timeout en ${CONVERSATION_LOCK_SECONDS}s): ${releaseLockErr.message} conversation_id=${conversation.id}`)
+        }
+
+        // ── 15b. Registro interno de consultas comerciales (Lote 4): mejor esfuerzo, nunca afecta la respuesta ──
+        if (busquedasDelTurno.size > 0 && busquedaBotHabilitada(Deno.env.get('SEARCH_LOG_ENABLED'))) {
+            const limiteBot = Number(Deno.env.get('SEARCH_LOG_BOT_DAILY_LIMIT') ?? '') || undefined
+            const registro = registrarBusquedasBot(supabase, [...busquedasDelTurno.values()], envioAceptadoPorProveedor, { hoy: new Date().toISOString().slice(0, 10), limite: limiteBot })
+                .catch(() => {})
+            const espera = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime?.waitUntil
+            if (espera) espera(registro); else await registro
         }
     }
 })

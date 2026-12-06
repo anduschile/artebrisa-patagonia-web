@@ -9,7 +9,7 @@ const REMOTE = process.env.BASE_URL
 const PORT = Number(process.env.E2E_PORT || 4173)
 const PORT_ENVIO = Number(process.env.E2E_PORT_ENVIO || 4174)
 const baseURL = REMOTE || `http://127.0.0.1:${PORT}`
-const ENVIO = /envio-unico\.spec\.js/
+const ENVIO = /(envio-unico|telemetria-busquedas)\.spec\.js/
 
 export default defineConfig({
     testDir: './tests/e2e',
@@ -60,6 +60,7 @@ export default defineConfig({
         env: {
             VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',
             VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
+            VITE_SEARCH_LOG: 'true', // telemetría de búsquedas ACTIVA solo aquí; la red la intercepta (nunca llega a log-search real)
             VITE_GA4_ID: '',
             VITE_GADS_ID: '',
             VITE_MP_PUBLIC_KEY: '',
