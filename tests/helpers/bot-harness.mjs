@@ -43,11 +43,13 @@ class FakeDb {
         this.hooks = {}
         this.statusReads = 0
         this.fail = {}          // tabla → true: las lecturas de esa tabla devuelven error (simula caída de la base)
+        this.unitPhotos = []    // Lote 6.2: tabla unit_photos (fotos de unidades)
+        this.lockSeq = 0
         this.searchRpc = []     // llamadas a core_search_log_register (Lote 4): { name, args }
     }
     ts() { return new Date(Date.now() + (this.seq++)).toISOString() }
     table(t) {
-        return { core_chat_conversations: this.conversations, core_chat_messages: this.messages, core_units: this.units, core_reservations: this.reservations, core_unit_daily_rates: this.rates }[t] ?? []
+        return { core_chat_conversations: this.conversations, core_chat_messages: this.messages, core_units: this.units, core_reservations: this.reservations, core_unit_daily_rates: this.rates, unit_photos: this.unitPhotos }[t] ?? []
     }
     exec(q) {
         const rows = this.table(q.table)
@@ -105,7 +107,9 @@ class FakeDb {
                     return { data: 'inserted', error: null }
                 }
                 if (name === 'acquire_chat_conversation_lock') {
-                    db.conversations[0].processing_lock_until = 'locked'
+                    // Lote 6.2: hooks.lockResult() === false simula el lock ocupado por otra invocación; cada adquisición deja un valor único
+                    if (db.hooks.lockResult && db.hooks.lockResult() === false) return { data: false, error: null }
+                    db.conversations[0].processing_lock_until = `lock-${++db.lockSeq}`
                     db.hooks.onLock?.()
                     return { data: true, error: null }
                 }
@@ -122,7 +126,7 @@ export async function loadBot(envOverrides = {}) {
     const db = new FakeDb()
     const claude = { queue: [], calls: [] }
     const sent = { twilio: [], resend: [], other: [] }
-    const ctl = { twilioStatus: 201 } // estado HTTP con que responde el Twilio simulado
+    const ctl = { twilioStatus: 201, twilioBody: '{}' } // estado HTTP con que responde el Twilio simulado
 
     const env = {
         SKIP_TWILIO_SIGNATURE: 'true',
@@ -149,7 +153,7 @@ export async function loadBot(envOverrides = {}) {
             if (r.throw) throw r.throw
             return new Response(r.body ? JSON.stringify(r.body) : (r.text ?? ''), { status: r.status })
         }
-        if (u.includes('api.twilio.com')) { sent.twilio.push({ url: u, params: new URLSearchParams(init.body) }); return new Response('{}', { status: ctl.twilioStatus }) }
+        if (u.includes('api.twilio.com')) { sent.twilio.push({ url: u, params: new URLSearchParams(init.body) }); return new Response(ctl.twilioBody, { status: ctl.twilioStatus }) }
         if (u.includes('api.resend.com')) { sent.resend.push(JSON.parse(init.body)); return new Response('{}', { status: 200 }) }
         sent.other.push(u)
         return new Response('{}', { status: 200 })
@@ -161,11 +165,11 @@ export async function loadBot(envOverrides = {}) {
     const origLog = console.log, origErr = console.error, origWarn = console.warn
     const cap = (...a) => logs.push(a.map(String).join(' '))
 
-    async function send(body, { from = 'whatsapp:+56911111111', sid = `SM${Math.random().toString(36).slice(2)}` } = {}) {
+    async function send(body, { from = 'whatsapp:+56911111111', sid = `SM${Math.random().toString(36).slice(2)}`, headers = {} } = {}) {
         console.log = cap; console.error = cap; console.warn = cap
         try {
             const form = new URLSearchParams({ Body: body, From: from, MessageSid: sid, ProfileName: 'Huésped Prueba' })
-            const res = await handler(new Request('http://local/functions/v1/whatsapp-bot', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } }))
+            const res = await handler(new Request('http://local/functions/v1/whatsapp-bot', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers } }))
             return { res, xml: await res.text() }
         } finally { console.log = origLog; console.error = origErr; console.warn = origWarn }
     }

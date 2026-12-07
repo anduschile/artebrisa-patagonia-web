@@ -64,7 +64,7 @@ ENVIAR_FOTOS no tiene 2.ª llamada.
 - Resultado: `npm test` **319/319** (baseline 283 + 36 nuevas, 0 regresiones). `deno check index.ts response-validator.ts`: OK. No se ejecutó Playwright (no se tocó el front).
 - Nota: `deno check` con el `deno.json` de la carpeta falla (`console`/`crypto` no definidos por su `lib`); ocurre igual en `main` y no es de este cambio.
 
-## D. Higiene de logs (diagnóstico y propuesta; **no modificado**)
+## D. Higiene de logs (diagnóstico inicial; **implementado en el Lote 6.3**, ver LOTE6_2_6_3_PRESUPUESTO_CONCURRENCIA_LOGS.md)
 Líneas de `whatsapp-bot/index.ts` en esta rama:
 
 | Riesgo | Líneas | Qué expone |

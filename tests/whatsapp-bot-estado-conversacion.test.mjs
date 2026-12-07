@@ -31,7 +31,9 @@ for (const nuevo of ['human', 'closed']) {
         assert.deepEqual(bot.guestMessages(), [])
         assert.equal(assistantMessages(bot).length, 0)
         assert.equal(bot.conv().processing_lock_until, null)
-        assert.ok(bot.logs.some(l => l.includes(`pasó a '${nuevo}' durante el turno`) && l.includes('Respuesta tardía del bot')))
+        assert.ok(bot.logs.some(l => l.includes(`pasó a '${nuevo}' durante el turno`) && l.includes('chars_descartados=')))
+        // Lote 6.3: el texto de la respuesta descartada ya no se registra
+        assert.ok(!bot.logs.some(l => l.includes('Respuesta tardía del bot')))
         bot.restore()
     })
 }
