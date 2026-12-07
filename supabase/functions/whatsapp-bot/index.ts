@@ -18,6 +18,9 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { createHmac } from 'node:crypto'
 import { calcularAlternativasBot, mensajeAlternativas, idiomaDelMarcador, preguntaPersonas, textoGrupoGrande, NOTA_PEDIR_PERSONAS, type AlternativasBot, type Idioma, type Situacion } from './alternativas.ts'
+import { validarRespuesta, detectarIdiomaHuesped, textoRespaldo, NOTA_REINTENTO, type CodigoRespuesta } from './response-validator.ts'
+import { crearPresupuestoTurno } from './turn-budget.ts'
+import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -27,6 +30,15 @@ const SENDER_EMAIL    = 'Arte Brisa Patagonia <reservas@artebrisapatagonia.com>'
 const CLAUDE_MODEL    = Deno.env.get('CLAUDE_MODEL') ?? 'claude-sonnet-5-5'
 const CLAUDE_API_URL  = 'https://api.anthropic.com/v1/messages'
 const CLAUDE_RETRY_TIMEOUT_MS = 15000
+// Lote 6.2: presupuesto de tiempo COMPARTIDO por todas las llamadas a Claude del turno (primera, reintento HTTP, recuperación de
+// respuesta inválida, guardián 8b, segundas llamadas, reprocesos de la guardia 12b). El lock dura 45 s (abajo): el trabajo con el
+// modelo se corta en 45 − 12 = 33 s desde que se toma el lock, y los 12 s restantes se reservan para relectura de estado, guardado,
+// envío por Twilio y liberación del lock. Si una llamada no cabe, NO se hace y se usa la respuesta determinística de ese punto.
+const TURN_RESERVA_FINAL_MS = 12000
+const LOCK_MARGEN_MS = 2000                  // el turno se considera vencido 2 s antes de que expire el lock (reloj local, conservador)
+const CLAUDE_PRIMERA_LLAMADA_MAX_MS = 25000   // la primera llamada ya no es ilimitada
+const CLAUDE_LLAMADA_MIN_MS = 6000            // plazo mínimo para intentar una segunda llamada / guardián
+const RECOVERY_MIN_REMAINING_MS = 8000        // plazo mínimo para reintentar la primera llamada (HTTP o respuesta inválida)
 const TWILIO_WEBHOOK_URL = 'https://khryuvmashcqwsuhhsdd.supabase.co/functions/v1/whatsapp-bot'
 // Lock pesimista por conversación (ver migración 20261027_chat_conversation_lock.sql):
 // evita que mensajes casi simultáneos del mismo huésped disparen invocaciones paralelas
@@ -159,7 +171,7 @@ async function getActiveUnits(supabase: any): Promise<Unit[]> {
         .order('name', { ascending: true })
 
     if (err) {
-        console.error('[whatsapp-bot] Error fetching core_units:', err)
+        console.error(`[whatsapp-bot] Error fetching core_units: ${errorSeguro(err)}`)
         return []
     }
 
@@ -205,7 +217,7 @@ async function calculateReservationPrice(
         .lt('date', checkOut)
 
     if (err) {
-        console.error('[whatsapp-bot] calculateReservationPrice: error fetching rates:', err)
+        console.error(`[whatsapp-bot] calculateReservationPrice: error fetching rates: ${errorSeguro(err)}`)
         if (meta) meta.usedBasePriceFallback = true
         return unitBasePrice * nights
     }
@@ -364,7 +376,7 @@ const CLAUDE_CREDITS_ERROR_REGEX = /credit balance|insufficient (credit|fund)|ou
 async function callClaude(
     body: Record<string, unknown>,
     signal?: AbortSignal
-): Promise<{ text: string; content: unknown }> {
+): Promise<{ text: string; content: unknown; stopReason: string | null }> {
     const resp = await fetch(CLAUDE_API_URL, {
         method: 'POST',
         headers: {
@@ -395,7 +407,7 @@ async function callClaude(
             .map((b: any) => b.text)
             .join('')
         : ''
-    return { text, content }
+    return { text, content, stopReason: typeof data?.stop_reason === 'string' ? data.stop_reason : null }
 }
 
 /**
@@ -422,9 +434,11 @@ function detectaPromesaDeEquipo(text: string): boolean {
     return (hayEquipo && (promesaDirigida || traspaso)) || (promesaPlural && urgenciaVaga)
 }
 
-function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'timeout' | 'error' {
+function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'segunda_llamada_invalida' | 'timeout' | 'presupuesto_agotado' | 'error' {
     if ((e as Error)?.name === 'AbortError') return 'timeout'
+    if ((e as Error)?.message === 'presupuesto_agotado') return 'presupuesto_agotado'
     if ((e as Error)?.message === 'respuesta vacía') return 'segunda_llamada_vacia'
+    if ((e as Error)?.message === 'respuesta_invalida') return 'segunda_llamada_invalida'
     return 'error'
 }
 
@@ -448,7 +462,7 @@ function parseReservaLista(text: string):
         const data = JSON.parse(match[1])
         return { success: true, data }
     } catch (e) {
-        console.error('[whatsapp-bot] parseReservaLista: JSON inválido:', match[1], e)
+        console.error(`[whatsapp-bot] parseReservaLista: JSON inválido (largo=${match[1].length}): ${errorSeguro(e)}`)
         return { success: false, reason: 'invalid_json', rawText: match[1] }
     }
 }
@@ -471,7 +485,7 @@ function parseCotizar(text: string):
         const data = JSON.parse(match[1])
         return { success: true, data }
     } catch (e) {
-        console.error('[whatsapp-bot] parseCotizar: JSON inválido:', match[1], e)
+        console.error(`[whatsapp-bot] parseCotizar: JSON inválido (largo=${match[1].length}): ${errorSeguro(e)}`)
         return { success: false }
     }
 }
@@ -504,13 +518,13 @@ function parseListarPrecios(text: string):
             data.unit_codes.every((c: unknown) => typeof c === 'string')
 
         if (!validShape) {
-            console.error('[whatsapp-bot] parseListarPrecios: estructura inválida:', match[1])
+            console.error(`[whatsapp-bot] parseListarPrecios: estructura inválida (largo=${match[1].length})`)
             return { success: false }
         }
 
         return { success: true, data }
     } catch (e) {
-        console.error('[whatsapp-bot] parseListarPrecios: JSON inválido:', match[1], e)
+        console.error(`[whatsapp-bot] parseListarPrecios: JSON inválido (largo=${match[1].length}): ${errorSeguro(e)}`)
         return { success: false }
     }
 }
@@ -535,13 +549,13 @@ function parseEnviarFotos(text: string):
         const validShape = typeof data.unit_code === 'string' && data.unit_code.trim().length > 0
 
         if (!validShape) {
-            console.error('[whatsapp-bot] parseEnviarFotos: estructura inválida:', match[1])
+            console.error(`[whatsapp-bot] parseEnviarFotos: estructura inválida (largo=${match[1].length})`)
             return { success: false }
         }
 
         return { success: true, data }
     } catch (e) {
-        console.error('[whatsapp-bot] parseEnviarFotos: JSON inválido:', match[1], e)
+        console.error(`[whatsapp-bot] parseEnviarFotos: JSON inválido (largo=${match[1].length}): ${errorSeguro(e)}`)
         return { success: false }
     }
 }
@@ -569,13 +583,13 @@ function parseVerificarDisponibilidad(text: string):
             typeof data.check_out === 'string'
 
         if (!validShape) {
-            console.error('[whatsapp-bot] parseVerificarDisponibilidad: estructura inválida:', match[1])
+            console.error(`[whatsapp-bot] parseVerificarDisponibilidad: estructura inválida (largo=${match[1].length})`)
             return { success: false }
         }
 
         return { success: true, data }
     } catch (e) {
-        console.error('[whatsapp-bot] parseVerificarDisponibilidad: JSON inválido:', match[1], e)
+        console.error(`[whatsapp-bot] parseVerificarDisponibilidad: JSON inválido (largo=${match[1].length}): ${errorSeguro(e)}`)
         return { success: false }
     }
 }
@@ -619,13 +633,13 @@ function parseDerivar(text: string):
         const validShape = typeof data.resumen === 'string' && data.resumen.trim().length > 0
 
         if (!validShape) {
-            console.error('[whatsapp-bot] parseDerivar: estructura inválida:', candidate)
+            console.error(`[whatsapp-bot] parseDerivar: estructura inválida (largo=${candidate.length})`)
             return { success: false }
         }
 
         return { success: true, data }
     } catch (e) {
-        console.error('[whatsapp-bot] parseDerivar: JSON inválido o truncado:', candidate, e)
+        console.error(`[whatsapp-bot] parseDerivar: JSON inválido o truncado (largo=${candidate.length}): ${errorSeguro(e)}`)
         return { success: false }
     }
 }
@@ -648,7 +662,10 @@ async function processReservaLista(
     },
     phone: string,
     conversationId: string,
-    activeUnits: Unit[]
+    activeUnits: Unit[],
+    // Lote 6.2b: comprobación de vigencia del turno (propiedad del lock, vencimiento y estado de la conversación), invocada antes
+    // de cada efecto. Si devuelve false se interrumpe con reason 'turno_obsoleto'. Sin ella (otros llamadores) no se comprueba.
+    puedoActuar?: (punto: string) => Promise<boolean>
 ): Promise<{ success: boolean; paymentUrl?: string; monto?: number; isLastMinute?: boolean; reason?: string }> {
     try {
         // ── VALIDACIÓN DE FORMATO (antes de cualquier consulta a BD) ──────────
@@ -702,7 +719,7 @@ async function processReservaLista(
             .lt('check_in', parsed.check_out)
 
         if (conflictsErr) {
-            console.error('[whatsapp-bot] processReservaLista: error checking conflicts:', conflictsErr)
+            console.error(`[whatsapp-bot] processReservaLista: error checking conflicts: ${errorSeguro(conflictsErr)}`)
             return { success: false, reason: 'error_verificando_disponibilidad' }
         }
 
@@ -727,7 +744,7 @@ async function processReservaLista(
             .limit(1)
 
         if (guestErr) {
-            console.error('[whatsapp-bot] processReservaLista: error querying guests:', guestErr)
+            console.error(`[whatsapp-bot] processReservaLista: error querying guests: ${errorSeguro(guestErr)}`)
             return { success: false, reason: 'error_buscando_guest' }
         }
 
@@ -737,6 +754,7 @@ async function processReservaLista(
             guest_id = existingGuest.id
         } else {
             // Llamar RPC find_or_create_guest con email null (forzar nueva si no existe)
+            if (puedoActuar && !(await puedoActuar('reserva_huesped'))) return { success: false, reason: 'turno_obsoleto' }
             const { data: newGuestId, error: rpcErr } = await supabase.rpc('find_or_create_guest', {
                 p_full_name: parsed.nombre.trim(),
                 p_email: null,
@@ -744,7 +762,7 @@ async function processReservaLista(
             })
 
             if (rpcErr || !newGuestId) {
-                console.error('[whatsapp-bot] processReservaLista: find_or_create_guest error:', rpcErr)
+                console.error(`[whatsapp-bot] processReservaLista: find_or_create_guest error: ${errorSeguro(rpcErr)}`)
                 return { success: false, reason: 'error_creando_guest' }
             }
 
@@ -776,6 +794,7 @@ async function processReservaLista(
             const totalPrice = await calculateReservationPrice(supabase, unit.id, parsed.check_in, parsed.check_out, Number(unit.base_price))
             const nights = Math.ceil((new Date(parsed.check_out).getTime() - new Date(parsed.check_in).getTime()) / (24 * 60 * 60 * 1000))
 
+            if (puedoActuar && !(await puedoActuar('reserva_insert'))) return { success: false, reason: 'turno_obsoleto' }
             const { data: newReservation, error: insertErr } = await supabase
                 .from('core_reservations')
                 .insert({
@@ -797,7 +816,7 @@ async function processReservaLista(
                 .single()
 
             if (insertErr || !newReservation) {
-                console.error('[whatsapp-bot] processReservaLista: insert reservation error:', insertErr)
+                console.error(`[whatsapp-bot] processReservaLista: insert reservation error: ${errorSeguro(insertErr)}`)
                 return { success: false, reason: 'error_creando_reserva' }
             }
 
@@ -829,6 +848,8 @@ async function processReservaLista(
 
         const createPaymentUrl = `${SUPABASE_URL}/functions/v1/create-payment`
 
+        if (puedoActuar && !(await puedoActuar('reserva_enlace_pago'))) return { success: false, reason: 'turno_obsoleto' }
+
         const paymentRes = await fetch(createPaymentUrl, {
             method: 'POST',
             headers: {
@@ -843,7 +864,7 @@ async function processReservaLista(
 
         if (!paymentRes.ok) {
             const errText = await paymentRes.text()
-            console.error('[whatsapp-bot] processReservaLista: create-payment error:', paymentRes.status, errText)
+            console.error(`[whatsapp-bot] processReservaLista: create-payment error: HTTP ${paymentRes.status} (cuerpo omitido, ${errText.length} caracteres)`)
             return { success: false, reason: 'error_pago' }
         }
 
@@ -861,7 +882,7 @@ async function processReservaLista(
             .eq('id', reservationId)
 
         if (updateErr) {
-            console.error('[whatsapp-bot] processReservaLista: error updating payment fields:', updateErr)
+            console.error(`[whatsapp-bot] processReservaLista: error updating payment fields: ${errorSeguro(updateErr)}`)
         }
 
         // k. Notificar a Karina por WhatsApp (fire-and-forget) usando la plantilla aprobada
@@ -872,6 +893,10 @@ async function processReservaLista(
         // una variable nueva) para que Karina sepa que puede necesitar acelerar preparación
         // de la unidad o avisar de un posible retraso al huésped. Es informativa, no pide
         // aprobación — la reserva ya está en curso de pago.
+        // Si el turno se perdió mientras se creaba el enlace, el huésped NO lo recibirá: no se avisa a Karina de una reserva «confirmada».
+        // (La reserva 'inquiry' ya creada queda sin avisar y expira sola, o la reutiliza el turno vigente: ver deduplicación de 30 min.)
+        if (puedoActuar && !(await puedoActuar('reserva_aviso_karina'))) return { success: false, reason: 'turno_obsoleto' }
+
         try {
             const karinasPhone = Deno.env.get('KARINA_WHATSAPP_PHONE') ?? '+56958383166'
             const check_inFormatted = new Date(parsed.check_in + 'T00:00:00').toLocaleDateString('es-CL', { year: '2-digit', month: '2-digit', day: '2-digit' })
@@ -908,10 +933,10 @@ async function processReservaLista(
                         'Content-Type': 'application/x-www-form-urlencoded',
                     },
                     body: twilioBody.toString(),
-                }).catch(e => console.error('[whatsapp-bot] Error notificando a Karina:', e))
+                }).catch(e => console.error(`[whatsapp-bot] Error notificando a Karina: ${errorSeguro(e)}`))
             }
         } catch (e) {
-            console.error('[whatsapp-bot] Exception notificando a Karina:', e)
+            console.error(`[whatsapp-bot] Exception notificando a Karina: ${errorSeguro(e)}`)
         }
 
         // j. Retornar éxito con URL y monto
@@ -923,7 +948,7 @@ async function processReservaLista(
         }
     } catch (e) {
         // Try/catch GLOBAL — SIEMPRE retorna { success, reason }, nunca exception
-        console.error('[whatsapp-bot] processReservaLista: error no controlado:', e)
+        console.error(`[whatsapp-bot] processReservaLista: error no controlado: ${errorSeguro(e)}`)
         return { success: false, reason: 'error_desconocido' }
     }
 }
@@ -959,7 +984,7 @@ async function checkUnitAvailability(
         .lt('check_in', checkOut)
 
     if (error) {
-        console.error('[whatsapp-bot] checkUnitAvailability: error consultando conflictos:', error)
+        console.error(`[whatsapp-bot] checkUnitAvailability: error consultando conflictos: ${errorSeguro(error)}`)
         return { error: true }
     }
 
@@ -997,7 +1022,7 @@ async function getOccupiedUnitIds(
             .gt('check_out', checkIn)
 
         if (error) {
-            console.error('[whatsapp-bot] getOccupiedUnitIds: error consultando conflictos:', error)
+            console.error(`[whatsapp-bot] getOccupiedUnitIds: error consultando conflictos: ${errorSeguro(error)}`)
             return { error: true }
         }
 
@@ -1012,7 +1037,7 @@ async function getOccupiedUnitIds(
 
         return { error: false, occupied }
     } catch (e) {
-        console.error('[whatsapp-bot] getOccupiedUnitIds: excepción:', e)
+        console.error(`[whatsapp-bot] getOccupiedUnitIds: excepción: ${errorSeguro(e)}`)
         return { error: true }
     }
 }
@@ -1664,7 +1689,7 @@ async function enviarAlertaTecnicaAJose(
                     subject: emailSubject ?? '⚠️ Fallo técnico en whatsapp-bot — revisar',
                     text: alertText,
                 }),
-            }).catch(err => console.error('[whatsapp-bot] Error enviando alerta técnica por email a José:', err))
+            }).catch(err => console.error(`[whatsapp-bot] Error enviando alerta técnica por email a José: ${errorSeguro(err)}`))
         }
 
         const joseAlertPhone = Deno.env.get('JOSE_ALERT_PHONE') ?? ''
@@ -1686,10 +1711,10 @@ async function enviarAlertaTecnicaAJose(
                     'Content-Type': 'application/x-www-form-urlencoded',
                 },
                 body: twilioBody.toString(),
-            }).catch(err => console.error('[whatsapp-bot] Error enviando alerta técnica por WhatsApp a José:', err))
+            }).catch(err => console.error(`[whatsapp-bot] Error enviando alerta técnica por WhatsApp a José: ${errorSeguro(err)}`))
         }
     } catch (alertErr) {
-        console.error('[whatsapp-bot] Excepción enviando alerta técnica a José:', alertErr)
+        console.error(`[whatsapp-bot] Excepción enviando alerta técnica a José: ${errorSeguro(alertErr)}`)
     }
 }
 
@@ -1750,14 +1775,14 @@ async function notificarDerivacionAKarina(
                     }),
                 }).then(resp => {
                     if (resp.ok) {
-                        console.log(`[whatsapp-bot] Email de derivación enviado a Resend OK — phone=${phone} conversation_id=${conversationId}`)
+                        console.log(`[whatsapp-bot] Email de derivación enviado a Resend OK conversation_id=${conversationId}`)
                     } else {
                         console.error(`[whatsapp-bot] Resend respondió con error al enviar email de derivación: ${resp.status}`)
                     }
-                }).catch(e => console.error('Resend error:', e))
+                }).catch(e => console.error(`Resend error: ${errorSeguro(e)}`))
             }
         } catch (e) {
-            console.error('[whatsapp-bot] Exception enviando email de derivación a Karina:', e)
+            console.error(`[whatsapp-bot] Exception enviando email de derivación a Karina: ${errorSeguro(e)}`)
         }
     }
 
@@ -1794,14 +1819,14 @@ async function notificarDerivacionAKarina(
                 body: twilioBody.toString(),
             }).then(resp => {
                 if (resp.ok) {
-                    console.log(`[whatsapp-bot] Notificación de derivación a Karina enviada por WhatsApp OK — phone=${phone} conversation_id=${conversationId}`)
+                    console.log(`[whatsapp-bot] Notificación de derivación a Karina enviada por WhatsApp OK conversation_id=${conversationId}`)
                 } else {
                     console.error(`[whatsapp-bot] Twilio respondió con error al notificar a Karina (DERIVAR): ${resp.status}`)
                 }
-            }).catch(e => console.error('[whatsapp-bot] Error notificando a Karina (DERIVAR):', e))
+            }).catch(e => console.error(`[whatsapp-bot] Error notificando a Karina (DERIVAR): ${errorSeguro(e)}`))
         }
     } catch (e) {
-        console.error('[whatsapp-bot] Exception notificando a Karina (DERIVAR):', e)
+        console.error(`[whatsapp-bot] Exception notificando a Karina (DERIVAR): ${errorSeguro(e)}`)
     }
 }
 
@@ -1824,17 +1849,13 @@ Deno.serve(async (req: Request) => {
     const rawBody = await req.text()
 
     // ── Validar firma Twilio ──────────────────────────────────────────────
-    // TEMPORAL DIAGNÓSTICO — REMOVER
-    console.log('[TWILIO-SIG-DEBUG] Header signature:', req.headers.get('x-twilio-signature'))
-    console.log('[TWILIO-SIG-DEBUG] From:', new URLSearchParams(rawBody).get('From'))
+    // Lote 6.3: ya no se imprime la firma ni el número del remitente (solo el resultado de la validación, abajo).
     const twilioAuthToken = Deno.env.get('TWILIO_AUTH_TOKEN') ?? ''
     const skipSig = Deno.env.get('SKIP_TWILIO_SIGNATURE') === 'true'
     const sigValid = skipSig || await validateTwilioSignature(req, twilioAuthToken, rawBody)
-    // TEMPORAL DIAGNÓSTICO — REMOVER
-    console.log('[TWILIO-SIG-DEBUG] sigValid:', sigValid, 'skipSig:', skipSig)
+    console.log(`[whatsapp-bot] firma_twilio valida=${sigValid} omitida_por_configuracion=${skipSig}`)
     if (!sigValid) {
-        // TEMPORAL DIAGNÓSTICO — REMOVER
-        console.error('[TWILIO-SIG-DEBUG] Firma inválida para From:', new URLSearchParams(rawBody).get('From'))
+        console.error('[whatsapp-bot] firma_twilio invalida: solicitud rechazada con 403')
         return jsonError('Forbidden: invalid Twilio signature', 403)
     }
 
@@ -1877,14 +1898,14 @@ Deno.serve(async (req: Request) => {
             .single()
 
         if (createErr || !created) {
-            console.error('Error creando conversación:', createErr)
+            console.error(`Error creando conversación: ${errorSeguro(createErr)}`)
             return twimlEmpty()
         }
         conversation = created
     }
 
     // TEMPORAL DIAGNÓSTICO — REMOVER
-    console.log('[BOT-FLOW] Conversación:', conversation.id, 'From:', phone)
+    console.log('[BOT-FLOW] Conversación:', conversation.id)
 
     // ── 2. Si está en modo humano o cerrado: guardar y salir ───────────────
     // 'closed' debe comportarse igual que 'human' — el bot no debe responder en
@@ -1941,7 +1962,7 @@ Deno.serve(async (req: Request) => {
         // esperado (el UNIQUE de twilio_sid cierra la ventana de carrera que el
         // chequeo de deduplicación del paso 3 por sí solo no alcanza a cubrir),
         // no una falla real.
-        console.log(`[whatsapp-bot] Insert de mensaje bloqueado por UNIQUE(twilio_sid): carrera con reintento de Twilio ya procesado. twilio_sid=${messageSid} phone=${phone}`)
+        console.log(`[whatsapp-bot] Insert de mensaje bloqueado por UNIQUE(twilio_sid): carrera con reintento de Twilio ya procesado. twilio_sid=${messageSid}`)
         return twimlEmpty()
     }
 
@@ -1956,13 +1977,17 @@ Deno.serve(async (req: Request) => {
     // debe armar su propio system prompt ni llamar a Claude por su cuenta: el
     // mensaje que ya guardamos será recogido por quien tenga el lock (paso 5)
     // o, en el peor caso, por el siguiente turno.
+    // Instante local en que se SOLICITÓ la adquisición que tuvo éxito: el lock real nace después, así que medir desde aquí
+    // es conservador (el turno se considera vencido siempre antes que el lock real; no depende del reloj de la base).
+    let lockSolicitadoEn = Date.now()
     async function tryAcquireConversationLock(): Promise<boolean> {
+        lockSolicitadoEn = Date.now()
         const { data, error } = await supabase.rpc('acquire_chat_conversation_lock', {
             p_conversation_id: conversation.id,
             p_lock_seconds: CONVERSATION_LOCK_SECONDS,
         })
         if (error) {
-            console.error(`[whatsapp-bot] Error adquiriendo lock de conversación: ${error.message} conversation_id=${conversation.id}`)
+            console.error(`[whatsapp-bot] Error adquiriendo lock de conversación: ${errorSeguro(error)} conversation_id=${conversation.id}`)
             return false
         }
         return data === true
@@ -1995,6 +2020,16 @@ Deno.serve(async (req: Request) => {
         return twimlEmpty()
     }
 
+    // Lote 6.2: el presupuesto de tiempo del turno arranca al tomar el lock.
+    const presupuesto = crearPresupuestoTurno({ lockMs: CONVERSATION_LOCK_SECONDS * 1000, reservaFinalMs: TURN_RESERVA_FINAL_MS, inicioMs: lockSolicitadoEn })
+    // Lote 6.2: «token» de propiedad del lock = valor de processing_lock_until que dejó NUESTRA adquisición (now()+45 s, único por
+    // adquisición). Se lee de inmediato; si otra invocación toma el lock tras expirar el nuestro, el valor cambia y este turno es
+    // obsoleto. Lote 6.2b (fail-closed): null = propiedad NO verificable → el turno NO ejecuta ninguna acción y NO libera el lock.
+    // Limitación sin migración: la RPC solo devuelve un booleano, así que el valor se lee en una consulta aparte (ver
+    // docs/LOTE6_PROPUESTA_LOCK_TOKEN.md); solo se acepta si esa lectura ocurre con el lock aún vigente según el reloj local.
+    let lockToken: string | null = null
+    let turnoObsoletoDetectado = false
+
     try {
 
     // ── 4c. Relectura del estado tras adquirir el lock ────────────────────
@@ -2009,26 +2044,105 @@ Deno.serve(async (req: Request) => {
             .eq('id', conversation.id)
             .maybeSingle()
         if (error) {
-            console.error(`[whatsapp-bot] Error releyendo estado de la conversación: ${error.message} conversation_id=${conversation.id}`)
+            console.error(`[whatsapp-bot] Error releyendo estado de la conversación: ${errorSeguro(error)} conversation_id=${conversation.id}`)
             return null
         }
         return data?.status ?? null
     }
 
-    // true si ESTE turno pasó la conversación a 'human' (derivación propia): el chequeo previo al
-    // envío (paso 12d) solo debe cortar cuando el cambio vino de otra invocación u operador.
+    // true si ESTE turno pasó la conversación a 'human' (derivación propia, CONFIRMADA por la base): el chequeo previo al
+    // envío solo debe cortar cuando el cambio vino de otra invocación u operador.
     let humanSetByThisTurn = false
-    async function marcarConversacionHumana(): Promise<void> {
-        humanSetByThisTurn = true
-        await supabase
+    // true si este turno ya avisó (o intentó avisar) a Karina de una derivación: evita avisos duplicados cuando el cambio a
+    // 'human' no pudo confirmarse (humanSetByThisTurn sigue en false).
+    let derivacionNotificadaEnTurno = false
+    const derivacionYaGestionada = () => humanSetByThisTurn || derivacionNotificadaEnTurno
+
+    // Lote 6.2b: lectura del token de propiedad (columna que ya existe), con UN reintento ante error de lectura.
+    // Fail-closed: sin token verificable el turno se detiene antes de cualquier efecto y NO toca el lock.
+    async function leerLockYEstado(): Promise<{ lock: string | null; status: string | null } | null> {
+        const { data, error } = await supabase
+            .from('core_chat_conversations')
+            .select('processing_lock_until, status')
+            .eq('id', conversation.id)
+            .maybeSingle()
+        if (error || !data) return null
+        return { lock: data.processing_lock_until ? String(data.processing_lock_until) : null, status: typeof data.status === 'string' ? data.status : null }
+    }
+    async function leerLockYEstadoConReintento() {
+        return (await leerLockYEstado()) ?? (await leerLockYEstado())
+    }
+
+    {
+        const fila = await leerLockYEstadoConReintento()
+        // Si la lectura tardó tanto que el lock ya pudo vencer (y otra invocación pudo tomarlo), el valor leído podría no ser nuestro.
+        const vigente = !presupuesto.lockVencido(LOCK_MARGEN_MS)
+        lockToken = fila?.lock && vigente ? fila.lock : null
+    }
+    if (lockToken === null) {
+        console.error(`[whatsapp-bot] lock_no_verificable: no se pudo obtener el token de propiedad del lock; el turno no ejecuta acciones y no libera el lock (se autolibera en ${CONVERSATION_LOCK_SECONDS}s) elapsed_ms=${presupuesto.transcurridoMs()} conversation_id=${conversation.id}`)
+        enviarAlertaTecnicaAJose('Fallo: lock de conversación no verificable', 'lock_no_verificable', phone, conversation.id)
+        return twimlEmpty()
+    }
+
+    // Lote 6.2b: ÚNICA comprobación previa a cada efecto comercial (envíos, reserva, enlace de pago, derivación, avisos a Karina).
+    // true solo si, AHORA: (1) el turno no fue descartado antes, (2) tenemos token, (3) el lock no venció por tiempo (con margen),
+    // (4) la fila sigue teniendo NUESTRO token (nadie lo reemplazó), (5) la conversación no está cerrada ni en manos de un operador
+    // (salvo que este mismo turno la haya pasado a 'human'), y (6) el lock no venció durante la propia lectura.
+    // Conservadora: ante cualquier duda (error de lectura incluido, tras un reintento) devuelve false. Una vez false, queda fijo.
+    // Límite: entre esta comprobación y el efecto siguiente queda una ventana de milisegundos (no es atómica; ver el documento del lote).
+    async function puedoActuar(punto: string): Promise<boolean> {
+        if (turnoObsoletoDetectado) return false
+        const descartar = (motivo: string) => {
+            turnoObsoletoDetectado = true
+            console.warn(`[whatsapp-bot] turno_obsoleto punto=${punto} motivo=${motivo} elapsed_ms=${presupuesto.transcurridoMs()} conversation_id=${conversation.id}`)
+            return false
+        }
+        if (lockToken === null) return descartar('sin_token')
+        if (presupuesto.lockVencido(LOCK_MARGEN_MS)) return descartar('lock_vencido')
+        const fila = await leerLockYEstadoConReintento()
+        if (fila === null) return descartar('lectura_fallida')
+        if (fila.lock !== lockToken) return descartar('lock_ajeno')
+        if (fila.status === 'closed' || (fila.status === 'human' && !humanSetByThisTurn)) return descartar(`estado_${fila.status}`)
+        if (presupuesto.lockVencido(LOCK_MARGEN_MS)) return descartar('lock_vencido')
+        return true
+    }
+
+    // Pasa la conversación a 'human'. Comprueba antes (puedoActuar) y hace el UPDATE condicionado al token y a que no esté cerrada
+    // (comparar-y-actuar atómico en la propia fila), y confirma que realmente cambió una fila antes de darlo por hecho.
+    //   'ok' = confirmado · 'obsoleto' = el turno ya no es vigente o la fila cambió (no se debe notificar) · 'error' = falla de la base.
+    async function marcarConversacionHumana(): Promise<'ok' | 'obsoleto' | 'error'> {
+        if (!(await puedoActuar('marcar_humano'))) return 'obsoleto'
+        const { data, error } = await supabase
             .from('core_chat_conversations')
             .update({ status: 'human' })
             .eq('id', conversation.id)
+            .eq('processing_lock_until', lockToken!)
+            .neq('status', 'closed')
+            .select('id')
+        if (error) {
+            console.error(`[whatsapp-bot] marcar_humano_fallo: ${errorSeguro(error)} conversation_id=${conversation.id}`)
+            enviarAlertaTecnicaAJose('Fallo: no se pudo marcar la conversación como humana', 'update_status_fallido', phone, conversation.id)
+            return 'error'
+        }
+        if (!Array.isArray(data) || data.length === 0) {
+            turnoObsoletoDetectado = true
+            console.warn(`[whatsapp-bot] turno_obsoleto punto=marcar_humano motivo=update_sin_filas elapsed_ms=${presupuesto.transcurridoMs()} conversation_id=${conversation.id}`)
+            return 'obsoleto'
+        }
+        humanSetByThisTurn = true
+        return 'ok'
+    }
+
+    // Aviso a Karina (correo + WhatsApp con la plantilla aprobada): mismos canales de siempre; solo se registra que ya se avisó.
+    async function notificarKarina(texto: string, sendEmail = true): Promise<void> {
+        derivacionNotificadaEnTurno = true
+        await notificarDerivacionAKarina(profileName || phone, phone, conversation.id, texto, sendEmail)
     }
 
     const statusAfterLock = await leerEstadoConversacion()
     if (statusAfterLock === 'human' || statusAfterLock === 'closed') {
-        console.log(`[whatsapp-bot] Conversación pasó a '${statusAfterLock}' mientras esperaba el lock: no se responde — phone=${phone} conversation_id=${conversation.id}`)
+        console.log(`[whatsapp-bot] Conversación pasó a '${statusAfterLock}' mientras esperaba el lock: no se responde conversation_id=${conversation.id}`)
         return twimlEmpty()
     }
 
@@ -2064,6 +2178,9 @@ Deno.serve(async (req: Request) => {
     // ── 6. Cargar unidades activas (reutilizable para tarifas + disponibilidad) ────────
     const activeUnits = await getActiveUnits(supabase)
     const unitCodeMap = createUnitCodeMap(activeUnits)
+    // Lote 6.2b: los códigos y fechas que escribe el modelo solo se registran si son válidos (unidad del catálogo / AAAA-MM-DD).
+    const codigosConocidos = activeUnits.map(u => u.code)
+    const unidadLog = (c: unknown) => unidadSegura(c, codigosConocidos)
 
     // ── 7. Consultar disponibilidad ───────────────────────────────────────
     // Mismo horizonte que el máximo check_in permitido al crear una reserva (18 meses,
@@ -2103,12 +2220,50 @@ Deno.serve(async (req: Request) => {
     console.log(`[whatsapp-bot] prompt_stats: prompt_chars=${systemPrompt.length} disponibilidad_chars=${availabilityCtx.length} disponibilidad_lineas=${availabilityCtx.split('\n').length}`)
 
     // DEBUG: Loguear el systemPrompt completo para auditoría
-    console.log('[whatsapp-bot] === SYSTEM PROMPT ENVIADO A CLAUDE ===')
-    console.log(systemPrompt)
-    console.log('[whatsapp-bot] === FIN SYSTEM PROMPT ===')
+    // Lote 6.3: el system prompt completo (datos de huéspedes, tarifas, ocupación) ya no se imprime; basta prompt_stats.
 
     // ── 8. Llamar a Claude API ────────────────────────────────────────────
     const sanitizedMessages = sanitizeMessages(messages)
+
+    // Lote 6.2b: guarda y envía UN mensaje al huésped con comprobación de vigencia antes de guardar y otra INMEDIATAMENTE antes del
+    // fetch a Twilio (si el turno se pierde entre ambas, el mensaje recién guardado se borra: no se envió). `yaEnviado`: las fotos ya
+    // llevaron el texto (solo se guarda). Garantiza que no se inicia el envío desde un turno no vigente; NO garantiza que Twilio
+    // no haya aceptado el mensaje si el turno se pierde durante el propio fetch (sin timeout, ver documento del lote).
+    async function guardarYEnviarAlHuesped(texto: string, punto: string, etiquetaError: string, yaEnviado = false): Promise<{ obsoleto: boolean; aceptado: boolean }> {
+        if (!(await puedoActuar(punto))) return { obsoleto: true, aceptado: false }
+        const { data: guardado, error: insErr } = await supabase.from('core_chat_messages').insert({
+            conversation_id: conversation.id,
+            role: 'assistant',
+            content: texto,
+        }).select('id').single()
+        if (insErr) console.error(`[whatsapp-bot] error guardando respuesta del asistente: ${errorSeguro(insErr)} conversation_id=${conversation.id}`)
+        if (yaEnviado) return { obsoleto: false, aceptado: false }
+        if (!(await puedoActuar(`${punto}_envio`))) {
+            if (guardado?.id) {
+                const { error: delErr } = await supabase.from('core_chat_messages').delete().eq('id', guardado.id)
+                if (delErr) console.error(`[whatsapp-bot] no se pudo retirar la respuesta no enviada: ${errorSeguro(delErr)} conversation_id=${conversation.id}`)
+            }
+            return { obsoleto: true, aceptado: false }
+        }
+        const accountSid = Deno.env.get('TWILIO_ACCOUNT_SID') ?? ''
+        const fromNumber = Deno.env.get('TWILIO_WHATSAPP_FROM') ?? ''
+        let aceptado = false
+        try {
+            const sendResp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
+                method: 'POST',
+                headers: {
+                    'Authorization': 'Basic ' + btoa(`${accountSid}:${twilioAuthToken}`),
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body: new URLSearchParams({ From: fromNumber, To: fromRaw, Body: texto }).toString(),
+            })
+            aceptado = sendResp.ok
+            if (!sendResp.ok) console.error(`[whatsapp-bot] ${etiquetaError}: HTTP ${sendResp.status} ${codigoErrorTwilio(await sendResp.text())} conversation_id=${conversation.id}`)
+        } catch (sendErr) {
+            console.error(`[whatsapp-bot] excepción enviando (${etiquetaError}): ${errorSeguro(sendErr)} conversation_id=${conversation.id}`)
+        }
+        return { obsoleto: false, aceptado }
+    }
 
     // Falla de la primera llamada a Claude (HTTP no 2xx, red, timeout). Antes: console.error y
     // silencio total (pasó con la retirada del modelo y con el agotamiento de créditos). Ahora el
@@ -2120,39 +2275,21 @@ Deno.serve(async (req: Request) => {
         const detalle = apiErr
             ? `HTTP ${apiErr.status}: ${apiErr.bodySnippet}`
             : `${(err as Error)?.name === 'AbortError' ? 'timeout' : 'error de red'}: ${String((err as Error)?.message ?? err).slice(0, 200)}`
-        console.error(`[whatsapp-bot] Claude API error (primera llamada) — ${detalle} — phone=${phone} conversation_id=${conversation.id}`)
+        // El log solo lleva estado HTTP y tipo de error; el detalle de 200 caracteres va únicamente a la alerta técnica a José.
+        const detalleLog = apiErr ? `HTTP ${apiErr.status}: ${tipoErrorClaude(apiErr.bodySnippet)}` : (err as Error)?.message === 'presupuesto_agotado' ? 'presupuesto_agotado' : (err as Error)?.name === 'AbortError' ? 'timeout' : `error de red: ${errorSeguro(err)}`
+        console.error(`[whatsapp-bot] Claude API error (primera llamada) — ${detalleLog} conversation_id=${conversation.id}`)
 
+        // Lote 6.2b: la ruta de error también es un efecto comercial: si otra invocación tomó el lock o un operador tomó/cerró la
+        // conversación mientras Claude fallaba, NO se avisa al huésped, no se marca humano y no se notifica a Karina.
+        // La alerta técnica a José (salud de la API: créditos agotados, caída) NO depende de la propiedad del turno y se mantiene.
         // (a) Aviso fijo al huésped (se guarda y se envía por la API REST de Twilio)
-        await supabase.from('core_chat_messages').insert({
-            conversation_id: conversation.id,
-            role: 'assistant',
-            content: FALLA_API_CLAUDE_TEXT,
-        })
-        try {
-            const accountSid = Deno.env.get('TWILIO_ACCOUNT_SID') ?? ''
-            const fromNumber = Deno.env.get('TWILIO_WHATSAPP_FROM') ?? ''
-            const sendResp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
-                method: 'POST',
-                headers: {
-                    'Authorization': 'Basic ' + btoa(`${accountSid}:${twilioAuthToken}`),
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                },
-                body: new URLSearchParams({ From: fromNumber, To: fromRaw, Body: FALLA_API_CLAUDE_TEXT }).toString(),
-            })
-            if (!sendResp.ok) console.error('[whatsapp-bot] Twilio send error (aviso por falla de Claude):', sendResp.status, await sendResp.text())
-        } catch (sendErr) {
-            console.error('[whatsapp-bot] Excepción enviando aviso por falla de Claude:', sendErr)
+        const aviso = await guardarYEnviarAlHuesped(FALLA_API_CLAUDE_TEXT, 'falla_claude_aviso', 'Twilio send error (aviso por falla de Claude)')
+        if (!aviso.obsoleto) {
+            // (b) Pasar a humano y (c) notificar a Karina con la derivación que ya existe
+            if ((await marcarConversacionHumana()) !== 'obsoleto') {
+                await notificarKarina(`Falla técnica del bot (API de Claude): el huésped no recibió respuesta automática. Último mensaje del huésped: "${body}"`, true)
+            }
         }
-
-        // (b) Pasar a humano y (c) notificar a Karina con la derivación que ya existe
-        await marcarConversacionHumana()
-        await notificarDerivacionAKarina(
-            profileName || phone,
-            phone,
-            conversation.id,
-            `Falla técnica del bot (API de Claude): el huésped no recibió respuesta automática. Último mensaje del huésped: "${body}"`,
-            true
-        )
 
         // (d) Alerta técnica a José, como máximo una cada 10 minutos por conversación
         const asunto = sinCreditos ? 'SIN CREDITOS en la API de Claude - recargar' : 'Fallo de la API de Claude'
@@ -2165,30 +2302,131 @@ Deno.serve(async (req: Request) => {
         return twimlEmpty()
     }
 
+    // Alfabeto del huésped para el validador (últimos mensajes del turno, incluido el actual).
+    const textosHuesped = [...sanitizedMessages.filter(m => m.role === 'user').slice(-5).map(m => m.content), body]
+
+    // Registro estructurado de una respuesta inválida: solo códigos y etapa, nunca texto ni datos personales.
+    function logRespuestaInvalida(etapa: string, codigos: CodigoRespuesta[], extra = ''): void {
+        console.error(`[whatsapp-bot] respuesta_invalida etapa=${etapa} codigos=${codigos.join(',')}${extra ? ` ${extra}` : ''} conversation_id=${conversation.id}`)
+    }
+
+    // Segundas llamadas y guardián de promesa: una respuesta inválida lanza para entrar en el respaldo determinístico que
+    // ya existe en cada una (sin llamadas adicionales al modelo). Se valida como 'raw' (un marcador conocido filtrado se tolera
+    // aquí porque el Guard 12b lo reprocesa); la etapa 'final' (12c-ter) prohíbe cualquier marcador residual.
+    function exigirRespuestaValida(origen: string, texto: string, stopReason: string | null): void {
+        const v = validarRespuesta(texto, { etapa: 'raw', textosHuesped, stopReason })
+        if (v.ok) return
+        logRespuestaInvalida(origen, v.codigos)
+        throw new Error('respuesta_invalida')
+    }
+
+    // Lote 6.2: ÚNICA vía para llamar a Claude dentro de un turno. Pide el plazo al presupuesto compartido; si no cabe, lanza
+    // 'presupuesto_agotado' ANTES de llamar y el punto usa su respuesta determinística. Registra etiqueta, duración y resultado.
+    async function callClaudeTurno(
+        body: Record<string, unknown>,
+        etiqueta: string,
+        { maxMs = CLAUDE_RETRY_TIMEOUT_MS, minMs = CLAUDE_LLAMADA_MIN_MS }: { maxMs?: number; minMs?: number } = {}
+    ): Promise<{ text: string; content: unknown; stopReason: string | null }> {
+        const plazo = presupuesto.plazoParaLlamada(maxMs, minMs)
+        if (plazo === null) {
+            presupuesto.registrar(etiqueta, 0, 'sin_presupuesto')
+            console.warn(`[whatsapp-bot] claude_sin_presupuesto etiqueta=${etiqueta} restante_ms=${presupuesto.restanteClaudeMs()} conversation_id=${conversation.id}`)
+            throw new Error('presupuesto_agotado')
+        }
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), plazo)
+        const t0 = Date.now()
+        try {
+            const r = await callClaude(body, controller.signal)
+            presupuesto.registrar(etiqueta, Date.now() - t0, 'ok')
+            return r
+        } catch (e) {
+            const res = (e as Error)?.name === 'AbortError' ? 'timeout' : e instanceof ClaudeApiError ? `http_${e.status}` : 'error'
+            presupuesto.registrar(etiqueta, Date.now() - t0, res)
+            throw e
+        } finally {
+            clearTimeout(timer)
+        }
+    }
+
+    // Reintento único de la primera llamada (HTTP 429/5xx O respuesta inválida): entre los dos no pueden acumularse.
+    let primeraLlamadaReintentada = false
+
+    const firstCallBody = {
+        model: CLAUDE_MODEL,
+        max_tokens: 1024,
+        system: systemPrompt,
+        messages: sanitizedMessages,
+    }
+    let primerStopReason: string | null = null
     let assistantText: string
     try {
-        const firstCallBody = {
-            model: CLAUDE_MODEL,
-            max_tokens: 1024,
-            system: systemPrompt,
-            messages: sanitizedMessages,
-        }
-        let claudeResult: { text: string; content: unknown }
+        let claudeResult: { text: string; content: unknown; stopReason: string | null }
         try {
-            claudeResult = await callClaude(firstCallBody)
+            claudeResult = await callClaudeTurno(firstCallBody, 'primera', { maxMs: CLAUDE_PRIMERA_LLAMADA_MAX_MS, minMs: RECOVERY_MIN_REMAINING_MS })
         } catch (firstErr) {
             // Un solo reintento, solo ante 429 o 5xx. Errores 4xx (créditos, llave, formato),
             // de red y timeout no se reintentan: siguen directo al flujo de falla.
             const st = firstErr instanceof ClaudeApiError ? firstErr.status : 0
             if (st !== 429 && !(st >= 500 && st <= 599)) throw firstErr
             console.warn(`[whatsapp-bot] Claude HTTP ${st} en la primera llamada, reintento único en ${CLAUDE_FIRST_CALL_RETRY_DELAY_MS} ms — conversation_id=${conversation.id}`)
+            primeraLlamadaReintentada = true
             await new Promise(resolve => setTimeout(resolve, CLAUDE_FIRST_CALL_RETRY_DELAY_MS))
-            claudeResult = await callClaude(firstCallBody)
+            claudeResult = await callClaudeTurno(firstCallBody, 'primera_reintento_http', { minMs: RECOVERY_MIN_REMAINING_MS })
         }
-        console.log('Claude response:', JSON.stringify(claudeResult.content))
+        console.log(`[whatsapp-bot] claude_respuesta ${resumenBloquesClaude(claudeResult.content, claudeResult.stopReason)} chars_texto=${claudeResult.text.length} conversation_id=${conversation.id}`)
         assistantText = claudeResult.text
+        primerStopReason = claudeResult.stopReason
     } catch (claudeErr) {
         return await manejarFallaApiClaude(claudeErr)
+    }
+
+    // ── 8a. Validación de la respuesta inicial del modelo (Lote 6.1) ─────────────────
+    // Caso real 6/dic/2026: Claude devolvió solo «ΒΏ» y se envió al huésped. Antes de CUALQUIER procesamiento
+    // (marcadores, fotos, reservas, notificaciones) se comprueba la integridad del texto. Si es inválido se permite UN solo
+    // reintento con el mismo contexto, dentro del presupuesto del turno; como aún no se ejecutó ninguna acción, el reintento
+    // no puede duplicar efectos. Si falla, mensaje localizado + la derivación humana existente (##DERIVAR## → paso 11, una sola vez).
+    {
+        const inicial = validarRespuesta(assistantText, { etapa: 'raw', textosHuesped, stopReason: primerStopReason })
+        if (!inicial.ok) {
+            logRespuestaInvalida('inicial', inicial.codigos)
+
+            // Si un operador tomó o cerró la conversación mientras tanto, no se reintenta, no se responde y no se notifica.
+            const estadoAntes = await leerEstadoConversacion()
+            if (estadoAntes === 'human' || estadoAntes === 'closed') {
+                console.log(`[whatsapp-bot] respuesta_invalida: conversación en '${estadoAntes}', se omite recuperación y respuesta — conversation_id=${conversation.id}`)
+                return twimlEmpty()
+            }
+
+            let recuperada = false
+            let resultado = ''
+            if (primeraLlamadaReintentada) {
+                // Ya se gastó el único reintento de la primera llamada (HTTP 429/5xx): no se acumula otro.
+                resultado = 'REINTENTO_YA_CONSUMIDO'
+            } else {
+                primeraLlamadaReintentada = true
+                try {
+                    const retry = await callClaudeTurno({ ...firstCallBody, system: `${systemPrompt}\n\n${NOTA_REINTENTO}` }, 'recuperacion', { minMs: RECOVERY_MIN_REMAINING_MS })
+                    const v = validarRespuesta(retry.text, { etapa: 'raw', textosHuesped, stopReason: retry.stopReason })
+                    if (v.ok) {
+                        assistantText = retry.text
+                        recuperada = true
+                        resultado = 'RECUPERADA'
+                    } else {
+                        resultado = `REINTENTO_INVALIDO:${v.codigos.join('+')}`
+                    }
+                } catch (e) {
+                    resultado = (e as Error)?.message === 'presupuesto_agotado' ? 'PRESUPUESTO_AGOTADO' : (e as Error)?.name === 'AbortError' ? 'REINTENTO_TIMEOUT' : 'REINTENTO_ERROR'
+                }
+            }
+            console.log(`[whatsapp-bot] respuesta_invalida: recuperación=${resultado} elapsed_turno_ms=${presupuesto.transcurridoMs()} conversation_id=${conversation.id}`)
+
+            if (!recuperada) {
+                const resumen = `Respuesta automática inválida del bot (códigos: ${inicial.codigos.join('+')}; recuperación: ${resultado}). Último mensaje del huésped: "${body.replace(/\s+/g, ' ').slice(0, 250)}"`
+                assistantText = `${textoRespaldo(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen })}`
+                enviarAlertaTecnicaAJose('Fallo: respuesta inválida del modelo sin recuperación', `${inicial.codigos.join('+')} / ${resultado}`, phone, conversation.id)
+            }
+        }
     }
 
     // ── 8b. Guardián de "promesa sin marcador" (ver instrucción 5f del prompt) ───────
@@ -2203,45 +2441,43 @@ Deno.serve(async (req: Request) => {
 
     if (!KNOWN_MARKERS_REGEX.test(assistantText) && PROMISE_LANGUAGE_REGEX.test(assistantText)) {
         const promiseOriginalText = assistantText
-        console.log(`[whatsapp-bot] Guardián de promesa sin marcador activado — phone=${phone} conversation_id=${conversation.id} texto_original="${promiseOriginalText}"`)
+        console.log(`[whatsapp-bot] Guardián de promesa sin marcador activado conversation_id=${conversation.id}`)
 
         const promiseNote = `IMPORTANTE: tu respuesta anterior prometía verificar o revisar algo ("${promiseOriginalText}") pero no disparaste ningún marcador en ese mismo turno. Resuelve esto ahora: dispara ##VERIFICAR_DISPONIBILIDAD## (instrucción 5e) o ##COTIZAR## (instrucción 4c) según corresponda a lo que estabas por verificar, siguiendo exactamente el formato de esas instrucciones. Si al revisar el contexto de la conversación no corresponde ningún marcador, responde de forma conversacional, sin usar lenguaje que prometa una acción futura sin resolverla.`
 
-        const promiseController = new AbortController()
-        const promiseTimeoutId = setTimeout(() => promiseController.abort(), CLAUDE_RETRY_TIMEOUT_MS)
-
         try {
-            const { text: promiseCorrectedText } = await callClaude({
+            const { text: promiseCorrectedText, stopReason: promiseStop } = await callClaudeTurno({
                 model: CLAUDE_MODEL,
                 max_tokens: 1024,
                 system: `${systemPrompt}\n\n${promiseNote}`,
                 messages: sanitizedMessages,
-            }, promiseController.signal)
+            }, 'guardian_promesa')
 
             if (!promiseCorrectedText.trim()) {
                 throw new Error('respuesta_vacia')
             }
+            exigirRespuestaValida('guardian_promesa', promiseCorrectedText, promiseStop)
 
             if (KNOWN_MARKERS_REGEX.test(promiseCorrectedText)) {
                 assistantText = promiseCorrectedText
-                console.log(`[whatsapp-bot] Guardián de promesa sin marcador: corrección exitosa — phone=${phone} conversation_id=${conversation.id}`)
+                console.log(`[whatsapp-bot] Guardián de promesa sin marcador: corrección exitosa conversation_id=${conversation.id}`)
             } else if (!PROMISE_LANGUAGE_REGEX.test(promiseCorrectedText)) {
                 // Sin marcador pero también sin lenguaje de promesa pendiente: Claude siguió
                 // la segunda rama legítima del promiseNote ("responde de forma conversacional
                 // si no corresponde ningún marcador"). No es un fallo — no se deriva a humano.
                 assistantText = promiseCorrectedText
-                console.log(`[whatsapp-bot] Guardián de promesa sin marcador: corrección exitosa sin marcador (respuesta conversacional válida) — phone=${phone} conversation_id=${conversation.id}`)
+                console.log(`[whatsapp-bot] Guardián de promesa sin marcador: corrección exitosa sin marcador (respuesta conversacional válida) conversation_id=${conversation.id}`)
             } else {
                 throw new Error('fallo_real_promesa_repetida')
             }
         } catch (e) {
-            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : (e as Error).message
-            console.error(`[whatsapp-bot] Guardián de promesa sin marcador: corrección falló (${reason}), se deriva a humano — phone=${phone} conversation_id=${conversation.id}`)
+            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
+            console.error(`[whatsapp-bot] Guardián de promesa sin marcador: corrección falló (${reason}), se deriva a humano conversation_id=${conversation.id}`)
             assistantText = 'Dame un momento, ya te contacto con la información 🙂 ##DERIVAR##'
 
             enviarAlertaTecnicaAJose('Fallo: guardián de promesa sin marcador', reason, phone, conversation.id)
         } finally {
-            clearTimeout(promiseTimeoutId)
+            // el plazo lo gestiona callClaudeTurno (presupuesto compartido)
         }
     }
 
@@ -2253,17 +2489,16 @@ Deno.serve(async (req: Request) => {
         tipo: string,
         motivo: string
     ): Promise<{ text: string; usedFallback: boolean }> {
-        console.error(`[whatsapp-bot] derivación determinística a humano (tipo=${tipo}, motivo=${motivo}) — phone=${phone} conversation_id=${conversation.id}`)
+        console.error(`[whatsapp-bot] derivación determinística a humano (tipo=${tipo}, motivo=${motivo}) conversation_id=${conversation.id}`)
 
-        await marcarConversacionHumana()
+        // Lote 6.2b: un turno obsoleto no marca la conversación ni notifica (lo hará, una sola vez, el turno vigente); si el cambio
+        // a 'human' no se confirma por culpa del turno (no por una falla de la base) tampoco se avisa como si hubiera ocurrido.
+        const marcado = await marcarConversacionHumana()
+        if (marcado === 'obsoleto') {
+            return { text: DERIVACION_HONESTA_TEXT, usedFallback: true }
+        }
 
-        await notificarDerivacionAKarina(
-            profileName || phone,
-            phone,
-            conversation.id,
-            `Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`,
-            true
-        )
+        await notificarKarina(`Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`, true)
 
         return { text: DERIVACION_HONESTA_TEXT, usedFallback: true }
     }
@@ -2275,7 +2510,7 @@ Deno.serve(async (req: Request) => {
             const total = await calculateReservationPrice(supabase, unit.id, checkIn, checkOut, Number(unit.base_price), meta)
             return meta.usedBasePriceFallback ? null : total
         } catch (e) {
-            console.error(`[whatsapp-bot] getVerifiedPrice: excepción calculando precio unit_code=${unit.code}:`, e)
+            console.error(`[whatsapp-bot] getVerifiedPrice: excepción calculando precio: ${errorSeguro(e)}`)
             return null
         }
     }
@@ -2335,12 +2570,9 @@ Deno.serve(async (req: Request) => {
         const text = textoGrupoGrande(idioma, guests, maxCap)
         if (!grupoGrandeDerivado) {
             grupoGrandeDerivado = true
-            console.log(`[whatsapp-bot] grupo grande (${guests} > ${maxCap}): derivación comercial a Karina — phone=${phone} conversation_id=${conversation.id}`)
-            await marcarConversacionHumana()
-            await notificarDerivacionAKarina(
-                profileName || phone,
-                phone,
-                conversation.id,
+            console.log(`[whatsapp-bot] grupo grande (${guests} > ${maxCap}): derivación comercial a Karina conversation_id=${conversation.id}`)
+            if ((await marcarConversacionHumana()) === 'obsoleto') return { text, usedFallback: false }
+            await notificarKarina(
                 `Grupo de ${guests} personas (${checkIn} → ${checkOut}) que supera la capacidad de la unidad más grande (${maxCap}): requiere evaluar una combinación de alojamientos. Último mensaje del huésped: "${body}"`,
                 true
             )
@@ -2367,7 +2599,7 @@ Deno.serve(async (req: Request) => {
 
         if (!unit) {
             // unit_code inválido generado por el LLM: señal de que algo no cuadra, amerita revisión humana
-            console.error(`[whatsapp-bot] ##COTIZAR## unit_code no encontrado: ${unit_code}`)
+            console.error(`[whatsapp-bot] ##COTIZAR## unit_code no encontrado: ${unidadLog(unit_code)}`)
 
             enviarAlertaTecnicaAJose('Fallo: unit_code inválido en COTIZAR', `unit_code no encontrado: ${unit_code}`, phone, conversation.id)
 
@@ -2375,8 +2607,8 @@ Deno.serve(async (req: Request) => {
         }
 
         if (!dateRegex.test(check_in) || !dateRegex.test(check_out) || check_in >= check_out || check_in < getTodayInChile()) {
-            console.error(`[whatsapp-bot] ##COTIZAR## fechas inválidas: check_in=${check_in} check_out=${check_out}`)
-            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=COTIZAR, check_in=${check_in}, check_out=${check_out})`)
+            console.error(`[whatsapp-bot] ##COTIZAR## fechas inválidas: check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)}`)
+            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=COTIZAR, check_in=${fechaSegura(check_in)}, check_out=${fechaSegura(check_out)})`)
             return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
         }
 
@@ -2394,13 +2626,13 @@ Deno.serve(async (req: Request) => {
                 availabilityVerified = true
             }
         } catch (availErr) {
-            console.error('[whatsapp-bot] ##COTIZAR## error verificando disponibilidad previa al cálculo:', availErr)
+            console.error(`[whatsapp-bot] ##COTIZAR## error verificando disponibilidad previa al cálculo: ${errorSeguro(availErr)}`)
         }
 
         if (!availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
         if (unitOccupied) {
             anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
-            console.error(`[whatsapp-bot] ##COTIZAR## unidad ocupada, no se cotiza: ${unit_code} ${check_in} ${check_out}`)
+            console.error(`[whatsapp-bot] ##COTIZAR## unidad ocupada, no se cotiza: ${unidadLog(unit_code)} ${fechaSegura(check_in)} ${fechaSegura(check_out)}`)
             // El artículo va en minúscula porque queda a mitad de oración, después de "Lamentablemente".
             const unidadMinuscula = unidadConArticulo(unit).replace(/^./, c => c.toLowerCase())
             const altCot = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
@@ -2423,11 +2655,8 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
 
             const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4c PARA ESTE TURNO: ya tienes el precio real, calculado por el sistema. NO uses el marcador ##COTIZAR## en esta respuesta bajo ninguna circunstancia, aunque la instrucción 4c diga lo contrario — respóndele directamente al turista en texto natural, sin marcadores.\n\nEl precio real calculado para ${unit_code} del ${check_in} al ${check_out} es $${totalPrice.toLocaleString('es-CL')} total ($${avgPrice.toLocaleString('es-CL')}/noche, ${nights} noches). Comunícaselo al huésped de forma natural y cálida, invitándolo a continuar con la reserva si le interesa.`
 
-            const controller = new AbortController()
-            const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
-
             try {
-                const { text: secondText } = await callClaude({
+                const { text: secondText, stopReason: secondStop } = await callClaudeTurno({
                     model: CLAUDE_MODEL,
                     max_tokens: 1024,
                     // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
@@ -2438,18 +2667,16 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
                     stop_sequences: ['##'],
                     system: `${systemPrompt}\n\n${priceNote}`,
                     messages: sanitizedMessages,
-                }, controller.signal)
+                }, 'cotizar')
 
-                if (!secondText.trim()) {
-                    throw new Error('respuesta vacía')
-                }
+                exigirRespuestaValida('segunda_llamada', secondText, secondStop)
 
                 return { text: secondText, usedFallback: false }
             } finally {
-                clearTimeout(timeoutId)
+                // el plazo lo gestiona callClaudeTurno (presupuesto compartido)
             }
         } catch (e) {
-            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : (e as Error).message
+            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
             // Solo si el cálculo del precio lanzó ANTES de anotar. Si el precio ya estaba comprobado y anotado, el fallo es de la
             // generación de la respuesta (2.ª llamada al modelo) y el resultado comprobado se conserva intacto.
             if (availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: null }] } }, true)
@@ -2479,7 +2706,7 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
         const { text: cotizarText, usedFallback: cotizarUsedFallback } = await processCotizarMarker(cotizarResult.data)
         assistantText = cotizarText
 
-        console.log(`[whatsapp-bot] ##COTIZAR## disparado: unit_code=${cotizarResult.data.unit_code} check_in=${cotizarResult.data.check_in} check_out=${cotizarResult.data.check_out} elapsed_ms=${Date.now() - cotizarStart} fallback=${cotizarUsedFallback}`)
+        console.log(`[whatsapp-bot] ##COTIZAR## disparado: unit_code=${unidadLog(cotizarResult.data.unit_code)} check_in=${fechaSegura(cotizarResult.data.check_in)} check_out=${fechaSegura(cotizarResult.data.check_out)} elapsed_ms=${Date.now() - cotizarStart} fallback=${cotizarUsedFallback}`)
     }
 
     // ── 9b. Detectar y procesar ##LISTAR_PRECIOS## (precios reales para varias unidades candidatas) ──
@@ -2501,7 +2728,7 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
 
         if (unknownCodes.length > 0) {
             // unit_code(s) inválidos generados por el LLM: señal de que algo no cuadra, amerita revisión humana
-            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## unit_codes no encontrados: ${unknownCodes.join(', ')}`)
+            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## unit_codes no encontrados: ${unknownCodes.length} código(s) desconocido(s)`)
 
             enviarAlertaTecnicaAJose('Fallo: unit_codes inválidos en LISTAR_PRECIOS', `unit_codes no encontrados: ${unknownCodes.join(', ')}`, phone, conversation.id)
 
@@ -2509,8 +2736,8 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
         }
 
         if (!dateRegex.test(check_in) || !dateRegex.test(check_out) || check_in >= check_out || check_in < getTodayInChile()) {
-            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## fechas inválidas: check_in=${check_in} check_out=${check_out}`)
-            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=LISTAR_PRECIOS, check_in=${check_in}, check_out=${check_out})`)
+            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## fechas inválidas: check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)}`)
+            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=LISTAR_PRECIOS, check_in=${fechaSegura(check_in)}, check_out=${fechaSegura(check_out)})`)
             return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
         }
 
@@ -2651,11 +2878,8 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
 
         const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}${capacityRemovedNote}${capacityNote}`
 
-        const controller = new AbortController()
-        const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
-
         try {
-            const { text: secondText } = await callClaude({
+            const { text: secondText, stopReason: secondStop } = await callClaudeTurno({
                 model: CLAUDE_MODEL,
                 max_tokens: 1024,
                 // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
@@ -2666,15 +2890,13 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
                 stop_sequences: ['##'],
                 system: `${systemPrompt}\n\n${priceNote}`,
                 messages: sanitizedMessages,
-            }, controller.signal)
+            }, 'listar_precios')
 
-            if (!secondText.trim()) {
-                throw new Error('respuesta vacía')
-            }
+            exigirRespuestaValida('segunda_llamada', secondText, secondStop)
 
             return { text: secondText, usedFallback: false }
         } catch (e) {
-            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : (e as Error).message
+            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
             console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## segunda llamada falló (${reason})`)
 
             const motivo = fallbackReasonFromError(e)
@@ -2702,7 +2924,7 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
                 usedFallback: true,
             }
         } finally {
-            clearTimeout(timeoutId)
+            // el plazo lo gestiona callClaudeTurno (presupuesto compartido)
         }
     }
 
@@ -2714,7 +2936,7 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
         assistantText = listarText
 
         const uniqueCodesForLog = [...new Set(listarPreciosResult.data.unit_codes)]
-        console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## disparado: unit_codes=${uniqueCodesForLog.join(',')} check_in=${listarPreciosResult.data.check_in} check_out=${listarPreciosResult.data.check_out} elapsed_ms=${Date.now() - listarStart} fallback=${listarUsedFallback}`)
+        console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## disparado: unit_codes=${unidadesSeguras(uniqueCodesForLog, codigosConocidos)} check_in=${fechaSegura(listarPreciosResult.data.check_in)} check_out=${fechaSegura(listarPreciosResult.data.check_out)} elapsed_ms=${Date.now() - listarStart} fallback=${listarUsedFallback}`)
     }
 
     // ── 9c. Detectar y procesar ##ENVIAR_FOTOS## (envío de fotos de una unidad) ──
@@ -2733,13 +2955,13 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
             .maybeSingle()
 
         if (photoErr) {
-            console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## error consultando unit_photos para unit_code=${unit_code}:`, photoErr)
+            console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## error consultando unit_photos para unit_code=${unidadLog(unit_code)}: ${errorSeguro(photoErr)}`)
             return { text: fotosFallbackText, mediaAlreadySent: false }
         }
 
         if (!photoRow || !Array.isArray(photoRow.photo_urls) || photoRow.photo_urls.length < 2) {
             // Sin fila cargada, o fila con menos de 2 URLs: pendiente de completar en unit_photos
-            console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## unit_code sin fotos suficientes (pendiente de completar en unit_photos): unit_code=${unit_code} urls_encontradas=${photoRow?.photo_urls?.length ?? 0}`)
+            console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## unit_code sin fotos suficientes (pendiente de completar en unit_photos): unit_code=${unidadLog(unit_code)} urls_encontradas=${photoRow?.photo_urls?.length ?? 0}`)
             return { text: fotosFallbackText, mediaAlreadySent: false }
         }
 
@@ -2752,6 +2974,11 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
 
         if (!accountSid || !fotosAuthToken || !fromNumber) {
             console.error('[whatsapp-bot] ##ENVIAR_FOTOS## faltan credenciales de Twilio para enviar fotos')
+            return { text: fotosFallbackText, mediaAlreadySent: false }
+        }
+
+        // Lote 6.2b: la vigencia se comprueba antes de CADA envío (caption y cada foto): perder el lock entre dos envíos corta el resto.
+        if (!(await puedoActuar('fotos_caption'))) {
             return { text: fotosFallbackText, mediaAlreadySent: false }
         }
 
@@ -2779,15 +3006,16 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
 
             if (!captionSend.ok) {
                 const errText = await captionSend.text()
-                console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## error enviando caption por Twilio (unit_code=${unit_code}):`, captionSend.status, errText)
+                console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## error enviando caption por Twilio (unit_code=${unidadLog(unit_code)}): HTTP ${captionSend.status} ${codigoErrorTwilio(errText)}`)
             } else {
                 anySent = true
             }
         } catch (e) {
-            console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## excepción enviando caption por Twilio (unit_code=${unit_code}):`, e)
+            console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## excepción enviando caption por Twilio (unit_code=${unidadLog(unit_code)}): ${errorSeguro(e)}`)
         }
 
         for (const url of photoUrls) {
+            if (!(await puedoActuar('fotos_foto'))) break
             try {
                 const photoBody = new URLSearchParams({
                     From: fromNumber,
@@ -2805,12 +3033,12 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
 
                 if (!photoSend.ok) {
                     const errText = await photoSend.text()
-                    console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## error enviando foto por Twilio (unit_code=${unit_code}, url=${url}):`, photoSend.status, errText)
+                    console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## error enviando foto por Twilio (unit_code=${unidadLog(unit_code)}): HTTP ${photoSend.status} ${codigoErrorTwilio(errText)}`)
                 } else {
                     anySent = true
                 }
             } catch (e) {
-                console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## excepción enviando foto por Twilio (unit_code=${unit_code}, url=${url}):`, e)
+                console.error(`[whatsapp-bot] ##ENVIAR_FOTOS## excepción enviando foto por Twilio (unit_code=${unidadLog(unit_code)}): ${errorSeguro(e)}`)
             }
         }
 
@@ -2831,7 +3059,7 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
         assistantText = fotosText
         mediaAlreadySent = fotosSent
 
-        console.log(`[whatsapp-bot] ##ENVIAR_FOTOS## disparado: unit_code=${enviarFotosResult.data.unit_code} elapsed_ms=${Date.now() - fotosStart} media_enviado=${mediaAlreadySent}`)
+        console.log(`[whatsapp-bot] ##ENVIAR_FOTOS## disparado: unit_code=${unidadLog(enviarFotosResult.data.unit_code)} elapsed_ms=${Date.now() - fotosStart} media_enviado=${mediaAlreadySent}`)
     }
 
     // ── 9d. Detectar y procesar ##VERIFICAR_DISPONIBILIDAD## (verificación determinista
@@ -2847,7 +3075,7 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
 
         if (!unit) {
             // unit_code inválido generado por el LLM: señal de que algo no cuadra, amerita revisión humana
-            console.error(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## unit_code no encontrado: ${unit_code}`)
+            console.error(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## unit_code no encontrado: ${unidadLog(unit_code)}`)
 
             enviarAlertaTecnicaAJose('Fallo: unit_code inválido en VERIFICAR_DISPONIBILIDAD', `unit_code no encontrado: ${unit_code}`, phone, conversation.id)
 
@@ -2855,8 +3083,8 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
         }
 
         if (!dateRegex.test(check_in) || !dateRegex.test(check_out) || check_in >= check_out || check_in < getTodayInChile()) {
-            console.error(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## fechas inválidas: check_in=${check_in} check_out=${check_out}`)
-            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=VERIFICAR_DISPONIBILIDAD, check_in=${check_in}, check_out=${check_out})`)
+            console.error(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## fechas inválidas: check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)}`)
+            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=VERIFICAR_DISPONIBILIDAD, check_in=${fechaSegura(check_in)}, check_out=${fechaSegura(check_out)})`)
             return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
         }
 
@@ -2876,7 +3104,7 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
                 : { tipo: 'ninguna', motivo: 'occupied' },
         })
 
-        console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## resultado: unit_code=${unit_code} check_in=${check_in} check_out=${check_out} disponible=${availabilityCheck.disponible}`)
+        console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## resultado: unit_code=${unidadLog(unit_code)} check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)} disponible=${availabilityCheck.disponible}`)
 
         if (!availabilityCheck.disponible) {
             const altVerif = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
@@ -2913,11 +3141,8 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
 
 ${NOTA_PEDIR_PERSONAS}` : '')
 
-        const controller = new AbortController()
-        const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
-
         try {
-            const { text: secondText } = await callClaude({
+            const { text: secondText, stopReason: secondStop } = await callClaudeTurno({
                 model: CLAUDE_MODEL,
                 max_tokens: 1024,
                 // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
@@ -2928,16 +3153,14 @@ ${NOTA_PEDIR_PERSONAS}` : '')
                 stop_sequences: ['##'],
                 system: `${systemPrompt}\n\n${availNote}`,
                 messages: sanitizedMessages,
-            }, controller.signal)
+            }, 'verificar_disponibilidad')
 
-            if (!secondText.trim()) {
-                throw new Error('respuesta vacía')
-            }
+            exigirRespuestaValida('segunda_llamada', secondText, secondStop)
 
-            console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## segunda_respuesta: ${secondText.slice(0, 600).replace(/\s+/g, ' ')}`)
+            console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## segunda_respuesta: chars=${secondText.length} conversation_id=${conversation.id}`)
             return { text: secondText, usedFallback: false }
         } catch (e) {
-            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : (e as Error).message
+            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
             console.error(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## segunda llamada falló (${reason})`)
 
             const motivo = fallbackReasonFromError(e)
@@ -2954,7 +3177,7 @@ ${NOTA_PEDIR_PERSONAS}` : '')
             console.log(`[whatsapp-bot] respuesta determinística usada (tipo=VERIFICAR_DISPONIBILIDAD, motivo=${motivo})`)
             return { text, usedFallback: true }
         } finally {
-            clearTimeout(timeoutId)
+            // el plazo lo gestiona callClaudeTurno (presupuesto compartido)
         }
     }
 
@@ -2965,11 +3188,18 @@ ${NOTA_PEDIR_PERSONAS}` : '')
         const { text: verificarText, usedFallback: verificarUsedFallback } = await processVerificarDisponibilidadMarker(verificarDispoResult.data)
         assistantText = verificarText
 
-        console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## disparado: unit_code=${verificarDispoResult.data.unit_code} check_in=${verificarDispoResult.data.check_in} check_out=${verificarDispoResult.data.check_out} elapsed_ms=${Date.now() - verificarStart} fallback=${verificarUsedFallback}`)
+        console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## disparado: unit_code=${unidadLog(verificarDispoResult.data.unit_code)} check_in=${fechaSegura(verificarDispoResult.data.check_in)} check_out=${fechaSegura(verificarDispoResult.data.check_out)} elapsed_ms=${Date.now() - verificarStart} fallback=${verificarUsedFallback}`)
     }
 
     // ── 10. Detectar y procesar ##RESERVA_LISTA## ─────────────────────────────
     const parseResult = parseReservaLista(assistantText)
+
+    // Lote 6.2b: nunca crear reserva ni enlace de pago desde un turno que ya no es el dueño vigente del procesamiento.
+    // processReservaLista vuelve a comprobarlo antes de cada efecto (huésped, reserva, enlace de pago, aviso a Karina).
+    if (parseResult.success && !(await puedoActuar('reserva_lista'))) {
+        console.warn(`[whatsapp-bot] ##RESERVA_LISTA## omitida: turno obsoleto, no se crea reserva ni enlace de pago conversation_id=${conversation.id}`)
+        return twimlEmpty()
+    }
 
     if (parseResult.success) {
         // JSON parseó correctamente — procesar la reserva
@@ -2980,8 +3210,14 @@ ${NOTA_PEDIR_PERSONAS}` : '')
             parseResult.data,
             phone,
             conversation.id,
-            activeUnits
+            activeUnits,
+            puedoActuar
         )
+
+        if (!paymentResult.success && paymentResult.reason === 'turno_obsoleto') {
+            console.warn(`[whatsapp-bot] ##RESERVA_LISTA## interrumpida: el turno dejó de ser vigente durante el procesamiento conversation_id=${conversation.id}`)
+            return twimlEmpty()
+        }
 
         if (paymentResult.success) {
             // ✅ Éxito: agregar confirmación con link de pago
@@ -3004,15 +3240,15 @@ ${NOTA_PEDIR_PERSONAS}` : '')
             }
         } else if (paymentResult.reason === 'check_in_fecha_muy_lejana') {
             // ⚠️ Posible año mal inferido: pedir aclaración sin derivar a humano
-            console.error(`[whatsapp-bot] Fecha muy lejana en ##RESERVA_LISTA## (posible año mal inferido): ${JSON.stringify(parseResult.data)}`)
+            console.error(`[whatsapp-bot] Fecha muy lejana en ##RESERVA_LISTA## (posible año mal inferido) conversation_id=${conversation.id}`)
             assistantText += `\n\nCreo que puede haber un malentendido con el año de la fecha — ¿me puedes confirmar el año exacto de tu check-in? Por ejemplo: "4 de octubre de 2026".`
         } else {
             // ❌ Fallo en processReservaLista: derivar a humano + email específico
-            console.error(`[whatsapp-bot] Fallo al procesar ##RESERVA_LISTA##: ${paymentResult.reason}`)
+            console.error(`[whatsapp-bot] Fallo al procesar ##RESERVA_LISTA##: ${motivoSeguro(paymentResult.reason)}`)
             assistantText += `\n\n⚠️ No pudimos procesar tu reserva en este momento. Nuestro equipo se pondrá en contacto contigo para ayudarte.`
 
             // Derivar a humano
-            await marcarConversacionHumana()
+            if ((await marcarConversacionHumana()) === 'obsoleto') return twimlEmpty()
 
             // Email específico con detalles del fallo
             const resendKey = Deno.env.get('RESEND_API_KEY') ?? ''
@@ -3031,27 +3267,21 @@ ${NOTA_PEDIR_PERSONAS}` : '')
                         text: `Error procesando ##RESERVA_LISTA## con ${displayName} (${phone}).\n\nMotivo: ${paymentResult.reason}\n\nDatos parseados:\n${JSON.stringify(parseResult.data, null, 2)}\n\nÚltimo mensaje del turista: "${body}"`,
                         html: `<p>Error procesando <code>##RESERVA_LISTA##</code> con <strong>${displayName}</strong> (${phone}).</p><p><strong>Motivo del fallo:</strong> <code>${paymentResult.reason}</code></p><p><strong>Datos parseados:</strong></p><pre>${JSON.stringify(parseResult.data, null, 2)}</pre><p><strong>Último mensaje del turista:</strong> <em>${body}</em></p>`,
                     }),
-                }).catch(e => console.error('Resend error:', e))
+                }).catch(e => console.error(`Resend error: ${errorSeguro(e)}`))
             }
 
             if (!assistantText.includes('##DERIVAR##')) {
-                await notificarDerivacionAKarina(
-                    profileName || phone,
-                    phone,
-                    conversation.id,
-                    `Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`,
-                    false
-                )
+                await notificarKarina(`Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`, false)
             }
         }
     } else if (parseResult.reason === 'invalid_json') {
         // JSON malformado en ##RESERVA_LISTA##: derivar a humano + email específico
-        console.error(`[whatsapp-bot] JSON malformado en ##RESERVA_LISTA##: ${parseResult.rawText}`)
+        console.error(`[whatsapp-bot] JSON malformado en ##RESERVA_LISTA## (largo=${parseResult.rawText?.length ?? 0}) conversation_id=${conversation.id}`)
         assistantText = assistantText.replace(/##RESERVA_LISTA##\{[^}]*\}/, '').trim()
         assistantText += `\n\n⚠️ No pudimos procesar tu solicitud. Nuestro equipo se pondrá en contacto contigo.`
 
         // Derivar a humano
-        await marcarConversacionHumana()
+        if ((await marcarConversacionHumana()) === 'obsoleto') return twimlEmpty()
 
         // Email específico para JSON malformado
         const resendKey = Deno.env.get('RESEND_API_KEY') ?? ''
@@ -3070,17 +3300,11 @@ ${NOTA_PEDIR_PERSONAS}` : '')
                     text: `El modelo generó un marcador ##RESERVA_LISTA## con JSON malformado.\n\nTeléfono: ${phone}\n\nJSON crudo que no pudo parsearse:\n${parseResult.rawText}\n\nÚltimo mensaje del turista: "${body}"`,
                     html: `<p>El modelo generó un marcador <code>##RESERVA_LISTA##</code> con JSON malformado.</p><p><strong>Teléfono:</strong> ${phone}</p><p><strong>JSON crudo que no pudo parsearse:</strong></p><pre>${parseResult.rawText}</pre><p><strong>Último mensaje del turista:</strong> <em>${body}</em></p>`,
                 }),
-            }).catch(e => console.error('Resend error:', e))
+            }).catch(e => console.error(`Resend error: ${errorSeguro(e)}`))
         }
 
         if (!assistantText.includes('##DERIVAR##')) {
-            await notificarDerivacionAKarina(
-                profileName || phone,
-                phone,
-                conversation.id,
-                `Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`,
-                false
-            )
+            await notificarKarina(`Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`, false)
         }
     }
     // Si parseResult.reason === 'no_marker': no hacer nada especial, continuar
@@ -3092,6 +3316,11 @@ ${NOTA_PEDIR_PERSONAS}` : '')
     }
 
     const shouldDerive = assistantText.includes('##DERIVAR##')
+    // Lote 6.2b: efectos del turno (fotos, derivación) no se ejecutan si el turno ya no es vigente; se descarta.
+    if (turnoObsoletoDetectado) {
+        console.warn(`[whatsapp-bot] turno obsoleto: se descarta sin guardar ni enviar conversation_id=${conversation.id}`)
+        return twimlEmpty()
+    }
     if (shouldDerive) {
         // El JSON con "resumen" es opcional: si no viene (uso histórico del marcador —
         // quejas, decisiones que el bot no puede tomar, etc.) se sigue usando body.
@@ -3100,7 +3329,12 @@ ${NOTA_PEDIR_PERSONAS}` : '')
 
         assistantText = assistantText.replace(DERIVAR_MARKER_REGEX, '').trim()
 
-        await marcarConversacionHumana()
+        // Confirmación del cambio a 'human' (comprobación + UPDATE condicionado): si el turno dejó de ser vigente no se notifica.
+        if ((await marcarConversacionHumana()) === 'obsoleto') {
+            console.warn(`[whatsapp-bot] turno obsoleto: ##DERIVAR## descartado sin notificar conversation_id=${conversation.id}`)
+            return twimlEmpty()
+        }
+        derivacionNotificadaEnTurno = true
 
         const displayName = profileName || phone
 
@@ -3121,11 +3355,11 @@ ${NOTA_PEDIR_PERSONAS}` : '')
                 }),
             }).then(resp => {
                 if (resp.ok) {
-                    console.log(`[whatsapp-bot] Email de derivación enviado a Resend OK — phone=${phone} conversation_id=${conversation.id}`)
+                    console.log(`[whatsapp-bot] Email de derivación enviado a Resend OK conversation_id=${conversation.id}`)
                 } else {
                     console.error(`[whatsapp-bot] Resend respondió con error al enviar email de derivación: ${resp.status}`)
                 }
-            }).catch(e => console.error('Resend error:', e))
+            }).catch(e => console.error(`Resend error: ${errorSeguro(e)}`))
         }
 
         // Notificar a Karina por WhatsApp (fire-and-forget) usando la plantilla aprobada
@@ -3164,14 +3398,14 @@ ${NOTA_PEDIR_PERSONAS}` : '')
                     body: twilioBody.toString(),
                 }).then(resp => {
                     if (resp.ok) {
-                        console.log(`[whatsapp-bot] Notificación de derivación a Karina enviada por WhatsApp OK — phone=${phone} conversation_id=${conversation.id}`)
+                        console.log(`[whatsapp-bot] Notificación de derivación a Karina enviada por WhatsApp OK conversation_id=${conversation.id}`)
                     } else {
                         console.error(`[whatsapp-bot] Twilio respondió con error al notificar a Karina (DERIVAR): ${resp.status}`)
                     }
-                }).catch(e => console.error('[whatsapp-bot] Error notificando a Karina (DERIVAR):', e))
+                }).catch(e => console.error(`[whatsapp-bot] Error notificando a Karina (DERIVAR): ${errorSeguro(e)}`))
             }
         } catch (e) {
-            console.error('[whatsapp-bot] Exception notificando a Karina (DERIVAR):', e)
+            console.error(`[whatsapp-bot] Exception notificando a Karina (DERIVAR): ${errorSeguro(e)}`)
         }
     }
 
@@ -3210,21 +3444,15 @@ ${NOTA_PEDIR_PERSONAS}` : '')
     const rawMarkerMatch = assistantText.match(/##[A-ZÁÉÍÓÚÑ_]+##/)
 
     const applyGuard12bFallback = async (rawMarker: string, originalText: string) => {
-        console.error(`[whatsapp-bot] Marcador interno sin procesar detectado antes de enviar (${rawMarker}), se reemplaza por fallback seguro. Texto original: ${originalText}`)
+        console.error(`[whatsapp-bot] Marcador interno sin procesar detectado antes de enviar (${marcadorSeguro(rawMarker)}), se reemplaza por fallback seguro. largo_texto_original=${originalText.length}`)
         assistantText = 'Dame un momento para confirmarte esa información 🙂 Ya te contacto directamente.'
 
         enviarAlertaTecnicaAJose('Fallo: marcador crudo sin procesar llegó al guard 12b', `marcador sin procesar: ${rawMarker}`, phone, conversation.id)
 
-        await marcarConversacionHumana()
+        if ((await marcarConversacionHumana()) === 'obsoleto') return
 
         if (!shouldDerive) {
-            await notificarDerivacionAKarina(
-                profileName || phone,
-                phone,
-                conversation.id,
-                `Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`,
-                true
-            )
+            await notificarKarina(`Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`, true)
         }
     }
 
@@ -3299,11 +3527,11 @@ ${NOTA_PEDIR_PERSONAS}` : '')
                 }
             }
         } else if (markerName === 'DERIVAR' || markerName === 'RESERVA_LISTA') {
-            console.log(`[whatsapp-bot] Guard 12b: marcador crudo tipo=${markerName} no se reprocesa (requiere intervención humana por diseño)`)
+            console.log(`[whatsapp-bot] Guard 12b: marcador crudo tipo=${marcadorSeguro(markerName)} no se reprocesa (requiere intervención humana por diseño)`)
         }
 
         if (!reprocessed) {
-            console.error(`[whatsapp-bot] Guard 12b: marcador crudo no procesable, aplicando fallback (marcador=${rawMarkerMatch[0]})`)
+            console.error(`[whatsapp-bot] Guard 12b: marcador crudo no procesable, aplicando fallback (marcador=${marcadorSeguro(rawMarkerMatch[0])})`)
             await applyGuard12bFallback(rawMarkerMatch[0], originalRawText)
         }
     }
@@ -3328,40 +3556,33 @@ ${NOTA_PEDIR_PERSONAS}` : '')
     // siempre (status 'human', correo y WhatsApp a Karina) y se CONSERVA el texto del bot.
     // No corre si el turno ya derivó: ##DERIVAR## (shouldDerive), derivaciones propias del turno
     // y textos fijos de derivación (humanSetByThisTurn) ya dejaron la conversación en 'human'.
-    if (!shouldDerive && !humanSetByThisTurn && detectaPromesaDeEquipo(assistantText)) {
-        console.log(`[whatsapp-bot] Guardián de promesa de equipo sin ##DERIVAR## activado — phone=${phone} conversation_id=${conversation.id} texto="${assistantText.slice(0, 300).replace(/\s+/g, ' ')}"`)
+    if (!shouldDerive && !derivacionYaGestionada() && detectaPromesaDeEquipo(assistantText)) {
+        console.log(`[whatsapp-bot] Guardián de promesa de equipo sin ##DERIVAR## activado conversation_id=${conversation.id}`)
         await derivarAHumanoDeterministico('PROMESA_EQUIPO', 'promesa_equipo_sin_derivar')
     }
 
-    // ── 12d. Relectura del estado justo antes de guardar y enviar ──────────
-    // Claude y las segundas llamadas tardan segundos: si durante el turno otra invocación u
-    // operador pasó la conversación a 'human' / 'closed', la respuesta del bot ya no corresponde.
-    // Si el cambio lo hizo este mismo turno (derivación propia) la respuesta sí se envía.
-    const statusBeforeSend = await leerEstadoConversacion()
-    if (statusBeforeSend === 'closed' || (statusBeforeSend === 'human' && !humanSetByThisTurn)) {
-        console.log(`[whatsapp-bot] Conversación pasó a '${statusBeforeSend}' durante el turno: se descarta la respuesta del bot, no se guarda ni se envía — phone=${phone} conversation_id=${conversation.id} respuesta_descartada="${assistantText.slice(0, 500).replace(/\s+/g, ' ')}"`)
-        return twimlEmpty()
+    // ── 12c-ter. Validación final del texto que se enviará (Lote 6.1) ────────────────
+    // Última comprobación de integridad sobre lo que realmente verá el huésped (incluye respuestas de segunda llamada,
+    // plantillas y restos de procesar marcadores, p. ej. «¿##DERIVAR##» que deja «¿»). Aquí NO hay reintento: el turno ya pudo
+    // ejecutar efectos (fotos, reserva, notificaciones). Se usa el mensaje localizado y la derivación existente, una sola vez:
+    // si el turno ya derivó (##DERIVAR## o derivación propia) no se vuelve a notificar a Karina.
+    {
+        const final = validarRespuesta(assistantText, { etapa: 'final', textosHuesped, stopReason: null })
+        if (!final.ok) {
+            logRespuestaInvalida('final', final.codigos)
+            assistantText = textoRespaldo(detectarIdiomaHuesped(body))
+            if (!shouldDerive && !derivacionYaGestionada()) {
+                await derivarAHumanoDeterministico('RESPUESTA_INVALIDA', `final_${final.codigos.join('+')}`)
+            }
+            mediaAlreadySent = false // las fotos (si salieron) no se reenvían: solo se envía el texto de respaldo
+            enviarAlertaTecnicaAJose('Fallo: respuesta final inválida', final.codigos.join('+'), phone, conversation.id)
+        }
     }
 
-    // ── 13. Guardar respuesta del asistente ───────────────────────────────
-    await supabase.from('core_chat_messages').insert({
-        conversation_id: conversation.id,
-        role: 'assistant',
-        content: assistantText,
-    })
-
-    // ── 14. Actualizar last_message_at ────────────────────────────────────
-    await supabase
-        .from('core_chat_conversations')
-        .update({ last_message_at: new Date().toISOString() })
-        .eq('id', conversation.id)
-
-    // ── 14b. Chequeo de carrera residual (lock pesimista, 4b) ─────────────
-    // Mientras construíamos este turno, pudo haber llegado otro mensaje del
-    // huésped que no alcanzamos a incluir. No reprocesamos todo el flujo en
-    // esta misma invocación (Twilio espera respuesta en ~15s) — solo dejamos
-    // la advertencia trazable; ese mensaje ya está guardado (paso 4 lo
-    // garantiza) y lo recogerá la siguiente invocación que adquiera el lock.
+    // ── 12d. Chequeo de carrera residual (lock pesimista, 4b) — solo lectura, antes de los efectos finales ──
+    // Mientras construíamos este turno, pudo haber llegado otro mensaje del huésped que no alcanzamos a incluir. No reprocesamos
+    // todo el flujo en esta misma invocación (Twilio espera respuesta en ~15s): solo queda la advertencia trazable; ese mensaje
+    // ya está guardado (paso 4 lo garantiza) y lo recogerá la siguiente invocación que adquiera el lock.
     const { data: lateUserMessages } = await supabase
         .from('core_chat_messages')
         .select('id, content, created_at')
@@ -3370,41 +3591,26 @@ ${NOTA_PEDIR_PERSONAS}` : '')
         .gt('created_at', promptBuildStartedAt)
 
     if (lateUserMessages && lateUserMessages.length > 0) {
-        console.warn(`[whatsapp-bot] Carrera residual: ${lateUserMessages.length} mensaje(s) nuevo(s) del huésped llegaron mientras se armaba este turno y quedan para la siguiente invocación — conversation_id=${conversation.id} mensajes=${JSON.stringify(lateUserMessages.map(m => ({ id: m.id, content: m.content })))}`)
+        console.warn(`[whatsapp-bot] Carrera residual: ${lateUserMessages.length} mensaje(s) nuevo(s) del huésped llegaron mientras se armaba este turno y quedan para la siguiente invocación — conversation_id=${conversation.id} ids_mensajes=${lateUserMessages.map(m => m.id).join(',')}`)
     }
 
-    // ── 15. Enviar respuesta vía Twilio REST API ───────────────────────────
-    // Si ##ENVIAR_FOTOS## ya envió el mensaje con las fotos (paso 9c), no reenviar
-    // el mismo texto en un segundo mensaje separado.
-    if (!mediaAlreadySent) {
-        const accountSid = Deno.env.get('TWILIO_ACCOUNT_SID') ?? ''
-        const fromNumber = Deno.env.get('TWILIO_WHATSAPP_FROM') ?? ''
-        const twilioUrl  = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`
-
-        const twilioBody = new URLSearchParams({
-            From: fromNumber,
-            To:   fromRaw,
-            Body: assistantText,
-        })
-
-        const twilioSend = await fetch(twilioUrl, {
-            method: 'POST',
-            headers: {
-                'Authorization': 'Basic ' + btoa(`${accountSid}:${twilioAuthToken}`),
-                'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: twilioBody.toString(),
-        })
-
-        // TEMPORAL DIAGNÓSTICO — REMOVER
-        console.log('[BOT-FLOW] Respuesta enviada a Twilio, status:', twilioSend.status)
-        envioAceptadoPorProveedor = twilioSend.ok // evidencia del envío: Twilio aceptó el mensaje (no es entrega ni lectura)
-
-        if (!twilioSend.ok) {
-            const errText = await twilioSend.text()
-            console.error('Twilio send error:', twilioSend.status, errText)
-        }
+    // ── 13–15. Guardar y enviar (Lote 6.2b) ───────────────────────────────
+    // Claude y las segundas llamadas tardan segundos: antes de guardar se comprueba que el turno siga vigente (propiedad y vencimiento
+    // del lock, y que ningún operador haya tomado o cerrado la conversación; la derivación propia de este turno sí se permite) y
+    // se repite la comprobación inmediatamente antes del fetch a Twilio. Si ##ENVIAR_FOTOS## ya envió el mensaje con las fotos,
+    // solo se guarda el texto (no se reenvía).
+    const entrega = await guardarYEnviarAlHuesped(assistantText, 'antes_de_enviar', 'Twilio send error', mediaAlreadySent)
+    if (entrega.obsoleto) {
+        console.log(`[whatsapp-bot] turno obsoleto antes de enviar: se descarta la respuesta, no se guarda ni se envía conversation_id=${conversation.id} chars_descartados=${assistantText.length}`)
+        return twimlEmpty()
     }
+    envioAceptadoPorProveedor = entrega.aceptado // evidencia del envío: Twilio aceptó el mensaje (no es entrega ni lectura)
+
+    // ── 14. Actualizar last_message_at (dato informativo; no es un efecto hacia el huésped) ──
+    await supabase
+        .from('core_chat_conversations')
+        .update({ last_message_at: new Date().toISOString() })
+        .eq('id', conversation.id)
 
     return twimlEmpty()
 
@@ -3413,13 +3619,22 @@ ${NOTA_PEDIR_PERSONAS}` : '')
         // Corre pase lo que pase dentro del try (incluidos returns tempranos
         // y excepciones no capturadas) para que la conversación nunca quede
         // trabada más allá del timeout de seguridad de 30s.
-        const { error: releaseLockErr } = await supabase
-            .from('core_chat_conversations')
-            .update({ processing_lock_until: null })
-            .eq('id', conversation.id)
-
-        if (releaseLockErr) {
-            console.error(`[whatsapp-bot] Error liberando lock de conversación (se autolibera por timeout en ${CONVERSATION_LOCK_SECONDS}s): ${releaseLockErr.message} conversation_id=${conversation.id}`)
+        // Lote 6.2: solo libera SU lock. Si expiró y otra invocación ya tomó uno nuevo, liberarlo a ciegas dejaría la conversación
+        // abierta a un tercer turno paralelo.
+        console.log(`[whatsapp-bot] turno_resumen elapsed_ms=${presupuesto.transcurridoMs()} llamadas_claude=${presupuesto.llamadas().length} detalle=${presupuesto.llamadas().map(l => `${l.etiqueta}:${l.ms}ms:${l.resultado}`).join('|') || 'ninguna'} obsoleto=${turnoObsoletoDetectado} conversation_id=${conversation.id}`)
+        // Lote 6.2b: solo se libera con el token verificado y de forma condicionada (comparar-y-liberar atómico en la fila). Sin token
+        // (propiedad no verificable) NO se libera nunca: el lock se autolibera al vencer.
+        if (lockToken !== null) {
+            const { error: releaseLockErr } = await supabase
+                .from('core_chat_conversations')
+                .update({ processing_lock_until: null })
+                .eq('id', conversation.id)
+                .eq('processing_lock_until', lockToken)
+            if (releaseLockErr) {
+                console.error(`[whatsapp-bot] Error liberando lock de conversación (se autolibera por timeout en ${CONVERSATION_LOCK_SECONDS}s): ${errorSeguro(releaseLockErr)} conversation_id=${conversation.id}`)
+            }
+        } else {
+            console.warn(`[whatsapp-bot] lock_sin_liberar: propiedad no verificable, se deja que expire (${CONVERSATION_LOCK_SECONDS}s) conversation_id=${conversation.id}`)
         }
 
         // ── 15b. Registro interno de consultas comerciales (Lote 4): mejor esfuerzo, nunca afecta la respuesta ──

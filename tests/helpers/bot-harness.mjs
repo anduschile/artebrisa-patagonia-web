@@ -43,18 +43,23 @@ class FakeDb {
         this.hooks = {}
         this.statusReads = 0
         this.fail = {}          // tabla → true: las lecturas de esa tabla devuelven error (simula caída de la base)
+        this.unitPhotos = []    // Lote 6.2: tabla unit_photos (fotos de unidades)
+        this.lockSeq = 0
         this.searchRpc = []     // llamadas a core_search_log_register (Lote 4): { name, args }
     }
     ts() { return new Date(Date.now() + (this.seq++)).toISOString() }
     table(t) {
-        return { core_chat_conversations: this.conversations, core_chat_messages: this.messages, core_units: this.units, core_reservations: this.reservations, core_unit_daily_rates: this.rates }[t] ?? []
+        return { core_chat_conversations: this.conversations, core_chat_messages: this.messages, core_units: this.units, core_reservations: this.reservations, core_unit_daily_rates: this.rates, unit_photos: this.unitPhotos }[t] ?? []
     }
     exec(q) {
         const rows = this.table(q.table)
         const match = r => q.filters.every(([op, c, v]) => {
             const x = r[c]
-            return op === 'eq' ? x === v : op === 'in' ? v.includes(x) : op === 'gt' ? x > v : op === 'lt' ? x < v : op === 'gte' ? x >= v : op === 'lte' ? x <= v : true
+            return op === 'eq' ? x === v : op === 'neq' ? x !== v : op === 'in' ? v.includes(x) : op === 'gt' ? x > v : op === 'lt' ? x < v : op === 'gte' ? x >= v : op === 'lte' ? x <= v : true
         })
+        // Lote 6.2b: hooks de inyección de fallas (devuelven { error } para simular un error del proveedor / de la base)
+        const inj = this.hooks.onQuery?.(q)
+        if (inj) return inj
         if (q.action === 'insert') {
             const row = { id: `${q.table}-${++this.seq}`, created_at: this.ts(), ...q.payload }
             rows.push(row)
@@ -64,6 +69,10 @@ class FakeDb {
         const hit = rows.filter(match)
         if (q.action === 'update') {
             hit.forEach(r => Object.assign(r, q.payload))
+            return { data: q.returning ? hit.map(r => ({ ...r })) : null, error: null }
+        }
+        if (q.action === 'delete') {
+            for (const r of hit) rows.splice(rows.indexOf(r), 1)
             return { data: null, error: null }
         }
         if (q.table === 'core_chat_conversations' && q.cols && q.cols.includes('status')) {
@@ -86,7 +95,8 @@ class FakeDb {
                 const q = { table, action: 'select', filters: [], payload: null }
                 const run = () => Promise.resolve(db.exec(q))
                 const b = {
-                    select(cols, opts) { q.cols = cols; q.countExact = opts?.count === 'exact'; return b },
+                    select(cols, opts) { q.cols = cols; q.countExact = opts?.count === 'exact'; if (q.action === 'update') q.returning = true; return b },
+                    delete() { q.action = 'delete'; return b },
                     insert(p) { q.action = 'insert'; q.payload = p; return b },
                     update(p) { q.action = 'update'; q.payload = p; return b },
                     order(c, o) { q.order = [c, o?.ascending !== false]; return b },
@@ -95,7 +105,7 @@ class FakeDb {
                     single() { q.single = true; return run() },
                     then(res, rej) { return run().then(res, rej) },
                 }
-                for (const op of ['eq', 'in', 'gt', 'lt', 'gte', 'lte']) b[op] = (c, v) => { q.filters.push([op, c, v]); return b }
+                for (const op of ['eq', 'neq', 'in', 'gt', 'lt', 'gte', 'lte']) b[op] = (c, v) => { q.filters.push([op, c, v]); return b }
                 return b
             },
             async rpc(name, args) {
@@ -105,10 +115,14 @@ class FakeDb {
                     return { data: 'inserted', error: null }
                 }
                 if (name === 'acquire_chat_conversation_lock') {
-                    db.conversations[0].processing_lock_until = 'locked'
+                    if (db.hooks.rpcError) return { data: null, error: db.hooks.rpcError }
+                    // Lote 6.2: hooks.lockResult() === false simula el lock ocupado por otra invocación; cada adquisición deja un valor único
+                    if (db.hooks.lockResult && db.hooks.lockResult() === false) return { data: false, error: null }
+                    db.conversations[0].processing_lock_until = `lock-${++db.lockSeq}`
                     db.hooks.onLock?.()
                     return { data: true, error: null }
                 }
+                if (name === 'find_or_create_guest') return { data: 'guest-1', error: null }
                 return { data: null, error: null }
             },
         }
@@ -122,7 +136,7 @@ export async function loadBot(envOverrides = {}) {
     const db = new FakeDb()
     const claude = { queue: [], calls: [] }
     const sent = { twilio: [], resend: [], other: [] }
-    const ctl = { twilioStatus: 201 } // estado HTTP con que responde el Twilio simulado
+    const ctl = { twilioStatus: 201, twilioBody: '{}' } // estado HTTP con que responde el Twilio simulado
 
     const env = {
         SKIP_TWILIO_SIGNATURE: 'true',
@@ -149,9 +163,16 @@ export async function loadBot(envOverrides = {}) {
             if (r.throw) throw r.throw
             return new Response(r.body ? JSON.stringify(r.body) : (r.text ?? ''), { status: r.status })
         }
-        if (u.includes('api.twilio.com')) { sent.twilio.push({ url: u, params: new URLSearchParams(init.body) }); return new Response('{}', { status: ctl.twilioStatus }) }
-        if (u.includes('api.resend.com')) { sent.resend.push(JSON.parse(init.body)); return new Response('{}', { status: 200 }) }
+        if (u.includes('api.twilio.com')) {
+            if (ctl.twilioThrow) throw ctl.twilioThrow
+            sent.twilio.push({ url: u, params: new URLSearchParams(init.body) })
+            ctl.onTwilio?.(sent.twilio.length) // Lote 6.2b: permite simular pérdida de lock / cambio de estado en un punto exacto
+            return new Response(ctl.twilioBody, { status: ctl.twilioStatus })
+        }
+        if (u.includes('api.resend.com')) { if (ctl.resendThrow) throw ctl.resendThrow; sent.resend.push(JSON.parse(init.body)); return new Response('{}', { status: 200 }) }
         sent.other.push(u)
+        ctl.onOther?.(u)
+        if (u.includes('/functions/v1/create-payment')) return new Response(JSON.stringify({ url: 'https://pago.test/abc', token: 'tok-1', buy_order: 'bo-1' }), { status: 200 })
         return new Response('{}', { status: 200 })
     }
 
@@ -161,11 +182,11 @@ export async function loadBot(envOverrides = {}) {
     const origLog = console.log, origErr = console.error, origWarn = console.warn
     const cap = (...a) => logs.push(a.map(String).join(' '))
 
-    async function send(body, { from = 'whatsapp:+56911111111', sid = `SM${Math.random().toString(36).slice(2)}` } = {}) {
+    async function send(body, { from = 'whatsapp:+56911111111', sid = `SM${Math.random().toString(36).slice(2)}`, headers = {} } = {}) {
         console.log = cap; console.error = cap; console.warn = cap
         try {
             const form = new URLSearchParams({ Body: body, From: from, MessageSid: sid, ProfileName: 'Huésped Prueba' })
-            const res = await handler(new Request('http://local/functions/v1/whatsapp-bot', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded' } }))
+            const res = await handler(new Request('http://local/functions/v1/whatsapp-bot', { method: 'POST', body: form.toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers } }))
             return { res, xml: await res.text() }
         } finally { console.log = origLog; console.error = origErr; console.warn = origWarn }
     }
