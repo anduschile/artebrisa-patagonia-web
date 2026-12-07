@@ -43,16 +43,18 @@ function enteroPequeno(v: unknown, min: number): number | null {
 }
 
 /**
- * 'ok' = total confiable; 'falta' = el modelo no informó ninguna cantidad (se pregunta); 'inconsistente' = hay cantidades pero son
- * inválidas (negativas, fraccionarias, no numéricas), contradictorias (adultos + niños ≠ personas) o imposibles (niños sin adulto): se pide
- * SÓLO la aclaración del total, nunca se adivina ni se corrige en silencio.
+ * 'ok' = total confiable (total explícito o desglose COMPLETO de adultos y niños); 'falta' = el modelo no informó ninguna cantidad (se
+ * pregunta); 'parcial' = sólo informó adultos o sólo niños, sin total explícito: el dato omitido NO se supone cero (el total es
+ * desconocido y se pregunta); 'inconsistente' = hay cantidades pero son inválidas (negativas, fraccionarias, no numéricas), contradictorias
+ * (adultos + niños ≠ personas, más adultos que el total) o imposibles (niños sin adulto): se pide SÓLO la aclaración del total, nunca se
+ * adivina ni se corrige en silencio.
  */
-export type Personas = { total: number | null; estado: 'ok' | 'falta' | 'inconsistente' }
+export type Personas = { total: number | null; estado: 'ok' | 'falta' | 'parcial' | 'inconsistente' }
 
 /**
  * Total de personas que ocupan plaza. El modelo puede informar `personas` (total) y/o `adultos` + `ninos` (niños que ocupan plaza, es decir
- * mayores de 2 años según la instrucción 6b). Si informa el desglose, el total lo calcula el servidor (adultos + niños) y un `personas`
- * que no coincida se considera inconsistente.
+ * mayores de 2 años según la instrucción 6b). Si informa el desglose COMPLETO, el total lo calcula el servidor (adultos + niños) y un
+ * `personas` que no coincida se considera inconsistente. Un desglose PARCIAL sin total explícito deja el total desconocido ('parcial').
  */
 export function totalPersonas(d: { personas?: unknown; adultos?: unknown; ninos?: unknown }): Personas {
     const definido = (v: unknown) => v !== undefined && v !== null
@@ -63,11 +65,23 @@ export function totalPersonas(d: { personas?: unknown; adultos?: unknown; ninos?
     const ninos = enteroPequeno(d.ninos, 0)
     const malo = (hayPersonas && personas === null) || (hayAdultos && adultos === null) || (hayNinos && ninos === null)
     if (malo) return { total: null, estado: 'inconsistente' }
-    if (hayAdultos || hayNinos) {
-        const a = adultos ?? 0, n = ninos ?? 0, suma = a + n
+    if (hayAdultos && hayNinos) {
+        // desglose COMPLETO: el total lo calcula el servidor
+        const a = adultos as number, n = ninos as number, suma = a + n
         if (suma < 1 || suma > 99 || a < 1) return { total: null, estado: 'inconsistente' } // sin adultos no hay quien reserve
         if (personas !== null && personas !== suma) return { total: null, estado: 'inconsistente' }
         return { total: suma, estado: 'ok' }
+    }
+    if (hayAdultos || hayNinos) {
+        // desglose PARCIAL: el campo omitido no es cero, es desconocido
+        if (personas !== null) {
+            // con total explícito sólo se comprueba la coherencia de lo informado; el total es el explícito
+            if (hayAdultos && ((adultos as number) < 1 || (adultos as number) > personas)) return { total: null, estado: 'inconsistente' }
+            if (hayNinos && (ninos as number) >= personas) return { total: null, estado: 'inconsistente' } // no quedaría ningún adulto
+            return { total: personas, estado: 'ok' }
+        }
+        if (hayAdultos && (adultos as number) < 1) return { total: null, estado: 'inconsistente' }
+        return { total: null, estado: 'parcial' }
     }
     return { total: personas, estado: 'ok' }
 }
@@ -82,6 +96,16 @@ export type UnidadTxt = { name: string; unit_type?: string; capacity_total?: num
 const CLP = (n: number) => '$' + String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, '.')
 const nochesTxt = (n: number, i: Idioma) => `${n} ${{ es: ['noche', 'noches'], en: ['night', 'nights'], de: ['Nacht', 'Nächte'], pt: ['noite', 'noites'] }[i][n === 1 ? 0 : 1]}`
 const nochesEntre = (a: string, b: string) => Math.round((Date.UTC(+b.slice(0, 4), +b.slice(5, 7) - 1, +b.slice(8, 10)) - Date.UTC(+a.slice(0, 4), +a.slice(5, 7) - 1, +a.slice(8, 10))) / 86400000)
+
+/** « (hasta N personas)» sólo si la capacidad es un entero válido. */
+const capacidadTxt = (u: UnidadTxt, i: Idioma) => Number.isInteger(u.capacity_total) && (u.capacity_total as number) > 0
+    ? ` (${{ es: 'hasta', en: 'up to', de: 'bis zu', pt: 'até' }[i]} ${u.capacity_total} ${{ es: 'personas', en: 'guests', de: 'Personen', pt: 'pessoas' }[i]})`
+    : ''
+/** Promedio por noche DERIVADO del total verificado (nunca informado por el modelo). Con una sola noche coincide con el total y se omite. */
+export const promedioNoche = (total: number, noches: number) => noches > 0 ? Math.round(total / noches) : total
+const promedioTxt = (total: number, n: number, i: Idioma) => n > 1
+    ? ({ es: `, un promedio de ${CLP(promedioNoche(total, n))} por noche`, en: `, an average of ${CLP(promedioNoche(total, n))} CLP per night`, de: `, durchschnittlich ${CLP(promedioNoche(total, n))} CLP pro Nacht`, pt: `, em média ${CLP(promedioNoche(total, n))} CLP por noite` }[i])
+    : ''
 
 export const T = {
     pedirFechas: (i: Idioma) => ({
@@ -161,11 +185,23 @@ export const T = {
             de: 'Für die Buchung benötige ich Ihren vollständigen Namen 😊',
             pt: 'Para reservar preciso do seu nome completo 😊',
         }[i] : T.pedirPersonas(i)
+        const cap = capacidadTxt(u, i), prom = promedioTxt(total, n, i)
         return {
-            es: `${u.name} está disponible ${r} (${nochesTxt(n, i)}). El valor total es ${CLP(total)} (impuestos incluidos). ${cierre}`,
-            en: `${u.name} is available ${r} (${nochesTxt(n, i)}). The total price is ${CLP(total)} CLP (taxes included). ${cierre}`,
-            de: `${u.name} ist ${r} verfügbar (${nochesTxt(n, i)}). Der Gesamtpreis beträgt ${CLP(total)} CLP (inklusive Steuern). ${cierre}`,
-            pt: `${u.name} está disponível ${r} (${nochesTxt(n, i)}). O valor total é ${CLP(total)} CLP (impostos incluídos). ${cierre}`,
+            es: `${u.name}${cap} está disponible ${r} (${nochesTxt(n, i)}). El valor total es ${CLP(total)} (impuestos incluidos)${prom}. ${cierre}`,
+            en: `${u.name}${cap} is available ${r} (${nochesTxt(n, i)}). The total price is ${CLP(total)} CLP (taxes included)${prom}. ${cierre}`,
+            de: `${u.name}${cap} ist ${r} verfügbar (${nochesTxt(n, i)}). Der Gesamtpreis beträgt ${CLP(total)} CLP (inklusive Steuern)${prom}. ${cierre}`,
+            pt: `${u.name}${cap} está disponível ${r} (${nochesTxt(n, i)}). O valor total é ${CLP(total)} CLP (impostos incluídos)${prom}. ${cierre}`,
+        }[i]
+    },
+
+    /** Unidad libre y grupo conocido (la capacidad ya se comprobó): disponibilidad verificada, sin precio calculado; se ofrece cotizar. */
+    libreConGrupo: (i: Idioma, u: UnidadTxt, ci: string, co: string, personas: number) => {
+        const n = nochesEntre(ci, co), r = rangoLoc(ci, co, i), cap = capacidadTxt(u, i)
+        return {
+            es: `${u.name}${cap} está disponible ${r} (${nochesTxt(n, i)}) para ${personas} ${personas === 1 ? 'persona' : 'personas'}. ¿Quieres que te cotice el valor total de la estadía? 😊`,
+            en: `${u.name}${cap} is available ${r} (${nochesTxt(n, i)}) for ${personas} ${personas === 1 ? 'guest' : 'guests'}. Would you like me to quote the total price of the stay? 😊`,
+            de: `${u.name}${cap} ist ${r} verfügbar (${nochesTxt(n, i)}) für ${personas} ${personas === 1 ? 'Person' : 'Personen'}. Soll ich Ihnen den Gesamtpreis des Aufenthalts nennen? 😊`,
+            pt: `${u.name}${cap} está disponível ${r} (${nochesTxt(n, i)}) para ${personas} ${personas === 1 ? 'pessoa' : 'pessoas'}. Quer que eu cote o valor total da estadia? 😊`,
         }[i]
     },
 
@@ -201,14 +237,21 @@ export const T = {
         }[i]
     },
 
-    listado: (i: Idioma, ci: string, co: string, libres: Array<{ unit: UnidadTxt; total: number }>, sinGrupo = false) => {
-        const r = rangoLoc(ci, co, i)
-        const lineas = libres.map(l => `- ${l.unit.name}${l.unit.capacity_total ? ` (${{ es: 'hasta', en: 'up to', de: 'bis zu', pt: 'até' }[i]} ${l.unit.capacity_total} ${{ es: 'personas', en: 'guests', de: 'Personen', pt: 'pessoas' }[i]})` : ''}: ${CLP(l.total)} CLP ${{ es: 'en total', en: 'total', de: 'insgesamt', pt: 'no total' }[i]}`).join('\n')
+    listado: (i: Idioma, ci: string, co: string, libres: Array<{ unit: UnidadTxt; total: number }>, sinGrupo = false, sinPrecio: UnidadTxt[] = []) => {
+        const r = rangoLoc(ci, co, i), n = nochesEntre(ci, co)
+        // Cada línea sale de UNA sola unidad verificada: nombre, capacidad, total y promedio por noche derivados de ese mismo total.
+        const lineas = libres.map(l => `- ${l.unit.name}${capacidadTxt(l.unit, i)}: ${CLP(l.total)} CLP ${{ es: 'en total', en: 'total', de: 'insgesamt', pt: 'no total' }[i]}${promedioTxt(l.total, n, i)}`).join('\n')
+        const sinPrecioTxt = sinPrecio.length === 0 ? '' : '\n\n' + {
+            es: `También tenemos libre ${sinPrecio.map(u => u.name).join(', ')}, pero no pude calcular su valor en este momento; el equipo de Arte Brisa te lo confirmará directamente.`,
+            en: `${sinPrecio.map(u => u.name).join(', ')} ${sinPrecio.length === 1 ? 'is' : 'are'} also free, but I couldn't calculate the price right now; the Arte Brisa team will confirm it to you directly.`,
+            de: `Frei ist außerdem: ${sinPrecio.map(u => u.name).join(', ')}; den Preis konnte ich im Moment nicht berechnen, das Arte-Brisa-Team bestätigt ihn Ihnen persönlich.`,
+            pt: `Também temos livre: ${sinPrecio.map(u => u.name).join(', ')}, mas não consegui calcular o valor neste momento; a equipe da Arte Brisa vai confirmá-lo diretamente.`,
+        }[i]
         // `r` ya trae su preposición («del 6 al 8…», «from … to …», «vom … bis …», «de … a …»): sin «Para/For/Für» delante.
         const R = r.charAt(0).toUpperCase() + r.slice(1)
-        const intro = { es: `${R} tenemos disponible:`, en: `${R} we have available:`, de: `${R} haben wir verfügbar:`, pt: `${R} temos disponível:` }[i]
+        const intro = { es: `${R} (${nochesTxt(n, i)}) tenemos disponible:`, en: `${R} (${nochesTxt(n, i)}) we have available:`, de: `${R} (${nochesTxt(n, i)}) haben wir verfügbar:`, pt: `${R} (${nochesTxt(n, i)}) temos disponível:` }[i]
         const cierre = sinGrupo ? T.pedirPersonas(i) : { es: '¿Cuál te acomoda más?', en: 'Which one suits you best?', de: 'Welche gefällt Ihnen am besten?', pt: 'Qual lhe agrada mais?' }[i]
-        return `${intro}\n${lineas}\n\n${cierre}`
+        return `${intro}\n${lineas}${sinPrecioTxt}\n\n${cierre}`
     },
 }
 

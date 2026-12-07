@@ -25,27 +25,29 @@ test('1 Margarita: bloqueo que termina el día de llegada no impide la estadía 
     const bot = await loadBot()
     bot.db.units[2].name = 'Tiny House Margarita'
     reserva(bot, 'u3', ymdFromToday(29), IN, 'blocked') // bloqueo del día anterior a la llegada
-    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'TINY1', personas: 2 })), claudeOk(`Sí, la Tiny House Margarita está disponible del ${dia(IN)} al ${dia(OUT)}.`))
+    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'TINY1', personas: 2 })))
     await bot.send('Quiero la Tiny House Margarita, somos 2')
     const msg = bot.guestMessages()[0]
-    assert.match(msg, /Margarita está disponible/)
+    // Lote 6.4C: el resultado lo redacta el servidor (una sola llamada al modelo, la del marcador)
+    assert.match(msg, /Tiny House Margarita \(hasta 2 personas\) está disponible/)
     assert.doesNotMatch(msg, /ocupad|no está disponible/i)
-    assert.equal(bot.claude.calls.length, 2)
-    assert.match(bot.claude.calls[1].body.system, /TINY1 SÍ está disponible/)
+    assert.equal(bot.claude.calls.length, 1)
     bot.restore()
 })
 
-test('1b Margarita: el modelo dice «ocupada hasta el día de llegada» pero el servidor la verificó libre → se rechaza y se usa la plantilla verificada', async () => {
+test('1b Margarita: la cotización la redacta el servidor con el resultado verificado (libre) y el total real; el modelo no interviene', async () => {
     const bot = await loadBot()
     bot.db.units[2].name = 'Tiny House Margarita'
     reserva(bot, 'u3', ymdFromToday(29), IN, 'blocked')
+    // Lote 6.4C: antes el modelo redactaba y la auditoría rechazaba «ocupada hasta el día de llegada»; ahora no hay segunda redacción que auditar
+    // (la misma frase sin marcador sigue rechazada por la auditoría: ver la prueba 4/4b y las pruebas A del cierre 6.4B).
     bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'TINY1', personas: 2 })), claudeOk(`La Tiny House Margarita está ocupada hasta el día de llegada, el ${dia(IN)}.`))
     await bot.send('Cotiza Margarita para 2')
     const msg = bot.guestMessages()[0]
     assert.match(msg, /está disponible del/)
     assert.match(msg, new RegExp(dinero(100000).replace(/\$/g, '\\$')))
     assert.doesNotMatch(msg, /ocupad/i)
-    assert.ok(bot.logs.some(l => /texto_comercial_rechazado origen=cotizar motivos=niega_unidad_libre/.test(l)))
+    assert.equal(bot.claude.calls.length, 1)
     bot.restore()
 })
 
@@ -71,9 +73,9 @@ test('2b una inquiry vencida no bloquea y una reserva cancelada tampoco', async 
     const bot = await loadBot()
     bot.db.reservations.push({ unit_id: 'u3', check_in: IN, check_out: OUT, status: 'inquiry', created_at: new Date(Date.now() - 6 * 3600e3).toISOString(), notes: null })
     bot.db.reservations.push({ unit_id: 'u3', check_in: IN, check_out: OUT, status: 'cancelled', created_at: new Date().toISOString(), notes: null })
-    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'TINY1' })), claudeOk('La Tiny House 1 está libre para esas fechas.'))
+    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'TINY1' })))
     await bot.send('Quiero la tiny')
-    assert.match(bot.guestMessages()[0], /Tiny House 1 está libre/)
+    assert.match(bot.guestMessages()[0], /Tiny House 1 \(hasta 2 personas\) está disponible/) // Lote 6.4C: texto del servidor
     bot.restore()
 })
 
@@ -81,7 +83,7 @@ test('2b una inquiry vencida no bloquea y una reserva cancelada tampoco', async 
 
 test('3 reserva registrada entre dos consultas: la segunda consulta se verifica de nuevo y no repite «disponible»', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'TINY1' })), claudeOk('La Tiny House 1 está disponible para esas fechas.'))
+    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'TINY1' })))
     await bot.send('¿Tienen la tiny 1?')
     assert.match(bot.guestMessages()[0], /está disponible/)
 
@@ -95,8 +97,8 @@ test('3 reserva registrada entre dos consultas: la segunda consulta se verifica 
     const msg = bot.guestMessages()[1]
     assert.match(msg, /no está disponible/) // plantilla del servidor con el resultado de la nueva lectura
     assert.doesNotMatch(msg, /sigue disponible/)
-    assert.equal(bot.claude.calls.length, 4) // marcador + redacción + respuesta sin marcador + corrección (el resultado negativo no se redacta con el modelo)
-    assert.ok(bot.claude.calls[3].body.system.includes('SIN haber ejecutado la verificación del servidor'))
+    assert.equal(bot.claude.calls.length, 3) // turno 1: marcador (el resultado lo redacta el servidor); turno 2: respuesta sin marcador + corrección
+    assert.ok(bot.claude.calls[2].body.system.includes('SIN haber ejecutado la verificación del servidor'))
     bot.restore()
 })
 
@@ -107,10 +109,11 @@ test('4 el modelo afirma disponibilidad sin marcador: un reintento correctivo ex
     bot.claude.queue.push(
         claudeOk(`¡Claro! La Cabaña 2 está disponible del ${dia(IN)} al ${dia(OUT)} y cuesta $90.000.`),
         claudeOk(verificar({ unit_code: 'CAB2' })),
-        claudeOk('La Cabaña 2 está disponible para esas fechas.'),
     )
     await bot.send('¿Tienen la cabaña 2 del 14 al 16?')
-    assert.deepEqual(bot.guestMessages(), ['La Cabaña 2 está disponible para esas fechas.'])
+    // Lote 6.4C: tras la corrección, el resultado verificado lo redacta el servidor
+    assert.equal(bot.guestMessages().length, 1)
+    assert.match(bot.guestMessages()[0], /La Cabaña 2 \(hasta 4 personas\) está disponible del/)
     assert.ok(!bot.guestMessages().some(m => /90\.000/.test(m)))
     assert.equal(bot.joseAlerts().length, 0)
     bot.restore()
@@ -158,13 +161,14 @@ test('4d razonamiento interno expuesto («revisando mentalmente», bloqueos): se
 test('5 LISTAR_PRECIOS: la Cabaña 1 está ocupada; el modelo la ofrece igual → se descarta su texto y sale la lista verificada', async () => {
     const bot = await loadBot()
     reserva(bot, 'u1', IN, OUT)
+    // Lote 6.4C: el servidor redacta la lista (el modelo ya no puede ofrecer la Cabaña 1); una sola llamada
     bot.claude.queue.push(claudeOk(listar({ unit_codes: ['CAB1', 'CAB2'] })), claudeOk('Tengo la Cabaña 1 disponible por $100.000 y la Cabaña 2 por $100.000.'))
     await bot.send('¿Cabaña 1 o 2?')
     const msg = bot.guestMessages()[0]
     assert.match(msg, /Cabaña 2/)
     assert.doesNotMatch(msg, /Cabaña 1 \(/)
     assert.match(msg, /Cabaña 1 no está disponible/)
-    assert.ok(bot.logs.some(l => /texto_comercial_rechazado origen=listar_precios motivos=unidad_no_verificada/.test(l)))
+    assert.equal(bot.claude.calls.length, 1)
     bot.restore()
 })
 
@@ -184,23 +188,14 @@ test('5b VERIFICAR con la unidad pedida ocupada: el modelo ofrece otra unidad ta
 // ── 6. El modelo modifica un precio verificado ───────────────────────────────────────────────────────────────
 
 test('6 COTIZAR: el modelo cambia el importe → se reemplaza por la plantilla con el total real; un importe correcto o ausente pasa', async () => {
-    let bot = await loadBot()
+    // Lote 6.4C: el importe lo escribe SIEMPRE el servidor, con el total real y el promedio derivado de él; ya no hay segunda redacción del modelo
+    // (antes: un importe correcto o ausente del modelo «pasaba»; hoy ninguno interviene).
+    const bot = await loadBot()
     bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2', personas: 3 })), claudeOk(`La Cabaña 2 cuesta $80.000 del ${dia(IN)} al ${dia(OUT)}.`))
     await bot.send('Precio cabaña 2')
-    assert.match(bot.guestMessages()[0], /valor total es \$100\.000/)
+    assert.equal(bot.claude.calls.length, 1)
+    assert.match(bot.guestMessages()[0], /valor total es \$100\.000 \(impuestos incluidos\), un promedio de \$50\.000 por noche/)
     assert.ok(!bot.guestMessages()[0].includes('80.000'))
-    bot.restore()
-
-    bot = await loadBot()
-    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), claudeOk('El total es $100.000 (2 noches a $50.000). ¿Seguimos?'))
-    await bot.send('Precio cabaña 2')
-    assert.equal(bot.guestMessages()[0], 'El total es $100.000 (2 noches a $50.000). ¿Seguimos?')
-    bot.restore()
-
-    bot = await loadBot()
-    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), claudeOk('¡Con gusto! ¿Me das tu nombre completo para reservar?'))
-    await bot.send('Precio cabaña 2')
-    assert.equal(bot.guestMessages()[0], '¡Con gusto! ¿Me das tu nombre completo para reservar?')
     bot.restore()
 })
 
@@ -208,6 +203,7 @@ test('6b LISTAR_PRECIOS: importe inventado para una unidad → lista determinís
     const bot = await loadBot()
     bot.claude.queue.push(claudeOk(listar({ unit_codes: ['CAB1', 'CAB2'] })), claudeOk('Cabaña 1 por $70.000 y Cabaña 2 por $60.000.'))
     await bot.send('precios')
+    assert.equal(bot.claude.calls.length, 1) // Lote 6.4C: sin segunda redacción del modelo
     const msg = bot.guestMessages()[0]
     assert.ok(!/70\.000|60\.000/.test(msg))
     assert.equal((msg.match(/\$100\.000 en total/g) ?? []).length, 2)
@@ -255,15 +251,20 @@ test('8 fallo de lectura de tarifas en COTIZAR: se confirma la disponibilidad pe
     bot.restore()
 })
 
-test('8b LISTAR_PRECIOS con tarifas leídas sólo para una unidad: la otra no se cotiza con la base y se le indica al modelo que no dé precio', async () => {
+test('8b LISTAR_PRECIOS con tarifas leídas sólo para una unidad: la otra no se cotiza con la base; se nombra sin importe y se deriva', async () => {
     const bot = await loadBot()
     bot.db.hooks.onQuery = q => (q.table === 'core_unit_daily_rates' && q.filters.some(f => f[1] === 'unit_id' && f[2] === 'u2') ? errorBase : undefined)
     bot.claude.queue.push(claudeOk(listar({ unit_codes: ['CAB1', 'CAB2'] })), claudeOk('La Cabaña 1 cuesta $100.000; la Cabaña 2 te la confirmo aparte.'))
     await bot.send('precios')
-    const sys = bot.claude.calls[1].body.system
-    assert.match(sys, /- CAB1: \$100\.000 total/)
-    assert.doesNotMatch(sys, /- CAB2: \$/)
-    assert.match(sys, /No se pudo calcular el precio de: CAB2/)
+    // Lote 6.4C: texto del servidor (sin segunda llamada): la Cabaña 1 con su total y promedio; la Cabaña 2 libre pero SIN importe
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\): \$100\.000 en total \(promedio \$50\.000 por noche\)/)
+    assert.doesNotMatch(msg, /- Cabaña 2/)
+    assert.match(msg, /También tenemos libre Cabaña 2, pero no pude calcular su valor/)
+    assert.equal((msg.match(/\$\d/g) ?? []).length, 2) // sólo los dos importes de la Cabaña 1
+    assert.equal(bot.conv().status, 'human') // el texto promete que el equipo lo confirmará: hay derivación real
+    assert.equal(bot.karinaNotices().length, 1)
     bot.restore()
 })
 
@@ -295,10 +296,11 @@ test('8d una tarifa especial inválida («abc», 0, negativa) deja el total sin 
 test('9 las noches sin tarifa especial usan la tarifa base válida (especial + base)', async () => {
     const bot = await loadBot()
     bot.db.rates.push({ unit_id: 'u2', date: IN, price: 70000 }) // 1.ª noche especial; la 2.ª usa la base de 50.000
-    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), claudeOk('Total $120.000 por las 2 noches.'))
+    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })))
     await bot.send('Precio cabaña 2')
-    assert.match(bot.claude.calls[1].body.system, /es \$120\.000 total \(\$60\.000\/noche, 2 noches\)/)
-    assert.equal(bot.guestMessages()[0], 'Total $120.000 por las 2 noches.')
+    assert.equal(bot.claude.calls.length, 1)
+    // Lote 6.4C: total y promedio por noche los escribe el servidor con la misma lectura (70.000 + 50.000)
+    assert.match(bot.guestMessages()[0], /valor total es \$120\.000 \(impuestos incluidos\), un promedio de \$60\.000 por noche/)
     bot.restore()
 })
 
@@ -316,9 +318,9 @@ test('10 tarifa base inválida (null, 0, negativa, texto): sin cotización defin
     const bot = await loadBot()
     bot.db.units[1].base_price = null
     bot.db.rates.push({ unit_id: 'u2', date: IN, price: 40000 }, { unit_id: 'u2', date: ymdFromToday(31), price: 45000 })
-    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), claudeOk('El total es $85.000.'))
+    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })))
     await bot.send('Precio cabaña 2')
-    assert.equal(bot.guestMessages()[0], 'El total es $85.000.')
+    assert.match(bot.guestMessages()[0], /valor total es \$85\.000 \(impuestos incluidos\), un promedio de \$42\.500 por noche/) // Lote 6.4C: texto del servidor
     bot.restore()
 })
 
@@ -346,19 +348,20 @@ test('11 un adulto y dos niños = 3 personas: la Tiny House (2) no se ofrece; un
     bot.restore()
 
     bot = await loadBot()
-    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', adultos: 1, ninos: 2 })), claudeOk('La Cabaña 2 está disponible y cabe perfecto para los tres.'))
+    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', adultos: 1, ninos: 2 })))
     await bot.send('Somos 1 adulto y 2 niños, cabaña 2')
-    assert.match(bot.guestMessages()[0], /Cabaña 2 está disponible/)
+    assert.match(bot.guestMessages()[0], /Cabaña 2 \(hasta 4 personas\) está disponible.* para 3 personas/s) // Lote 6.4C: texto del servidor
     bot.restore()
 })
 
 test('11b LISTAR con 1 adulto + 2 niños: sólo las unidades con capacidad ≥ 3; desglose inconsistente → se vuelve a preguntar', async () => {
     let bot = await loadBot()
-    bot.claude.queue.push(claudeOk(listar({ unit_codes: ['CAB1', 'CAB2', 'TINY1'], adultos: 1, ninos: 2 })), claudeOk('Tenemos la Cabaña 1 y la Cabaña 2.'))
+    bot.claude.queue.push(claudeOk(listar({ unit_codes: ['CAB1', 'CAB2', 'TINY1'], adultos: 1, ninos: 2 })))
     await bot.send('1 adulto y 2 niños')
-    const sys = bot.claude.calls[1].body.system
-    assert.match(sys, /- CAB1: \$/); assert.match(sys, /- CAB2: \$/); assert.doesNotMatch(sys, /- TINY1: \$/)
-    assert.match(sys, /NO admiten al grupo, no las cotices ni las ofrezcas: TINY1/)
+    // Lote 6.4C: lista del servidor, sin segunda llamada: sólo las unidades con capacidad ≥ 3
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\)/); assert.match(msg, /- Cabaña 2 \(hasta 4 personas\)/); assert.doesNotMatch(msg, /Tiny House/)
     bot.restore()
 
     bot = await loadBot()
@@ -425,9 +428,9 @@ test('13 fechas inválidas, pasadas, ambiguas o fuera de rango: se piden las fec
 test('13b una fecha relativa bien resuelta por el modelo (mañana, año correcto) se verifica con normalidad; la zona horaria es la de Puerto Natales', async () => {
     const bot = await loadBot()
     const manana = ymdFromToday(1)
-    bot.claude.queue.push(claudeOk(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB2', check_in: manana, check_out: ymdFromToday(3), personas: 2 })), claudeOk('La Cabaña 2 está disponible desde mañana.'))
+    bot.claude.queue.push(claudeOk(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB2', check_in: manana, check_out: ymdFromToday(3), personas: 2 })))
     await bot.send('desde mañana por 2 noches')
-    assert.match(bot.guestMessages()[0], /disponible desde mañana/)
+    assert.match(bot.guestMessages()[0], /La Cabaña 2 \(hasta 4 personas\) está disponible del/) // Lote 6.4C: texto del servidor con las fechas verificadas
     assert.match(bot.claude.calls[0].body.system, new RegExp(`La fecha de hoy es ${ymdFromToday(0)}`))
     bot.restore()
 })
@@ -446,14 +449,14 @@ for (const [idioma, c] of Object.entries(IDIOMAS)) {
         // a) unidad ocupada + el modelo la declara libre → plantilla localizada
         let bot = await loadBot()
         reserva(bot, 'u2', IN, OUT)
-        bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', idioma })), claudeOk('Cabaña 2 is available, está disponible, ist verfügbar, está disponível.'))
+        bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', idioma }))) // Lote 6.4C: el resultado negativo lo redacta el servidor
         await bot.send(c.huesped)
         assert.match(bot.guestMessages()[0], c.ocupada, idioma)
         bot.restore()
 
         // b) importe modificado → plantilla localizada con el total real (idioma tomado del huésped cuando el marcador no lo trae)
         bot = await loadBot()
-        bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), claudeOk('Total $1.000 CLP.'))
+        bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' }))) // Lote 6.4C: total real escrito por el servidor, sin segunda redacción
         await bot.send(c.huesped)
         assert.match(bot.guestMessages()[0], c.cotiz, idioma)
         bot.restore()
@@ -527,7 +530,9 @@ test('14c validadores puros: personas (adultos + niños), estadía y fechas menc
     assert.equal(totalPersonas({ adultos: -1, ninos: 3 }).estado, 'inconsistente')
     assert.equal(totalPersonas({ adultos: 2, ninos: 1.5 }).estado, 'inconsistente')
     assert.equal(totalPersonas({ adultos: 0, ninos: 2 }).estado, 'inconsistente') // niños sin adulto
-    assert.equal(totalPersonas({ adultos: 2 }).total, 2) // sin niños declarados: sólo los adultos informados
+    // Lote 6.4C: desglose PARCIAL sin total explícito: el campo omitido NO es cero; el total es desconocido y se pregunta
+    // (antes: {adultos: 2} se contaba como 2 personas, ignorando a los niños omitidos)
+    assert.deepEqual(totalPersonas({ adultos: 2 }), { total: null, estado: 'parcial' })
     assert.equal(totalPersonas({}).estado, 'falta')
     assert.equal(validarEstadia('2026-12-07', '2026-12-09', '2026-12-06', '2028-06-06'), null)
     assert.equal(validarEstadia('2026-12-06', '2026-12-07', '2026-12-06', '2028-06-06'), null) // entrar hoy es válido
@@ -550,22 +555,31 @@ test('15 consulta informativa sin fechas ni unidades concretas: respuesta libre 
     bot.restore()
 })
 
-test('15b el camino normal con marcador no agrega llamadas (VERIFICAR = 2 llamadas; COTIZAR = 2; LISTAR = 2)', async () => {
-    for (const [m, ok] of [[verificar({ unit_code: 'CAB2' }), 'La Cabaña 2 está disponible.'], [cotizar({ unit_code: 'CAB2' }), 'El total es $100.000.'], [listar({ unit_codes: ['CAB2'] }), 'Tengo la Cabaña 2 por $100.000.']]) {
+test('15b el camino normal con marcador hace UNA sola llamada al modelo (VERIFICAR, COTIZAR y LISTAR): el resultado lo redacta el servidor', async () => {
+    // Lote 6.4C: antes eran 2 llamadas por consulta (marcador + redacción). La reducción es de una llamada por resultado comercial.
+    for (const [m, esperado] of [
+        [verificar({ unit_code: 'CAB2' }), /La Cabaña 2 \(hasta 4 personas\) está disponible del .* para 2 personas/s],
+        [cotizar({ unit_code: 'CAB2' }), /valor total es \$100\.000 \(impuestos incluidos\), un promedio de \$50\.000 por noche/],
+        [listar({ unit_codes: ['CAB2'] }), /- Cabaña 2 \(hasta 4 personas\): \$100\.000 en total \(promedio \$50\.000 por noche\)/],
+    ]) {
         const bot = await loadBot()
-        bot.claude.queue.push(claudeOk(m), claudeOk(ok))
+        bot.claude.queue.push(claudeOk(m), claudeOk('texto del modelo que NO debe usarse'))
         await bot.send('consulta')
-        assert.equal(bot.claude.calls.length, 2)
-        assert.deepEqual(bot.guestMessages(), [ok])
+        assert.equal(bot.claude.calls.length, 1)
+        assert.equal(bot.guestMessages().length, 1)
+        assert.match(bot.guestMessages()[0], esperado)
+        assert.doesNotMatch(bot.guestMessages()[0], /texto del modelo/)
         bot.restore()
     }
 })
 
 // ── 16. Regresión de las guardas de concurrencia (Lote 6) ────────────────────────────────────────────────────
 
-test('16 pérdida del lock durante la segunda llamada: la respuesta verificada se descarta, no se envía y no se libera el lock ajeno', async () => {
+test('16 pérdida del lock durante la lectura de disponibilidad: la respuesta verificada se descarta, no se envía y no se libera el lock ajeno', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2' })), async () => { otroTurno(bot); return claudeOk('La Cabaña 2 está disponible.') })
+    // Lote 6.4C: ya no hay segunda llamada; el lock se pierde mientras el servidor lee la disponibilidad
+    bot.db.hooks.onQuery = q => { if (q.table === 'core_reservations' && q.countExact) otroTurno(bot) }
+    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2' })))
     await bot.send('cabaña 2')
     assert.deepEqual(bot.guestMessages(), [])
     assert.equal(bot.db.messages.filter(m => m.role === 'assistant').length, 0)
@@ -587,7 +601,9 @@ test('16b falla de verificación + lock perdido: no se marca humano ni se avisa 
 
 test('17 un operador toma la conversación durante la consulta: no se responde, no se avisa, no se cotiza', async () => {
     let bot = await loadBot()
-    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), async () => { bot.conv().status = 'human'; return claudeOk('El total es $100.000.') })
+    // Lote 6.4C: el operador toma la conversación mientras el servidor lee disponibilidad (ya no hay segunda llamada)
+    bot.db.hooks.onQuery = q => { if (q.table === 'core_reservations' && q.countExact) bot.conv().status = 'human' }
+    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })))
     await bot.send('precio cabaña 2')
     assert.deepEqual(bot.guestMessages(), [])
     assert.equal(bot.karinaNotices().length, 0)
@@ -606,11 +622,15 @@ test('17 un operador toma la conversación durante la consulta: no se responde, 
 test('18 con ALTERNATIVAS_ENABLED=false: no se buscan alternativas, no se pregunta por personas, y la verificación comercial sigue activa', async () => {
     const bot = await loadBot({ ALTERNATIVAS_ENABLED: 'false' })
     const consultas = []
-    bot.db.hooks.onQuery = q => { if (q.countExact) consultas.push(q.table) }
+    // Lote 6.4C: la lectura de verificación de la unidad pedida también usa conteo exacto (paginación verificada); cualquier lectura
+    // ADICIONAL (alternativas) seguiría apareciendo aquí.
+    bot.db.hooks.onQuery = q => { if (q.countExact) consultas.push(`${q.table}|${q.filters.filter(([op]) => op === 'lt' || op === 'gt').map(f => f.join(':')).join(',')}`) }
     reserva(bot, 'u2', IN, OUT)
-    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', personas: 2 })), claudeOk('La Cabaña 2 está disponible para esas fechas.')) // contradice al servidor
+    bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', personas: 2 })))
     await bot.send('cabaña 2')
-    assert.deepEqual(consultas, [], 'ninguna lectura de alternativas (cuenta exacta)')
+    // dos lecturas, ambas de las fechas PEDIDAS: la unidad consultada y el estado de todas las unidades; ninguna de fechas cercanas (alternativas)
+    const pedidas = `core_reservations|lt:check_in:${OUT},gt:check_out:${IN}`
+    assert.deepEqual(consultas, [pedidas, pedidas], 'sólo lecturas de verificación de las fechas pedidas; ninguna de alternativas')
     const msg = bot.guestMessages()[0]
     assert.match(msg, /Cabaña 2 no está disponible/)
     assert.doesNotMatch(msg, /cuántas personas son/)

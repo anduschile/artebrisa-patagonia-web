@@ -17,10 +17,10 @@ const validar = a => validarEvento({ type: 'log', ...a.p }, { hoy: HOY, origen: 
 
 test('apagado por defecto: sin SEARCH_LOG_ENABLED el bot no registra nada', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marcador('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Está libre.'))
+    bot.claude.queue.push(claudeOk(marcador('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })))
     await bot.send('¿Hay cabaña?')
     assert.equal(bot.db.searchRpc.length, 0)
-    assert.deepEqual(bot.guestMessages(), ['Está libre.'])
+    assert.match(bot.guestMessages()[0], /Cabaña 1 \(hasta 6 personas\) está disponible/) // Lote 6.4C: texto del servidor
     bot.restore()
     assert.equal(busquedaBotHabilitada('true'), true); assert.equal(busquedaBotHabilitada('1'), false); assert.equal(busquedaBotHabilitada(undefined), false)
 })
@@ -65,13 +65,13 @@ test('error de la base al verificar: se clasifica como availability_error (no co
 test('COTIZAR: disponibilidad y total coinciden con lo calculado por el servidor', async () => {
     const bot = await loadBot(ON)
     bot.db.rates.push({ unit_id: 'u2', date: IN, price: 80000 })           // CAB2: 80.000 + 50.000 + 50.000
-    bot.claude.queue.push(claudeOk(marcador('COTIZAR', { unit_code: 'CAB2', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Son $180.000'))
+    bot.claude.queue.push(claudeOk(marcador('COTIZAR', { unit_code: 'CAB2', check_in: IN, check_out: OUT, personas: 2 })))
     await bot.send('cotiza')
     const f = filas(bot)
     assert.equal(f.length, 1)
     const v = validar(f[0]); assert.equal(v.ok, true, JSON.stringify(v))
     assert.deepEqual([v.fila.scope, v.fila.result, v.fila.unit_codes, v.fila.totals, v.fila.rates_status], ['unit', 'available', ['CAB2'], { CAB2: 180000 }, 'ok'])
-    assert.match(bot.claude.calls[1].body.system, /\$180\.000 total/) // el mismo importe que se comunicó al huésped
+    assert.match(bot.guestMessages()[0], /valor total es \$180\.000/) // el mismo importe que se comunicó al huésped (Lote 6.4C: lo escribe el servidor)
     bot.restore()
 })
 
@@ -185,10 +185,10 @@ test('si el registro falla (error de la base o excepción) el bot responde igual
     for (const hook of [async () => ({ data: null, error: { message: 'boom' } }), async () => { throw new Error('caída') }]) {
         const bot = await loadBot(ON)
         bot.db.hooks.searchRpc = hook
-        bot.claude.queue.push(claudeOk(marcador('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Está libre.'))
+        bot.claude.queue.push(claudeOk(marcador('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })))
         const { res } = await bot.send('hola')
         assert.equal(res.status, 200)
-        assert.deepEqual(bot.guestMessages(), ['Está libre.'])
+        assert.match(bot.guestMessages()[0], /Cabaña 1 \(hasta 6 personas\) está disponible/)
         assert.equal(bot.conv().status, 'bot')
         assert.equal(bot.conv().processing_lock_until, null) // el lock se liberó
         bot.restore()

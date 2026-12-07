@@ -117,16 +117,19 @@ test('idiomas válidos (es/en/de/pt) y alfabetos no latinos coherentes con el hu
 
 test('marcador válido antes del procesamiento: se ejecuta normal, sin reintento', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Son $150.000 en total 😊'))
+    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })))
     await bot.send('Cuánto cuesta la cabaña 1')
-    assert.deepEqual(bot.guestMessages(), ['Son $150.000 en total 😊'])
-    assert.equal(bot.claude.calls.length, 2)
+    // Lote 6.4C: el resultado lo redacta el servidor; una sola llamada al modelo
+    assert.equal(bot.guestMessages().length, 1)
+    assert.match(bot.guestMessages()[0], /valor total es \$150\.000/)
+    assert.equal(bot.claude.calls.length, 1)
     bot.restore()
 })
 
-test('marcador prohibido después: un marcador sin JSON en la segunda llamada nunca llega al huésped (Guard 12b + derivación única)', async () => {
+test('marcador prohibido después: un marcador sin JSON en una llamada correctiva nunca llega al huésped (Guard 12b + derivación única)', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Son $150.000 ##COTIZAR##'))
+    // Lote 6.4C: COTIZAR ya no tiene segunda llamada; la fuga se reproduce en la llamada correctiva del guardián de promesas
+    bot.claude.queue.push(claudeOk('Déjame verificar eso un momento'), claudeOk('Son $150.000 ##COTIZAR##'))
     await bot.send('Cuánto cuesta la cabaña 1')
     const msgs = bot.guestMessages()
     assert.equal(msgs.length, 1)
@@ -136,14 +139,14 @@ test('marcador prohibido después: un marcador sin JSON en la segunda llamada nu
     bot.restore()
 })
 
-test('segunda llamada degenerada («ΒΏ») → respuesta determinística, sin reintento al modelo', async () => {
+test('COTIZAR con una respuesta degenerada («ΒΏ») en cola: el servidor responde con el precio verificado, sin llamar de nuevo al modelo', async () => {
     const bot = await loadBot()
     bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk(GRIEGO))
     await bot.send('Cuánto cuesta la cabaña 1')
     assert.equal(bot.guestMessages().length, 1)
     assert.doesNotMatch(bot.guestMessages()[0], /ΒΏ/)
     assert.match(bot.guestMessages()[0], /\$/)
-    assert.equal(bot.claude.calls.length, 2)
+    assert.equal(bot.claude.calls.length, 1) // Lote 6.4C: ya no hay segunda llamada que pudiera degenerar
     bot.restore()
 })
 
@@ -248,10 +251,11 @@ test('mensajes sucesivos con recuperación: cada turno recupera por separado, si
 
 test('el reintento ocurre antes de cualquier acción: un marcador del reintento se ejecuta una sola vez', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(GRIEGO), claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Son $150.000 en total 😊'))
+    bot.claude.queue.push(claudeOk(GRIEGO), claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })))
     await bot.send('Cuánto cuesta')
-    assert.equal(bot.claude.calls.length, 3)
-    assert.deepEqual(bot.guestMessages(), ['Son $150.000 en total 😊'])
+    assert.equal(bot.claude.calls.length, 2) // respuesta inválida + reintento con marcador; el resultado lo redacta el servidor (Lote 6.4C)
+    assert.equal(bot.guestMessages().length, 1)
+    assert.match(bot.guestMessages()[0], /valor total es \$150\.000/)
     assert.equal(bot.karinaNotices().length, 0)
     assert.equal(bot.db.reservations.length, 0)
     bot.restore()

@@ -147,13 +147,15 @@ test('A7 sin marcador: una afirmación INDIRECTA se corrige antes de enviarse; s
     }
 })
 
-test('A8 segunda llamada: «50 mil», un mes no consultado o «3 noches» inventados se reemplazan por la plantilla verificada', async () => {
+// Lote 6.4C: COTIZAR ya no tiene segunda redacción del modelo; el texto contradictorio que el modelo pudiera producir nunca llega al huésped.
+test('A8 ningún texto del modelo («50 mil», un mes no consultado, «3 noches») llega al huésped: el servidor escribe la cotización verificada', async () => {
     for (const texto of ['La Cabaña 1 sale 80 mil la noche.', 'Cabaña 1 libre. También hay disponibilidad en febrero.', 'Cabaña 1: 3 noches por $100.000.', 'Son cien mil pesos en total, cabaña 1.']) {
         const bot = await loadBot()
         bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB1' })), claudeOk(texto))
         await bot.send('cotiza la cabaña 1')
         const msg = bot.guestMessages()[0]
-        assert.match(msg, /Cabaña 1 está disponible del .* \(2 noches\)\. El valor total es \$100\.000/, texto)
+        assert.match(msg, /Cabaña 1 \(hasta 6 personas\) está disponible del .* \(2 noches\)\. El valor total es \$100\.000/, texto)
+        assert.equal(bot.claude.calls.length, 1, texto)
         bot.restore()
     }
 })
@@ -208,7 +210,8 @@ test('B3 cantidades inválidas o contradictorias: se pide SÓLO aclarar el total
     const casos = [
         { personas: -2 }, { personas: 2.5 }, { personas: 0 }, { personas: 'cuatro' }, { personas: 100 },
         { adultos: 1, ninos: 2, personas: 2 },          // contradicción
-        { adultos: 2, personas: 3 },                    // niños omitidos del desglose pero total 3
+        { adultos: 4, personas: 3 },                    // más adultos que el total
+        { ninos: 3, personas: 3 },                      // todos niños: no queda ningún adulto
         { adultos: -1, ninos: 3 }, { adultos: 2, ninos: 1.5 }, { adultos: 0, ninos: 2 },
     ]
     for (const grupo of casos) for (const marcador of [verificar, cotizar, listar]) {
@@ -233,9 +236,9 @@ test('B4 un adulto y dos niños (3 personas), con o sin el desglose; cambio de c
     bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'TINY1', personas: undefined, adultos: 1, ninos: 2 })))
     await bot.send('somos 1 adulto y 2 niños, la tiny')
     assert.match(bot.guestMessages()[0], /admite hasta 2 personas y ustedes son 3/)
-    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2', personas: undefined, adultos: 1, ninos: 2 })), claudeOk('La Cabaña 2 está disponible, el total es $100.000.'))
+    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2', personas: undefined, adultos: 1, ninos: 2 })))
     await bot.send('¿y la cabaña 2?')
-    assert.match(bot.guestMessages()[1], /Cabaña 2 está disponible/)
+    assert.match(bot.guestMessages()[1], /Cabaña 2 \(hasta 4 personas\) está disponible/)
     // cambio durante la conversación: ahora son 5 → la Cabaña 2 (4) deja de servir; se verifica con la cantidad nueva
     bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2', personas: 5 })))
     await bot.send('en realidad vamos a ser 5')
@@ -317,10 +320,10 @@ test('D1 lectura de disponibilidad con falla transitoria: UN reintento, la segun
         const bot = await loadBot()
         let intento = 0
         bot.db.hooks.onQuery = q => (esLecturaVerificacion(q) && ++intento === 1 ? error : undefined)
-        bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), claudeOk('Cabaña 2 disponible, total $100.000.'))
+        bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })))
         await bot.send('cotiza la cabaña 2')
         assert.equal(intento >= 2, true)
-        assert.match(bot.guestMessages()[0], /Cabaña 2 disponible/)
+        assert.match(bot.guestMessages()[0], /Cabaña 2 \(hasta 4 personas\) está disponible/)
         assert.equal(bot.conv().status, 'bot')
         assert.equal(bot.karinaNotices().length, 0)
         assert.ok(bot.logs.some(l => /lectura_reintento punto=disponibilidad_unidad intento=2/.test(l)))
@@ -442,11 +445,11 @@ test('D8 sin fallas el camino normal no cambia: ninguna lectura adicional ni lla
     const bot = await loadBot()
     const nRes = contarLecturas(bot, 'core_reservations')
     const nTar = contarLecturas(bot, 'core_unit_daily_rates')
-    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })), claudeOk('La Cabaña 2 está disponible, total $100.000.'))
+    bot.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2' })))
     await bot.send('cotiza')
     assert.equal(nRes.v, 1)
     assert.equal(nTar.v, 1)
-    assert.equal(bot.claude.calls.length, 2)
+    assert.equal(bot.claude.calls.length, 1) // Lote 6.4C: una sola llamada al modelo (antes 2)
     assert.ok(!bot.logs.some(l => /lectura_reintento/.test(l)))
     bot.restore()
 })

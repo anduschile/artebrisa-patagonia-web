@@ -181,3 +181,52 @@ Qué sigue sin poder cerrarse completamente (documentado en §10): una paráfras
 - El reintento (D) mitiga fallas breves, no una caída sostenida (en ese caso: respaldo + derivación).
 - Cambios comerciales a validar con Karina: respuestas determinísticas con pregunta de personas en `COTIZAR`/`LISTAR`/`VERIFICAR`, ayuda para definir fechas en consultas mensuales y textos nuevos en en/de/pt.
 - Quedan fuera (6.5/6.6/7): memoria estructurada, resumen de traspaso a humano y buscador de períodos flexibles.
+
+## 11. Lote 6.4C — correcciones de la revisión independiente (sobre ff7a868)
+
+### 11.1 Hallazgos y solución
+
+**A. Integridad de lecturas de disponibilidad y tarifas.** `checkUnitAvailability`, `getOccupiedUnitIds` y `calculateReservationPrice` leían sin paginar: PostgREST recorta a `max_rows` (≈1000) sin error, de modo que una reserva en conflicto o una tarifa especial podían quedar fuera y la unidad aparecer «libre» o con precio base.
+- Nuevo módulo `supabase/functions/whatsapp-bot/lectura-completa.ts` (`leerPaginasCompletas`, mismo criterio que `src/data/disponibilidad.js`): orden estable por `id`, conteo exacto, ids únicos, filas recibidas === total. Cualquier otra cosa lanza `ErrorLectura` → resultado NO VERIFICADO.
+- El solapamiento se aplica en el servidor (`check_in < salida` y `check_out > entrada`); se conservan las reglas de estado y de caducidad de consultas. Una entrada el día de la salida de otra reserva no es conflicto.
+- Tarifas: una noche sin tarifa especial usa la base (no es error); una lectura incompleta, repetida o fuera de rango se trata como no verificada.
+- La ruta `##RESERVA_LISTA##` reutiliza `checkUnitAvailability` (se eliminó la consulta de conflicto en línea). Pagos y atomicidad (Lote 7) sin tocar.
+
+**B. Correspondencia exacta unidad↔precio.** COTIZAR, LISTAR_PRECIOS y VERIFICAR_DISPONIBILIDAD se redactan ahora en el servidor (nombre, fechas, noches, capacidad, total y promedio derivado por noche) con plantillas es/en/de/pt. Se eliminaron las segundas llamadas a Claude que sólo redactaban esos resultados (una llamada por turno en vez de dos). Las unidades libres con tarifa no verificable se nombran sin importe y se deriva a una persona. Una unidad cuya capacidad no sirve al grupo no se comunica como disponible. La auditoría de textos sin marcador se mantiene como defensa adicional. Alternativas (Lote 5) siguen desactivadas.
+
+**C. Presupuesto efectivo de lecturas y reintentos.** `conPlazo` aborta de verdad (AbortController + `abortSignal` de cada consulta; `Promise.race` sólo evita esperar). Plazo = mín(8 s, restante de Claude, vencimiento del lock − margen). Con menos de 1,5 s no se inicia la lectura; el reintento (máx. 1, sólo lecturas transitorias) exige 4 s y recalcula el presupuesto tras comprobar la propiedad del lock. Una lectura vencida cuenta como no verificada; las respuestas tardías se descartan. Nunca se reintentan escrituras ni operaciones con efecto externo.
+
+**D. Desglose incompleto de personas.** `totalPersonas` distingue total explícito, desglose completo, parcial (nunca toma el campo omitido como 0), contradictorio y desconocido. En RESERVA_LISTA un estado ≠ ok pide aclaración al huésped sin reservar, sin enlace de pago y sin derivar. Política de niños/camas sin cambios. Instrucciones del modelo actualizadas (total explícito o desglose COMPLETO).
+
+### 11.2 Pruebas
+- Nuevo `tests/whatsapp-bot-lote6-4c-correcciones.test.mjs` (42 pruebas: A1–A13, B1–B9, C1–C8, D1–D8).
+- Suite completa: **505/505** (463 previas + 42). `deno check` limpio en `index.ts`, `lectura-completa.ts` y `verificacion-comercial.ts`.
+- Contra-prueba contra `ff7a868` (código anterior con el archivo de pruebas nuevo): **37 de 42 fallan**. Las 5 que pasan (A7, B3, B7, B9, D2) verifican protecciones que ya existían y actúan como controles.
+- Escaneo del diff: sin credenciales ni datos personales reales (sólo datos ficticios de prueba).
+- ALTERNATIVAS_ENABLED=false: B7, B8 y la prueba 18. Lecturas fallidas nunca generan reservas ni enlaces de pago: A9, A12, A13, C7. Protecciones de concurrencia del Lote 6: pruebas existentes en verde.
+
+### 11.3 Cambios de expectativas en pruebas existentes (justificados)
+- Pruebas que esperaban una segunda llamada a Claude para redactar el resultado ahora esperan la plantilla del servidor y `claude.calls.length === 1` (efecto buscado de B).
+- `claude-calls` 3–5: ahora afirman que NO hay segunda llamada.
+- `listar-vacio` (guardia 12b): se filtra el marcador con una llamada de corrección, porque ya no hay segunda llamada que lo filtre.
+- `presupuesto-concurrencia`: los escenarios de «segunda llamada» (lenta, timeout, pérdida de lock, toma de control del operador) usan lecturas o hooks equivalentes.
+- `lote6-4-verificacion-comercial` 14c: `{adultos:2}` ahora es `parcial` (antes se sumaba como 2).
+- `alternativas-r2` #4: el recorte ya se supera paginando; la falla se simula con página repetida.
+- Prueba 18: cuenta dos lecturas de verificación de las fechas pedidas.
+- Ninguna aserción se debilitó; los cambios siguen el nuevo comportamiento.
+
+### 11.4 Rendimiento
+Una llamada a Claude menos por resultado comercial. Lecturas: 0 consultas extra en el caso de una sola página (se añade el encabezado de conteo exacto); más páginas sólo si una tabla supera 500 filas.
+
+### 11.5 Riesgos residuales
+- La búsqueda de alternativas (núcleo del Lote 5, sólo si se activa) no está sujeta al nuevo plazo.
+- Las lecturas del propio `puedoActuar` no tienen plazo.
+- Sigue sin ser atómico (Lote 7).
+- Un desglose parcial en RESERVA_LISTA pide aclaración en lugar de derivar.
+- `adults` guarda el total (política existente, sin cambios).
+- La cancelación depende de `abortSignal` de supabase-js; `Promise.race` es sólo respaldo.
+- Persisten los límites de paráfrasis sin marcador del 6.4B.
+- Los textos es/en/de/pt son nuevos y requieren aprobación de Karina.
+
+### 11.6 Rollback
+`git revert <commit 6.4C>`; no hay migraciones ni cambios de variables de entorno.

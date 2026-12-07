@@ -97,10 +97,14 @@ test('2) si el grupo no cabe en NINGUNA unidad del catálogo: derivación comerc
 
 test('2) si alguna unidad libre SÍ cabe, el flujo normal de precios no cambia (la capacidad no dispara alternativas)', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 4 })), claudeOk('Tenemos estas opciones con precios.'))
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 4 })))
     await bot.send('Somos 4')
-    assert.equal(bot.claude.calls.length, 2)
-    assert.equal(bot.guestMessages()[0], 'Tenemos estas opciones con precios.')
+    // Lote 6.4C: el listado lo redacta el servidor (sin segunda llamada); sólo figuran las unidades que caben (Cabaña 1 de 6 y Cabaña 2 de 4)
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\)/); assert.match(msg, /- Cabaña 2 \(hasta 4 personas\)/)
+    assert.doesNotMatch(msg, /Tiny House 1/)
+    assert.doesNotMatch(msg, /cuántas personas son/)
     bot.restore()
 })
 
@@ -146,10 +150,17 @@ test('4) fallo al verificar alternativas (tarifas) ≠ ausencia de disponibilida
         assert.equal(bot.conv().status, 'bot')
         bot.restore()
     }
-    // lectura de reservas recortada: también es un fallo de verificación
+    // Lote 6.4C: una respuesta recortada por el límite de filas ya NO es un fallo: la lectura pagina (orden estable + conteo exacto) y
+    // completa el resultado. Lo que sigue siendo fallo de verificación es una lectura que no se puede confirmar completa:
+    // el servidor repite siempre la misma página aunque informe más filas (páginas repetidas / incompletas).
     const b = await loadBot()
     ocupar(b, 'u2'); ocupar(b, 'u3')
-    b.db.maxRows = 1
+    let pagina = null
+    b.db.hooks.onQuery = q => {
+        if (q.table !== 'core_reservations' || !q.countExact || q.filters.some(([, c]) => c === 'unit_id')) return null
+        pagina ??= [{ id: 'fijo-1', unit_id: 'u2', check_in: IN, check_out: OUT, status: 'confirmed', created_at: new Date().toISOString(), notes: null }]
+        return { data: pagina, error: null, count: 5 }
+    }
     b.claude.queue.push(claudeOk(cotizar({ unit_code: 'CAB2', check_in: IN, check_out: OUT, personas: 4 })))
     await b.send('x')
     assert.equal(b.claude.calls.length, 1)

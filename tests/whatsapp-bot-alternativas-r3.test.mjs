@@ -119,13 +119,13 @@ test('interruptor ALTERNATIVAS_ENABLED=false: no deriva ni busca alternativas, p
 
 test('LISTAR con 6 personas: Cabaña 1 (6) libre y Cabaña 2 (4)/Tiny (2) libres → sólo se cotiza la que admite al grupo', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2', 'TINY1'], personas: 6, idioma: 'es' })), claudeOk('Cabaña 1 por $100.000.'))
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2', 'TINY1'], personas: 6, idioma: 'es' })))
     await bot.send('somos 6')
-    const sistema = bot.claude.calls[1].body.system
-    assert.match(sistema, /- CAB1: \$100\.000 total/)
-    assert.doesNotMatch(sistema, /- CAB2: /)
-    assert.doesNotMatch(sistema, /- TINY1: /)
-    assert.match(sistema, /NO admiten al grupo, no las cotices ni las ofrezcas: CAB2, TINY1/)
+    // Lote 6.4C: sin segunda llamada; el servidor lista sólo la unidad que admite al grupo y no menciona las que no caben
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\): \$100\.000 en total \(promedio \$50\.000 por noche\)/)
+    assert.doesNotMatch(msg, /Cabaña 2|Tiny House/)
     bot.restore()
 })
 
