@@ -91,8 +91,8 @@ export async function huellaCorta(texto: string): Promise<string> {
 type Rpc = { rpc: (fn: string, args: Record<string, unknown>) => PromiseLike<{ data: any; error: any }> }
 
 export type Adquisicion =
-  | { ok: true }
-  | { ok: false; motivo: string; tipo?: string; edadS?: number; ref?: string | null; estado?: string }
+  | { ok: true; intento?: string }
+  | { ok: false; motivo: string; tipo?: string; edadS?: number; ref?: string | null; estado?: string; intento?: string; iniciadoAt?: string }
 
 /**
  * Adquiere (en la base, bajo bloqueo de la fila de la reserva) el derecho a iniciar un cobro. Falla CERRADO: si la función
@@ -102,19 +102,19 @@ export async function adquirirCobro(supabase: Rpc, reservationId: string, tipo: 
   try {
     const { data, error } = await supabase.rpc('core_pago_adquirir', { p_res: reservationId, p_tipo: tipo, p_ttl_segundos: ttlSegundos })
     if (error || !data) return { ok: false, motivo: 'error' }
-    if (data.ok) return { ok: true }
-    return { ok: false, motivo: String(data.motivo), tipo: data.tipo, edadS: data.edad_s, ref: data.ref, estado: data.estado }
+    if (data.ok) return { ok: true, intento: data.intento }
+    return { ok: false, motivo: String(data.motivo), tipo: data.tipo, edadS: data.edad_s, ref: data.ref, estado: data.estado, intento: data.intento, iniciadoAt: data.iniciado_at }
   } catch { return { ok: false, motivo: 'error' } }
 }
 
 /** Fija el resultado del cobro. Devuelve 'ok' | 'sin_lock' | 'obsoleto' | 'otro_pago' | 'enlace_conservado' | 'error'. */
 export async function marcarCobro(
   supabase: Rpc, reservationId: string, estado: 'en_curso' | 'incierto' | 'pendiente' | 'enlace' | 'aprobado' | 'liberado',
-  o: { ref?: string | null; expira?: string | null; modo?: 'propio' | 'webhook' | 'reclamar' } = {},
+  o: { ref?: string | null; expira?: string | null; modo?: 'propio' | 'webhook'; intento?: string | null } = {},
 ): Promise<string> {
   try {
     const { data, error } = await supabase.rpc('core_pago_marcar', {
-      p_res: reservationId, p_estado: estado, p_ref: o.ref ?? null, p_expira: o.expira ?? null, p_modo: o.modo ?? 'propio',
+      p_res: reservationId, p_estado: estado, p_ref: o.ref ?? null, p_expira: o.expira ?? null, p_modo: o.modo ?? 'propio', p_intento: o.intento ?? null,
     })
     return error ? 'error' : String(data)
   } catch { return 'error' }
@@ -135,7 +135,7 @@ export async function registrarIncidencia(
   } catch (e) { console.error('[INCIDENCIA-PAGO] error:', (e as Error)?.message); return null }
 }
 
-export type PagoMP = { id: string; status: string; amount: number; currency: string; externalRef: string }
+export type PagoMP = { id: string; status: string; amount: number; currency: string; externalRef: string; creadoMs: number | null }
 
 /** Pagos de Mercado Pago de una reserva (external_reference): para aclarar un cobro de resultado incierto. */
 export async function buscarPagosMP(accessToken: string, reservationId: string): Promise<{ ok: true; pagos: PagoMP[] } | { ok: false }> {
@@ -150,6 +150,7 @@ export async function buscarPagosMP(accessToken: string, reservationId: string):
       ok: true,
       pagos: lista.filter((p: any) => String(p?.external_reference ?? '') === reservationId).map((p: any) => ({
         id: String(p.id), status: String(p.status), amount: Number(p.transaction_amount), currency: String(p.currency_id ?? ''), externalRef: String(p.external_reference),
+        creadoMs: p.date_created ? (Number.isFinite(Date.parse(p.date_created)) ? Date.parse(p.date_created) : null) : null,
       })),
     }
   } catch { return { ok: false } }

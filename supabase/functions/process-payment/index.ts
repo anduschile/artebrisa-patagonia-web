@@ -358,13 +358,21 @@ Deno.serve(async (req: Request) => {
   // Serializa a TODOS los que quieren cobrar esta reserva (otra tarjeta, otra pestaña, el enlace de pago). Si la base no
   // responde, NO se cobra (falla cerrado).
   const estadoCobro = { aclarado: null as null | { id: string; amount: number; currency: string; externalRef: string } }
+  let intentoCobro: string | undefined
+  const mc = (estado: 'en_curso' | 'incierto' | 'pendiente' | 'enlace' | 'aprobado' | 'liberado', o: { ref?: string | null } = {}) =>
+    marcarCobro(supabase, reservation_id, estado, { ...o, intento: intentoCobro })
   const acq = await adquirirCobro(supabase, reservation_id, 'tarjeta', 120)
-  if (!acq.ok) {
+  if (acq.ok) {
+    intentoCobro = acq.intento
+  } else {
     if (acq.motivo !== 'incierto') {
       await intento({ error_code: `payment_${acq.motivo}`, error_message: 'Cobro no autorizado por el bloqueo de pago' })
       return respuestaCobroNegado(acq, corsHeaders)
     }
     // Un cobro anterior quedó de resultado incierto (timeout, corte): primero se averigua en Mercado Pago qué pasó.
+    // El bloqueo SOLO se levanta con un resultado definitivo verificable (o una resolución administrativa): que la búsqueda no
+    // devuelva nada, aunque pase mucho tiempo, NO autoriza otro cobro.
+    intentoCobro = acq.intento
     const busqueda = await buscarPagosMP(mpAccessToken, reservation_id)
     if (!busqueda.ok) {
       await intento({ error_code: 'payment_uncertain', error_message: 'No se pudo verificar el cobro anterior' })
@@ -372,22 +380,44 @@ Deno.serve(async (req: Request) => {
     }
     const aprobado = busqueda.pagos.find(p => p.status === 'approved')
     const enCurso = busqueda.pagos.find(p => ['pending', 'in_process', 'authorized'].includes(p.status))
+    // Definitivo = un pago creado DENTRO de la ventana de ese intento (desde que se inició) y ya rechazado/cancelado.
+    const desdeMs = acq.iniciadoAt ? Date.parse(acq.iniciadoAt) - 5000 : NaN
+    const definitivo = Number.isFinite(desdeMs) && busqueda.pagos.some(p => ['rejected', 'cancelled'].includes(p.status) && p.creadoMs !== null && p.creadoMs >= desdeMs)
     if (aprobado) {
       estadoCobro.aclarado = aprobado
     } else if (enCurso) {
-      await marcarCobro(supabase, reservation_id, 'pendiente', { ref: enCurso.id })
+      await mc('pendiente', { ref: enCurso.id })
       await intento({ error_code: 'payment_in_progress', error_message: 'Cobro anterior pendiente en Mercado Pago' })
       return jsonOk({ status: 'pending', payment_id: enCurso.id, amount: quotedTotal })
-    } else if ((acq.edadS ?? 0) < 60) {
-      await intento({ error_code: 'payment_uncertain', error_message: 'Cobro anterior reciente sin resultado' })
-      return respuestaCobroNegado({ motivo: 'incierto' }, corsHeaders)
+    } else if (definitivo) {
+      // Resultado definitivo (rechazado): se libera con el intento propietario y se vuelve a adquirir de forma atómica.
+      const lib = await marcarCobro(supabase, reservation_id, 'liberado', { intento: acq.intento })
+      const acq2 = lib === 'ok' ? await adquirirCobro(supabase, reservation_id, 'tarjeta', 120) : { ok: false as const, motivo: 'en_curso' }
+      if (!acq2.ok) return respuestaCobroNegado(acq2, corsHeaders)
+      intentoCobro = acq2.intento
     } else {
-      // Sin pago en Mercado Pago (o solo rechazados/cancelados) y con margen de tiempo: un solo solicitante reclama el derecho.
-      const reclamo = await marcarCobro(supabase, reservation_id, 'en_curso', { expira: new Date(Date.now() + 120_000).toISOString(), modo: 'reclamar' })
-      if (reclamo !== 'ok') return respuestaCobroNegado({ motivo: 'en_curso' }, corsHeaders)
+      // Sin resultado verificable: el bloqueo se mantiene. Pasado el margen de indexación de Mercado Pago, queda constancia
+      // persistente y aviso (una sola vez) para resolver a mano: comprobar en el panel de Mercado Pago y liberar con core_pago_liberar_admin.
+      if ((acq.edadS ?? 0) >= 60) {
+        const nueva = await registrarIncidencia(supabase, {
+          reservationId: reservation_id, paymentId: `incierto:${reservation_id}:${acq.intento ?? ''}`, motivo: 'cobro_incierto_sin_resolver', monto: quotedTotal, moneda: 'CLP',
+          origen: 'process-payment', detalle: 'Cobro de resultado incierto sin pago visible en Mercado Pago. Se mantiene el bloqueo hasta resolución administrativa.',
+        })
+        if (nueva !== false) {
+          await alertarOperacion(
+            'Cobro de resultado incierto sin resolver',
+            `Reserva: ${reservation_id}
+Importe: ${quotedTotal} CLP
+` +
+            'Mercado Pago no devuelve ningún pago para esta reserva y el intento anterior terminó sin respuesta confiable. Se bloquea un nuevo cobro. ' +
+            'Verificar en el panel de Mercado Pago (external_reference = id de la reserva); si NO hay cobro, liberar con core_pago_liberar_admin.',
+          )
+        }
+      }
+      await intento({ error_code: 'payment_uncertain', error_message: 'Cobro anterior sin resultado verificable: se mantiene el bloqueo' })
+      return respuestaCobroNegado({ motivo: 'incierto' }, corsHeaders)
     }
   }
-
   /**
    * Resultado del cobro (de esta invocación o aclarado en Mercado Pago). Un pago aprobado NO equivale a una reserva confirmada:
    * solo se informa «approved» y se envía el correo cuando se comprueba que ESE pago quedó asociado a la reserva confirmada.
@@ -406,7 +436,7 @@ Deno.serve(async (req: Request) => {
         .eq('id', reservation_id).eq('status', 'inquiry')
       if (e1) console.error('Failed to update reservation:', reservation_id, e1)
       // rechazo definitivo → se puede reintentar; pendiente → bloquea otro cobro; estado desconocido → incierto (se verifica primero)
-      await marcarCobro(supabase, reservation_id, paymentStatus === 'failed' ? 'liberado' : paymentStatus === 'pending' ? 'pendiente' : 'incierto', { ref: paymentId })
+      await mc(paymentStatus === 'failed' ? 'liberado' : paymentStatus === 'pending' ? 'pendiente' : 'incierto', { ref: paymentId })
       console.log(`[PROCESS-PAYMENT] Pago procesado: reservation_id=${reservation_id}, payment_id=${paymentId}, status=${mpStatus}`)
       await registrar()
       return jsonOk({ status: paymentStatus === 'pending' ? 'pending' : mpStatus === 'rejected' ? 'rejected' : 'unknown', payment_id: paymentId, amount: quotedTotal })
@@ -455,7 +485,7 @@ Deno.serve(async (req: Request) => {
     }
 
     // El dinero ya se cobró: pase lo que pase NO se autoriza otro cobro sobre esta reserva.
-    await marcarCobro(supabase, reservation_id, 'aprobado', { ref: String(paymentId) })
+    await mc('aprobado', { ref: String(paymentId) })
 
     if (enRevision) {
       console.error(`[PROCESS-PAYMENT] PAGO APROBADO EN REVISIÓN (${enRevision}): reservation_id=${reservation_id}, payment_id=${paymentId}`)
@@ -535,7 +565,7 @@ Deno.serve(async (req: Request) => {
   // Resultado incierto (timeout, corte, respuesta ilegible o 5xx): el cobro pudo haberse realizado. NO se libera el derecho de cobro:
   // el siguiente intento verifica primero en Mercado Pago.
   const incierto = async (error_code: string, extra: Record<string, unknown> = {}) => {
-    await marcarCobro(supabase, reservation_id, 'incierto')
+    await mc('incierto')
     await intento({ error_code, amount: quotedTotal, ...extra })
     return new Response(JSON.stringify({ error: 'Payment status uncertain: do not retry yet', code: 'payment_uncertain' }), {
       status: 502, headers: { 'Content-Type': 'application/json', ...corsHeaders },
@@ -574,7 +604,7 @@ Deno.serve(async (req: Request) => {
     console.error('Mercado Pago response parse error (status=' + statusCode + ')')
     // Un 4xx ilegible no cobró; un 2xx/5xx ilegible puede haber cobrado.
     if (statusCode >= 400 && statusCode < 500) {
-      await marcarCobro(supabase, reservation_id, 'liberado')
+      await mc('liberado')
       await intento({ error_code: 'mp_parse', mp_http_status: statusCode, amount: quotedTotal })
       return jsonError('Invalid response from payment provider', 502)
     }
@@ -595,7 +625,7 @@ Deno.serve(async (req: Request) => {
     }
     if (statusCode >= 500) return await incierto(errInfo.error_code ?? 'mp_5xx', errInfo)
     // Rechazo definitivo de la solicitud (4xx): no hubo cobro, se puede reintentar.
-    await marcarCobro(supabase, reservation_id, 'liberado')
+    await mc('liberado')
     await intento({ ...errInfo, amount: quotedTotal })
     const detail = responseData?.message || responseData?.cause?.[0]?.description || 'Unknown error'
     return jsonError(`Payment provider error: ${detail}`, 502)

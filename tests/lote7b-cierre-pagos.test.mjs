@@ -54,7 +54,7 @@ test('1. dos (y ocho) cobros simultáneos con tokens DIFERENTES: solo uno llega 
         const rs = await Promise.all(Array.from({ length: n }, (_, i) => f.llamar(cuerpo(id, `tok-${n}-${i}`))))
         assert.equal(llamadasMp(f), 1, `n=${n}: un solo cobro`)
         assert.equal(rs.filter(r => r.json?.status === 'approved').length, 1)
-        assert.ok(rs.filter(r => r.json?.status !== 'approved').every(r => r.status === 409 && ['payment_in_progress', 'already_paid'].includes(r.json.code)), JSON.stringify(rs.map(r => r.json)))
+        assert.ok(rs.filter(r => r.json?.status !== 'approved').every(r => r.status === 409 && ['payment_in_progress', 'already_paid', 'reservation_status_conflict'].includes(r.json.code)), JSON.stringify(rs.map(r => r.json)))
         assert.equal(f.salidas.notify.length, 1)
         f.restaurar()
     }
@@ -85,7 +85,8 @@ test('2b. cobro con tarjeta y enlace de pago son incompatibles entre sí (en amb
     const b = await reserva({ a: 10, b: 12 })
     const p2 = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpPago('approved', { demora: 250 }) } })
     const l2 = await cargarFuncion('create-payment', pg)
-    const [, rl] = await Promise.all([p2.llamar(cuerpo(b)), espera(60).then(() => l2.llamar({ reservation_id: b }))])
+    const esperaLock = async () => { for (let i = 0; i < 100 && !(await lock(b)); i++) await espera(20) }
+    const [, rl] = await Promise.all([p2.llamar(cuerpo(b)), esperaLock().then(() => l2.llamar({ reservation_id: b }))])
     assert.equal(rl.status, 409); assert.equal(l2.salidas.mp.filter(x => x.tipo === 'preferencia').length, 0, 'no se crea ninguna preferencia')
     ;[l, p, p2, l2].forEach(x => x.restaurar())
 })
@@ -100,24 +101,111 @@ test('3. pago pendiente seguido de otro intento: bloqueado, sin segunda llamada 
     f.restaurar()
 })
 
-test('4. timeout de Mercado Pago: queda INCIERTO, no se cobra de nuevo a ciegas; se verifica primero y solo un solicitante reclama el reintento', async () => {
+const sinPagos = () => new Response(JSON.stringify({ results: [] }), { status: 200 })
+const timeoutMp = () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }) }
+
+test('4. timeout de Mercado Pago: queda INCIERTO y se mantiene bloqueado aunque la búsqueda no devuelva nada, incluso pasado mucho tiempo', async () => {
     const id = await reserva()
-    const f = await cargarFuncion('process-payment', pg, { mp: { crearPago: () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }) } } })
+    const f = await cargarFuncion('process-payment', pg, { mp: { crearPago: timeoutMp } })
     const r1 = await f.llamar(cuerpo(id, 'a'))
     assert.equal(r1.status, 502); assert.equal(r1.json.code, 'payment_uncertain')
     assert.equal((await lock(id)).estado, 'incierto')
-    // reintento inmediato con OTRA tarjeta: se consulta a Mercado Pago, no hay pago pero es muy reciente → sigue bloqueado
-    const g = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpPago(), buscarPagos: () => new Response(JSON.stringify({ results: [] }), { status: 200 }) } })
-    const r2 = await g.llamar(cuerpo(id, 'b'))
-    assert.equal(r2.status, 409); assert.equal(r2.json.code, 'payment_uncertain'); assert.equal(llamadasMp(g), 0)
-    // pasado el margen y sin pago en MP: se permite UN reintento aunque lleguen varios a la vez
-    await pg.root.query("update core_payment_locks set updated_at = now() - interval '5 minutes'")
-    const h = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpPago('approved', { demora: 100 }), buscarPagos: () => new Response(JSON.stringify({ results: [] }), { status: 200 }) } })
-    const rs = await Promise.all([h.llamar(cuerpo(id, 'c')), h.llamar(cuerpo(id, 'd')), h.llamar(cuerpo(id, 'e'))])
-    assert.equal(llamadasMp(h), 1)
-    assert.equal(rs.filter(r => r.json?.status === 'approved').length, 1)
+    const g = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpPago(), buscarPagos: sinPagos } })
+    // reintento inmediato, a los 5 minutos y a las 3 horas: nunca se autoriza otro cobro solo porque «no aparece nada»
+    for (const edad of ['0 seconds', '5 minutes', '3 hours']) {
+        await pg.root.query(`update core_payment_locks set updated_at = now() - interval '${edad}', iniciado_at = now() - interval '${edad}'`)
+        const rs = await Promise.all([g.llamar(cuerpo(id, 'b' + edad)), g.llamar(cuerpo(id, 'c' + edad))])
+        assert.ok(rs.every(r => r.status === 409 && r.json.code === 'payment_uncertain'), edad + JSON.stringify(rs.map(r => r.json)))
+    }
+    assert.equal(llamadasMp(g), 0)
+    assert.equal((await lock(id)).estado, 'incierto')
+    // pasado el margen: constancia persistente y UNA sola alerta (no se repite en cada reintento)
+    const inc = (await incidencias()).filter(x => x.motivo === 'cobro_incierto_sin_resolver')
+    assert.equal(inc.length, 1)
+    assert.equal(g.salidas.resend.filter(e => /incierto/i.test(e?.subject ?? '')).length, 1)
+    // resolución administrativa segura: solo tras comprobar en el panel; después se puede cobrar (un solo solicitante)
+    assert.equal((await pg.root.query("select public.core_pago_liberar_admin($1,'verificado en el panel de MP: sin cobro') r", [id])).rows[0].r, 'ok')
+    const h = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpPago('approved', { demora: 100 }), buscarPagos: sinPagos } })
+    const rs = await Promise.all([h.llamar(cuerpo(id, 'x')), h.llamar(cuerpo(id, 'y')), h.llamar(cuerpo(id, 'z'))])
+    assert.equal(llamadasMp(h), 1); assert.equal(rs.filter(r => r.json?.status === 'approved').length, 1)
     assert.equal((await fila(id)).status, 'confirmed')
     ;[f, g, h].forEach(x => x.restaurar())
+})
+
+test('4c. cobro incierto con un pago RECHAZADO visible de ese mismo intento: resultado definitivo, un solo solicitante reintenta', async () => {
+    const id = await reserva()
+    const f = await cargarFuncion('process-payment', pg, { mp: { crearPago: timeoutMp } })
+    await f.llamar(cuerpo(id, 'a'))
+    const rechazado = () => new Response(JSON.stringify({ results: [{ id: 777, status: 'rejected', external_reference: id, transaction_amount: 200000, currency_id: 'CLP', date_created: new Date().toISOString() }] }), { status: 200 })
+    const h = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpPago('approved', { demora: 100 }), buscarPagos: rechazado } })
+    const rs = await Promise.all([h.llamar(cuerpo(id, 'c')), h.llamar(cuerpo(id, 'd')), h.llamar(cuerpo(id, 'e'))])
+    assert.equal(llamadasMp(h), 1); assert.equal(rs.filter(r => r.json?.status === 'approved').length, 1)
+    // un rechazo ANTERIOR al intento incierto no prueba nada sobre ese intento: sigue bloqueado
+    const id2 = await reserva({ a: 10, b: 12 })
+    const f2 = await cargarFuncion('process-payment', pg, { mp: { crearPago: timeoutMp } })
+    await f2.llamar(cuerpo(id2, 'a'))
+    const viejo = () => new Response(JSON.stringify({ results: [{ id: 778, status: 'rejected', external_reference: id2, transaction_amount: 200000, currency_id: 'CLP', date_created: new Date(Date.now() - 3600e3).toISOString() }] }), { status: 200 })
+    const g = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpPago(), buscarPagos: viejo } })
+    const r = await g.llamar(cuerpo(id2, 'b'))
+    assert.equal(r.status, 409); assert.equal(llamadasMp(g), 0)
+    ;[f, h, f2, g].forEach(x => x.restaurar())
+})
+
+test('4d. un aviso (webhook) de rechazo no libera un cobro incierto: podría ser de otro intento', async () => {
+    const id = await reserva()
+    const f = await cargarFuncion('process-payment', pg, { mp: { crearPago: timeoutMp } })
+    await f.llamar(cuerpo(id, 'a'))
+    const w = await cargarFuncion('confirm-payment', pg, { mp: { consultarPago: pagoMp(id, { status: 'rejected' }) } })
+    await w.llamar(hook('9001'))
+    assert.equal((await lock(id)).estado, 'incierto')
+    ;[f, w].forEach(x => x.restaurar())
+})
+
+test('15. create-payment: red, respuesta ilegible o 5xx dejan el derecho INCIERTO (no se libera); un 4xx es definitivo y libera', async () => {
+    const casos = [
+        ['red', () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }) }, 'incierto'],
+        ['ilegible', () => new Response('<html>bad</html>', { status: 200 }), 'incierto'],
+        ['5xx', () => new Response('{"message":"boom"}', { status: 503 }), 'incierto'],
+        ['sin campos', () => new Response('{}', { status: 201 }), 'incierto'],
+        ['4xx', () => new Response('{"message":"bad request"}', { status: 400 }), 'liberado'],
+    ]
+    let n = 0
+    for (const [nombre, crearPreferencia, esperado] of casos) {
+        const id = await reserva({ a: n * 3, b: n * 3 + 2 }); n++
+        const f = await cargarFuncion('create-payment', pg, { mp: { crearPreferencia } })
+        const r1 = await f.llamar({ reservation_id: id })
+        assert.equal(r1.status, 502, nombre)
+        assert.equal((await lock(id)).estado, esperado, nombre)
+        const ok = await cargarFuncion('create-payment', pg, { mp: { crearPreferencia: () => new Response(JSON.stringify({ id: 'p', init_point: 'https://mp.test/x' }), { status: 201 }) } })
+        const r2 = await ok.llamar({ reservation_id: id })
+        if (esperado === 'incierto') {
+            assert.equal(r2.status, 409, nombre); assert.equal(r2.json.code, 'payment_uncertain'); assert.equal(ok.salidas.mp.filter(x => x.tipo === 'preferencia').length, 0)
+            assert.equal((await incidencias()).filter(x => x.reservation_id === id && x.motivo === 'enlace_incierto').length, 1)
+        } else assert.equal(r2.status, 200, nombre)
+        f.restaurar(); ok.restaurar()
+    }
+})
+
+test('14. intento propietario: una respuesta antigua no libera ni pisa a otro intento ni a un pago aprobado', async () => {
+    const id = await reserva()
+    const adq = async () => (await pg.root.query("select public.core_pago_adquirir($1,'tarjeta',120) r", [id])).rows[0].r
+    const marcar = async (estado, intento, ref = null) => (await pg.root.query('select public.core_pago_marcar($1,$2,$3,null,$4,$5) r', [id, estado, ref, 'propio', intento])).rows[0].r
+    const a = await adq(); assert.equal(a.ok, true)
+    assert.equal(await marcar('liberado', a.intento), 'ok')
+    const b = await adq(); assert.equal(b.ok, true); assert.notEqual(b.intento, a.intento)
+    // la respuesta tardía del intento A intenta liberar / marcar incierto el intento B
+    assert.equal(await marcar('liberado', a.intento), 'obsoleto')
+    assert.equal(await marcar('incierto', a.intento), 'obsoleto')
+    assert.equal(await marcar('liberado', null), 'obsoleto', 'sin identificación del intento no se modifica')
+    assert.equal((await lock(id)).estado, 'en_curso')
+    // el intento B resulta aprobado: una respuesta antigua no lo degrada
+    assert.equal(await marcar('aprobado', b.intento, 'P-1'), 'ok')
+    assert.equal(await marcar('liberado', b.intento), 'obsoleto')
+    assert.equal(await marcar('incierto', a.intento), 'obsoleto')
+    const l = await lock(id); assert.equal(l.estado, 'aprobado'); assert.equal(l.payment_ref, 'P-1')
+    // un segundo aprobado distinto no pisa al primero
+    assert.equal(await marcar('aprobado', a.intento, 'P-2'), 'otro_pago')
+    assert.equal((await lock(id)).payment_ref, 'P-1')
 })
 
 test('4b. si el cobro «incierto» sí se realizó, el reintento lo reconoce y NO cobra otra vez', async () => {
@@ -236,6 +324,7 @@ test('B2. aprobado y aplicado: el correo y el aviso salen solo cuando el pago co
     assert.equal(r.json.status, 'approved')
     const x = await fila(id)
     assert.equal(x.status, 'confirmed'); assert.equal(x.payment_id, String(r.json.payment_id))
+    for (let i = 0; i < 50 && !f.salidas.resend.some(e => e.to?.includes('pagador@prueba.test')); i++) await espera(40)
     assert.equal(f.salidas.resend.filter(e => e.to?.includes('pagador@prueba.test')).length, 1)
     assert.equal((await lock(id)).estado, 'aprobado'); assert.equal((await incidencias()).length, 0)
     f.restaurar()

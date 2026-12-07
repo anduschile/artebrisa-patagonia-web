@@ -90,10 +90,10 @@ test('10. create-payment: reserva vencida, cancelada o ya pagada no genera enlac
     f.restaurar()
 })
 
-test('12. fallo al generar el enlace: la solicitud queda vigente y sin enlace, el reintento funciona y no duplica reservas', async () => {
+test('12. rechazo definitivo (4xx) al generar el enlace: la solicitud queda vigente y sin enlace, el reintento funciona y no duplica reservas', async () => {
     const id = await reserva()
     let falla = true
-    const f = await cargarFuncion('create-payment', pg, { mp: { crearPreferencia: () => (falla ? new Response('{"message":"boom"}', { status: 500 }) : new Response(JSON.stringify({ id: 'pref-ok', init_point: 'https://mp.test/ok' }), { status: 201 })) } })
+    const f = await cargarFuncion('create-payment', pg, { mp: { crearPreferencia: () => (falla ? new Response('{"message":"boom"}', { status: 400 }) : new Response(JSON.stringify({ id: 'pref-ok', init_point: 'https://mp.test/ok' }), { status: 201 })) } })
     const r1 = await f.llamar({ reservation_id: id })
     assert.equal(r1.status, 502)
     let r = await fila(id)
@@ -115,6 +115,7 @@ test('9/15. process-payment aprobado: confirma con el total del servidor, avisa 
     assert.equal(x.status, 'confirmed'); assert.equal(x.payment_status, 'paid'); assert.equal(x.paid_amount, 200000); assert.equal(x.payment_id, String(porClave.get(f.salidas.mp[0].headers['X-Idempotency-Key'])))
     assert.equal(f.salidas.mp[0].body.transaction_amount, 200000)
     assert.equal(f.salidas.notify.length, 1)
+    for (let i = 0; i < 50 && !f.salidas.resend.some(e => e.to?.includes('pagador@prueba.test')); i++) await new Promise(r => setTimeout(r, 40)) // el correo se envía sin esperar la respuesta
     assert.equal(f.salidas.resend.filter(e => e.to?.includes('pagador@prueba.test')).length, 1)
     const at = await intentos()
     assert.equal(at.length, 1); assert.equal(at[0].mp_status, 'approved'); assert.equal(at[0].reservation_id, id)

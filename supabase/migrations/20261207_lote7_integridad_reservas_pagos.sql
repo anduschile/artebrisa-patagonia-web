@@ -145,6 +145,9 @@ create table if not exists public.core_payment_locks (
     estado text not null check (estado in ('en_curso', 'incierto', 'pendiente', 'enlace', 'aprobado', 'liberado')),
     payment_ref text,
     expira_at timestamptz,
+    -- Identificador del intento propietario: solo él puede cambiar el estado (una respuesta antigua no pisa a otro intento).
+    intento uuid not null default gen_random_uuid(),
+    iniciado_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
 alter table public.core_payment_locks enable row level security;
@@ -189,6 +192,7 @@ declare
     l record;
     v_ahora timestamptz := clock_timestamp();
     v_hold timestamptz;
+    v_intento uuid;
 begin
     if p_tipo not in ('tarjeta', 'enlace') then raise exception 'tipo de cobro invalido'; end if;
     -- La fila de la reserva se bloquea: serializa a todos los que quieren cobrar la MISMA reserva (tarjeta o enlace).
@@ -201,9 +205,10 @@ begin
 
     select * into l from core_payment_locks where reservation_id = p_res for update;
     if not found then
-        insert into core_payment_locks (reservation_id, tipo, estado, expira_at, updated_at)
-        values (p_res, p_tipo, 'en_curso', v_ahora + make_interval(secs => p_ttl_segundos), v_ahora);
-        return jsonb_build_object('ok', true, 'hold_hasta', v_hold);
+        v_intento := gen_random_uuid();
+        insert into core_payment_locks (reservation_id, tipo, estado, expira_at, intento, iniciado_at, updated_at)
+        values (p_res, p_tipo, 'en_curso', v_ahora + make_interval(secs => p_ttl_segundos), v_intento, v_ahora, v_ahora);
+        return jsonb_build_object('ok', true, 'hold_hasta', v_hold, 'intento', v_intento);
     end if;
 
     -- Un cobro «en curso» cuyo plazo venció sin resolverse es de resultado INCIERTO: no se asume que fracasó.
@@ -217,20 +222,27 @@ begin
     end if;
 
     if l.estado = 'liberado' then
-        update core_payment_locks set tipo = p_tipo, estado = 'en_curso', payment_ref = null,
+        v_intento := gen_random_uuid();
+        update core_payment_locks set tipo = p_tipo, estado = 'en_curso', payment_ref = null, intento = v_intento, iniciado_at = v_ahora,
                expira_at = v_ahora + make_interval(secs => p_ttl_segundos), updated_at = v_ahora where reservation_id = p_res;
-        return jsonb_build_object('ok', true, 'hold_hasta', v_hold);
+        return jsonb_build_object('ok', true, 'hold_hasta', v_hold, 'intento', v_intento);
     end if;
     return jsonb_build_object('ok', false, 'motivo',
         case l.estado when 'aprobado' then 'ya_pagada' when 'enlace' then 'enlace_vigente' else l.estado end,
-        'tipo', l.tipo, 'edad_s', extract(epoch from (v_ahora - l.updated_at))::int, 'ref', l.payment_ref);
+        'tipo', l.tipo, 'edad_s', extract(epoch from (v_ahora - l.updated_at))::int, 'ref', l.payment_ref,
+        'intento', l.intento, 'iniciado_at', l.iniciado_at);
 end;
 $$;
 
--- p_modo 'reclamar': transición atómica incierto → en_curso tras comprobar en Mercado Pago que no hubo pago.
--- p_modo 'propio': quien adquirió el derecho fija el resultado. 'webhook': avisos de Mercado Pago, que pueden llegar
--- tarde o desordenados: nunca degradan un pago aprobado ni pisan un cobro en vuelo u otro pago distinto.
-create or replace function public.core_pago_marcar(p_res uuid, p_estado text, p_ref text default null, p_expira timestamptz default null, p_modo text default 'propio')
+-- Transiciones del derecho de cobro, protegidas por el intento propietario.
+-- p_modo 'propio': solo el intento propietario (p_intento = el que devolvió core_pago_adquirir) puede cambiar el estado; una
+-- respuesta antigua (otro intento, o un pago ya aprobado) recibe 'obsoleto' y no modifica nada. Excepción: 'aprobado' es un hecho
+-- (dinero cobrado) y se registra siempre, salvo que ya haya otro pago aprobado distinto ('otro_pago').
+-- p_modo 'webhook': avisos de Mercado Pago, que pueden llegar tarde o desordenados: nunca degradan un pago aprobado ni pisan
+-- un cobro en vuelo u otro pago distinto.
+drop function if exists public.core_pago_marcar(uuid, text, text, timestamptz, text);
+create or replace function public.core_pago_marcar(p_res uuid, p_estado text, p_ref text default null, p_expira timestamptz default null,
+                                                   p_modo text default 'propio', p_intento uuid default null)
 returns text
 language plpgsql
 security definer
@@ -241,25 +253,48 @@ declare
     v_ahora timestamptz := clock_timestamp();
 begin
     if p_estado not in ('en_curso', 'incierto', 'pendiente', 'enlace', 'aprobado', 'liberado') then raise exception 'estado invalido'; end if;
+    if p_modo not in ('propio', 'webhook') then raise exception 'modo invalido'; end if;
     perform 1 from core_reservations where id = p_res for update;
     select * into l from core_payment_locks where reservation_id = p_res for update;
     if not found then return 'sin_lock'; end if;
 
-    if p_modo = 'reclamar' then
-        -- Un cobro de resultado incierto, ya aclarado como «sin pago», lo reclama UN solo solicitante (los demás ven en_curso).
-        if l.estado <> 'incierto' then return 'obsoleto'; end if;
-    elsif p_modo = 'webhook' then
-        if p_estado = 'aprobado' then
-            if l.estado = 'aprobado' and l.payment_ref is distinct from p_ref then return 'otro_pago'; end if;
-        else
-            if l.estado in ('en_curso', 'aprobado') then return 'obsoleto'; end if;
-            if l.payment_ref is not null and l.payment_ref <> p_ref then return 'obsoleto'; end if;
-            if l.estado = 'liberado' then return 'obsoleto'; end if;
-            if l.estado = 'enlace' and p_estado = 'liberado' then return 'enlace_conservado'; end if;
-        end if;
+    if p_estado = 'aprobado' then
+        if l.estado = 'aprobado' and l.payment_ref is distinct from p_ref then return 'otro_pago'; end if;
+    elsif p_modo = 'propio' then
+        if l.estado = 'aprobado' then return 'obsoleto'; end if;
+        if p_intento is null or l.intento is distinct from p_intento then return 'obsoleto'; end if;
+    else
+        if l.estado in ('en_curso', 'aprobado') then return 'obsoleto'; end if;
+        if l.payment_ref is not null and l.payment_ref <> p_ref then return 'obsoleto'; end if;
+        if l.estado = 'liberado' then return 'obsoleto'; end if;
+        -- Un rechazo por aviso no prueba que ESE intento incierto fracasó (puede ser de otro intento): no libera.
+        if l.estado = 'incierto' and p_estado = 'liberado' then return 'obsoleto'; end if;
+        if l.estado = 'enlace' and p_estado = 'liberado' then return 'enlace_conservado'; end if;
     end if;
     update core_payment_locks set estado = p_estado, payment_ref = coalesce(p_ref, payment_ref),
            expira_at = coalesce(p_expira, expira_at), updated_at = v_ahora where reservation_id = p_res;
+    return 'ok';
+end;
+$$;
+
+-- Resolución administrativa: tras comprobar EN EL PANEL de Mercado Pago que no hay cobro (ni aprobado ni pendiente) de esa reserva,
+-- libera un derecho de cobro bloqueado (incierto / pendiente / en curso). Deja constancia en core_payment_incidents.
+create or replace function public.core_pago_liberar_admin(p_res uuid, p_nota text)
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare l record;
+begin
+    perform 1 from core_reservations where id = p_res for update;
+    select * into l from core_payment_locks where reservation_id = p_res for update;
+    if not found then return 'sin_lock'; end if;
+    if l.estado = 'aprobado' then return 'ya_aprobado'; end if;
+    update core_payment_locks set estado = 'liberado', updated_at = clock_timestamp() where reservation_id = p_res;
+    insert into core_payment_incidents (reservation_id, payment_id, motivo, origen, detalle)
+    values (p_res, 'admin:' || p_res::text || ':' || l.intento::text, 'liberacion_administrativa', 'admin', left(p_nota, 500))
+    on conflict (payment_id, motivo) do nothing;
     return 'ok';
 end;
 $$;
@@ -281,8 +316,10 @@ end;
 $$;
 
 revoke all on function public.core_pago_adquirir(uuid, text, integer) from public, anon, authenticated;
-revoke all on function public.core_pago_marcar(uuid, text, text, timestamptz, text) from public, anon, authenticated;
+revoke all on function public.core_pago_marcar(uuid, text, text, timestamptz, text, uuid) from public, anon, authenticated;
+revoke all on function public.core_pago_liberar_admin(uuid, text) from public, anon, authenticated;
 revoke all on function public.core_incidente_registrar(uuid, text, text, numeric, text, text, text) from public, anon, authenticated;
 grant execute on function public.core_pago_adquirir(uuid, text, integer) to service_role;
-grant execute on function public.core_pago_marcar(uuid, text, text, timestamptz, text) to service_role;
+grant execute on function public.core_pago_marcar(uuid, text, text, timestamptz, text, uuid) to service_role;
+grant execute on function public.core_pago_liberar_admin(uuid, text) to service_role;
 grant execute on function public.core_incidente_registrar(uuid, text, text, numeric, text, text, text) to service_role;
