@@ -23,6 +23,8 @@ import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
+import { extraerFicha, bloqueContinuidad, type Ficha } from './continuidad.ts'
+import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -642,7 +644,7 @@ const DERIVAR_MARKER_REGEX = /##DERIVAR##([\s\S]*)$/
  * llamador debe usar `body` como fallback, exactamente igual que siempre.
  */
 function parseDerivar(text: string):
-    | { success: true; data: { resumen: string } }
+    | { success: true; data: { resumen: string; tipo?: TipoMotivo } }
     | { success: false } {
 
     const match = text.match(DERIVAR_MARKER_REGEX)
@@ -664,7 +666,8 @@ function parseDerivar(text: string):
             return { success: false }
         }
 
-        return { success: true, data }
+        // `tipo` (opcional) sólo se acepta si pertenece al conjunto cerrado de motivos; cualquier otro valor se ignora.
+        return { success: true, data: { resumen: data.resumen, ...(esTipoMotivo(data.tipo) ? { tipo: data.tipo } : {}) } }
     } catch (e) {
         console.error(`[whatsapp-bot] parseDerivar: JSON inválido o truncado (largo=${candidate.length}): ${errorSeguro(e)}`)
         return { success: false }
@@ -1789,12 +1792,18 @@ function shouldSendClaudeFailureAlert(conversationId: string, now = Date.now()):
  * notificación (Resend/Twilio caídos) solo se loguea, nunca lanza excepción ni impide la
  * respuesta al huésped.
  */
+function escapeHtml(s: string): string {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
 async function notificarDerivacionAKarina(
     displayName: string,
     phone: string,
     conversationId: string,
     notificationText: string,
-    sendEmail = true
+    sendEmail = true,
+    // Lote 6.6: cuerpo del correo con el resumen estructurado (texto + HTML ya escapado). Sin él, el correo histórico de siempre.
+    resumenCorreo?: { texto: string; html: string }
 ): Promise<void> {
     if (sendEmail) {
         try {
@@ -1810,8 +1819,8 @@ async function notificarDerivacionAKarina(
                         from: SENDER_EMAIL,
                         to: [RECIPIENT_EMAIL],
                         subject: 'Chat requiere atención humana',
-                        text: `El chat con ${displayName} (${phone}) requiere atención humana.\n\nÚltimo mensaje: "${notificationText}"`,
-                        html: `<p>El chat con <strong>${displayName}</strong> (${phone}) requiere atención humana.</p><p>Último mensaje: <em>${notificationText}</em></p>`,
+                        text: resumenCorreo ? `El chat con ${displayName} (${phone}) requiere atención humana.\n\n${resumenCorreo.texto}` : `El chat con ${displayName} (${phone}) requiere atención humana.\n\nÚltimo mensaje: "${notificationText}"`,
+                        html: resumenCorreo ? `<p>El chat con <strong>${escapeHtml(displayName)}</strong> (${escapeHtml(phone)}) requiere atención humana.</p>${resumenCorreo.html}` : `<p>El chat con <strong>${displayName}</strong> (${phone}) requiere atención humana.</p><p>Último mensaje: <em>${notificationText}</em></p>`,
                     }),
                 }).then(resp => {
                     if (resp.ok) {
@@ -2175,9 +2184,53 @@ Deno.serve(async (req: Request) => {
     }
 
     // Aviso a Karina (correo + WhatsApp con la plantilla aprobada): mismos canales de siempre; solo se registra que ya se avisó.
-    async function notificarKarina(texto: string, sendEmail = true): Promise<void> {
+    // Lote 6.6: además arma el resumen estructurado (plantilla determinística, sin llamada al modelo), lo deja en el panel como mensaje
+    // interno (role 'system', que el historial del bot no lee) y lo usa en el correo; a WhatsApp va la versión corta en la misma variable
+    // de la plantilla aprobada. UNA sola notificación por turno: las llamadas siguientes se omiten. Los logs no llevan datos personales.
+    let fichaTurno: Ficha | null = null
+    let avisoKarinaEnviado = false
+    let reservaPagoTurno: 'solicitud_creada_pago_pendiente' | 'sin_reserva_en_este_turno' | undefined
+    async function notificarKarina(texto: string, sendEmail = true, motivo: MotivoDerivacion = { tipo: 'otro' }): Promise<void> {
         derivacionNotificadaEnTurno = true
-        await notificarDerivacionAKarina(profileName || phone, phone, conversation.id, texto, sendEmail)
+        if (avisoKarinaEnviado) {
+            console.log(`[whatsapp-bot] aviso a Karina omitido: ya se avisó en este turno conversation_id=${conversation.id}`)
+            return
+        }
+        avisoKarinaEnviado = true
+        let resumen: ReturnType<typeof construirResumen> | null = null
+        try {
+            resumen = construirResumen({
+                ficha: fichaTurno ?? extraerFicha([], getTodayInChile()),
+                busquedas: [...busquedasDelTurno.values()],
+                motivo,
+                ultimoMensaje: body,
+                perfil: profileName || undefined,
+                telefono: phone,
+                reservaPago: reservaPagoTurno,
+            })
+        } catch (e) {
+            console.error(`[whatsapp-bot] resumen_derivacion_fallo: ${errorSeguro(e)} conversation_id=${conversation.id}`)
+        }
+        if (resumen) {
+            // Panel administrativo: estructura existente (core_chat_messages admite role 'system'); mejor esfuerzo.
+            // Lote 6.2B: cada efecto nuevo verifica antes la vigencia del turno (lock propio y conversación no tomada por otra vía).
+            if (!(await puedoActuar('resumen_panel'))) {
+                console.warn(`[whatsapp-bot] turno obsoleto: resumen no guardado ni notificado conversation_id=${conversation.id}`)
+                return
+            }
+            try {
+                const { error: panelErr } = await supabase.from('core_chat_messages').insert({ conversation_id: conversation.id, role: 'system', content: resumen.texto })
+                if (panelErr) console.error(`[whatsapp-bot] resumen_panel_fallo: ${errorSeguro(panelErr)} conversation_id=${conversation.id}`)
+            } catch (e) {
+                console.error(`[whatsapp-bot] resumen_panel_excepcion: ${errorSeguro(e)} conversation_id=${conversation.id}`)
+            }
+            console.log(`[whatsapp-bot] resumen_derivacion motivo=${motivo.tipo} chars=${resumen.texto.length} chars_corto=${resumen.corto.length} conversation_id=${conversation.id}`)
+        }
+        if (!(await puedoActuar('aviso_karina'))) {
+            console.warn(`[whatsapp-bot] turno obsoleto: aviso a Karina descartado conversation_id=${conversation.id}`)
+            return
+        }
+        await notificarDerivacionAKarina(profileName || phone, phone, conversation.id, resumen ? resumen.corto : texto, sendEmail, resumen ? { texto: resumen.texto, html: resumen.html } : undefined)
     }
 
     const statusAfterLock = await leerEstadoConversacion()
@@ -2252,10 +2305,28 @@ Deno.serve(async (req: Request) => {
     // Ambos bloques de contexto ahora usan el mismo identificador (code)
     const availabilityCtx = formatAvailabilityContext(availability ?? [], unitCodeMap)
     const unitsCtx = await buildUnitsContext(supabase, activeUnits)
-    const systemPrompt = SYSTEM_PROMPT_TEMPLATE
+    let systemPrompt = SYSTEM_PROMPT_TEMPLATE
         .replace('{context_tarifas}', unitsCtx)
         .replace('{context_disponibilidad}', availabilityCtx)
         .replace('{fecha_actual}', getTodayInChile())
+
+    // ── Lote 6.5: continuidad de la conversación ──
+    // Ficha determinística (sin llamadas al modelo, sin persistencia) con lo que el huésped YA dijo en esta sesión; se agrega al prompt
+    // para que no se vuelva a pedir. Mejor esfuerzo: un error de extracción nunca interrumpe el turno. El log no lleva valores.
+    try {
+        fichaTurno = extraerFicha(
+            sessionMessages.map(m => ({ role: m.role as string, content: String(m.content ?? ''), created_at: String(m.created_at ?? '') })),
+            getTodayInChile(),
+            activeUnits.map(u => ({ code: u.code, name: u.name, unit_type: u.unit_type, base_price: u.base_price })),
+        )
+        const bloqueCont = bloqueContinuidad(fichaTurno)
+        if (bloqueCont) systemPrompt += `
+
+${bloqueCont}`
+        console.log(`[whatsapp-bot] continuidad: fechas=${!!fichaTurno.checkIn}/${!!fichaTurno.checkOut} personas=${fichaTurno.total !== undefined || fichaTurno.adultos !== undefined} nombre=${!!fichaTurno.nombre} unidad=${!!fichaTurno.unidad} cambios=${fichaTurno.cambios.fechas || fichaTurno.cambios.personas || fichaTurno.cambios.unidad} bloque_chars=${bloqueCont.length}`)
+    } catch (e) {
+        console.error(`[whatsapp-bot] continuidad_fallo: ${errorSeguro(e)} conversation_id=${conversation.id}`)
+    }
 
     console.log(`[whatsapp-bot] prompt_stats: prompt_chars=${systemPrompt.length} disponibilidad_chars=${availabilityCtx.length} disponibilidad_lineas=${availabilityCtx.split('\n').length}`)
 
@@ -2327,7 +2398,7 @@ Deno.serve(async (req: Request) => {
         if (!aviso.obsoleto) {
             // (b) Pasar a humano y (c) notificar a Karina con la derivación que ya existe
             if ((await marcarConversacionHumana()) !== 'obsoleto') {
-                await notificarKarina(`Falla técnica del bot (API de Claude): el huésped no recibió respuesta automática. Último mensaje del huésped: "${body}"`, true)
+                await notificarKarina(`Falla técnica del bot (API de Claude): el huésped no recibió respuesta automática. Último mensaje del huésped: "${body}"`, true, { tipo: 'falla_servicio' })
             }
         }
 
@@ -2463,7 +2534,7 @@ Deno.serve(async (req: Request) => {
 
             if (!recuperada) {
                 const resumen = `Respuesta automática inválida del bot (códigos: ${inicial.codigos.join('+')}; recuperación: ${resultado}). Último mensaje del huésped: "${body.replace(/\s+/g, ' ').slice(0, 250)}"`
-                assistantText = `${textoRespaldo(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen })}`
+                assistantText = `${textoRespaldo(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen, tipo: 'respuesta_invalida' })}`
                 enviarAlertaTecnicaAJose('Fallo: respuesta inválida del modelo sin recuperación', `${inicial.codigos.join('+')} / ${resultado}`, phone, conversation.id)
             }
         }
@@ -2513,7 +2584,7 @@ Deno.serve(async (req: Request) => {
         } catch (e) {
             const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
             console.error(`[whatsapp-bot] Guardián de promesa sin marcador: corrección falló (${reason}), se deriva a humano conversation_id=${conversation.id}`)
-            assistantText = 'Dame un momento, ya te contacto con la información 🙂 ##DERIVAR##'
+            assistantText = 'Dame un momento, ya te contacto con la información 🙂 ##DERIVAR##' + JSON.stringify({ resumen: 'El asistente prometió verificar algo y no pudo resolverlo', tipo: 'no_verificable' })
 
             enviarAlertaTecnicaAJose('Fallo: guardián de promesa sin marcador', reason, phone, conversation.id)
         } finally {
@@ -2564,7 +2635,7 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
             console.log(`[whatsapp-bot] verificacion_comercial: correccion=${resultado} conversation_id=${conversation.id}`)
             if (!corregida) {
                 const resumen = `Respuesta del bot con disponibilidad, ocupación o precio sin verificar (motivos: ${hallazgo.motivos.join('+')}; corrección: ${resultado}). Último mensaje del huésped: "${body.replace(/\s+/g, ' ').slice(0, 250)}"`
-                assistantText = `${T.noVerificable(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen })}`
+                assistantText = `${T.noVerificable(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen, tipo: 'no_verificable' })}`
                 enviarAlertaTecnicaAJose('Fallo: afirmación comercial sin verificar', `${hallazgo.motivos.join('+')} / ${resultado}`, phone, conversation.id)
             }
         }
@@ -2604,7 +2675,8 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         }
         derivacionTurnoHecha = true
 
-        await notificarKarina(`Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`, true)
+        const motivoTipo: TipoMotivo = tipo === 'PROMESA_EQUIPO' ? 'promesa_equipo' : (tipo === 'RESPUESTA_INVALIDA' || tipo === 'VACIO_FINAL') ? 'respuesta_invalida' : 'no_verificable'
+        await notificarKarina(`Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`, true, { tipo: motivoTipo })
 
         return { text: texto, usedFallback: true }
     }
@@ -2777,7 +2849,8 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
             if ((await marcarConversacionHumana()) === 'obsoleto') return { text, usedFallback: false }
             await notificarKarina(
                 `Grupo de ${guests} personas (${checkIn} → ${checkOut}) que supera la capacidad de la unidad más grande (${maxCap}): requiere evaluar una combinación de alojamientos. Último mensaje del huésped: "${body}"`,
-                true
+                true,
+                { tipo: 'grupo_grande', detalle: `Grupo de ${guests} personas (${checkIn} → ${checkOut}); la unidad más grande admite ${maxCap}` }
             )
         }
         return { text, usedFallback: false }
@@ -3319,6 +3392,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
 
         if (paymentResult.success) {
             // ✅ Éxito: agregar confirmación con link de pago
+            reservaPagoTurno = 'solicitud_creada_pago_pendiente' // Lote 6.6: único estado de reserva/pago que el sistema conoce con certeza
             const montoStr = paymentResult.monto?.toLocaleString('es-CL', {
                 style: 'currency',
                 currency: 'CLP',
@@ -3369,7 +3443,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
             }
 
             if (!assistantText.includes('##DERIVAR##')) {
-                await notificarKarina(`Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`, false)
+                await notificarKarina(`Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`, false, { tipo: 'reserva_incompleta' })
             }
         }
     } else if (parseResult.reason === 'invalid_json') {
@@ -3402,7 +3476,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         }
 
         if (!assistantText.includes('##DERIVAR##')) {
-            await notificarKarina(`Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`, false)
+            await notificarKarina(`Reserva que el bot no pudo completar (el huésped ya había confirmado sus datos). Último mensaje del huésped: "${body}"`, false, { tipo: 'reserva_incompleta' })
         }
     }
     // Si parseResult.reason === 'no_marker': no hacer nada especial, continuar
@@ -3432,79 +3506,9 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
             console.warn(`[whatsapp-bot] turno obsoleto: ##DERIVAR## descartado sin notificar conversation_id=${conversation.id}`)
             return twimlEmpty()
         }
-        derivacionNotificadaEnTurno = true
-
-        const displayName = profileName || phone
-
-        const resendKey = Deno.env.get('RESEND_API_KEY') ?? ''
-        if (resendKey) {
-            await fetch('https://api.resend.com/emails', {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${resendKey}`,
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    from: SENDER_EMAIL,
-                    to: [RECIPIENT_EMAIL],
-                    subject: 'Chat requiere atención humana',
-                    text: `El chat con ${displayName} (${phone}) requiere atención humana.\n\nÚltimo mensaje: "${notificationText}"`,
-                    html: `<p>El chat con <strong>${displayName}</strong> (${phone}) requiere atención humana.</p><p>Último mensaje: <em>${notificationText}</em></p>`,
-                }),
-            }).then(resp => {
-                if (resp.ok) {
-                    console.log(`[whatsapp-bot] Email de derivación enviado a Resend OK conversation_id=${conversation.id}`)
-                } else {
-                    console.error(`[whatsapp-bot] Resend respondió con error al enviar email de derivación: ${resp.status}`)
-                }
-            }).catch(e => console.error(`Resend error: ${errorSeguro(e)}`))
-        }
-
-        // Notificar a Karina por WhatsApp (fire-and-forget) usando la plantilla aprobada
-        // 'derivacion_humano_v1' — Karina normalmente no le escribió al bot en las últimas
-        // 24h, así que un mensaje de texto libre (Body) falla con Twilio error 63016.
-        try {
-            const karinasPhone = Deno.env.get('KARINA_WHATSAPP_PHONE') ?? '+56958383166'
-
-            const accountSid = Deno.env.get('TWILIO_ACCOUNT_SID') ?? ''
-            const twilioAuthToken = Deno.env.get('TWILIO_AUTH_TOKEN') ?? ''
-            const fromNumber = Deno.env.get('TWILIO_WHATSAPP_FROM') ?? ''
-
-            if (accountSid && twilioAuthToken && fromNumber) {
-                const twilioUrl = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`
-                const contentVariables = JSON.stringify({
-                    '1': displayName,
-                    '2': phone,
-                    '3': notificationText,
-                })
-
-                // IMPORTANTE: Twilio exige que 'Body' esté COMPLETAMENTE AUSENTE del
-                // request cuando se usa ContentSid — no basta con dejarlo vacío o null.
-                const twilioBody = new URLSearchParams({
-                    From: fromNumber,
-                    To: `whatsapp:${karinasPhone}`,
-                    ContentSid: TWILIO_CONTENT_SID_DERIVACION_HUMANO,
-                    ContentVariables: contentVariables,
-                })
-
-                await fetch(twilioUrl, {
-                    method: 'POST',
-                    headers: {
-                        'Authorization': 'Basic ' + btoa(`${accountSid}:${twilioAuthToken}`),
-                        'Content-Type': 'application/x-www-form-urlencoded',
-                    },
-                    body: twilioBody.toString(),
-                }).then(resp => {
-                    if (resp.ok) {
-                        console.log(`[whatsapp-bot] Notificación de derivación a Karina enviada por WhatsApp OK conversation_id=${conversation.id}`)
-                    } else {
-                        console.error(`[whatsapp-bot] Twilio respondió con error al notificar a Karina (DERIVAR): ${resp.status}`)
-                    }
-                }).catch(e => console.error(`[whatsapp-bot] Error notificando a Karina (DERIVAR): ${errorSeguro(e)}`))
-            }
-        } catch (e) {
-            console.error(`[whatsapp-bot] Exception notificando a Karina (DERIVAR): ${errorSeguro(e)}`)
-        }
+        // Lote 6.6: la notificación (correo + plantilla de WhatsApp) y el resumen estructurado pasan por notificarKarina: un único aviso por turno.
+        // Misma plantilla aprobada y mismos destinatarios que antes; el texto breve del modelo (si lo hay) se conserva como nota no verificada.
+        await notificarKarina(notificationText, true, { tipo: derivarParsed.success ? (derivarParsed.data.tipo ?? 'solicitud_modelo') : 'solicitud_modelo', detalle: derivarParsed.success ? derivarParsed.data.resumen : undefined })
     }
 
     // ── 12. Validar ##FECHA_MENCIONADA## (post-procesamiento centralizado) ───
@@ -3550,7 +3554,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         if ((await marcarConversacionHumana()) === 'obsoleto') return
 
         if (!shouldDerive) {
-            await notificarKarina(`Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`, true)
+            await notificarKarina(`Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`, true, { tipo: 'respuesta_invalida' })
         }
     }
 

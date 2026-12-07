@@ -27,6 +27,8 @@ export async function getConversations() {
 
     const lastMsg = {}
     for (const msg of msgs || []) {
+        // Los mensajes internos (role 'system': resumen de derivación) no son mensajes de la conversación: no van a la vista previa.
+        if (msg.role === 'system') continue
         if (!lastMsg[msg.conversation_id]) lastMsg[msg.conversation_id] = msg
     }
 
