@@ -19,8 +19,9 @@ test('el system prompt incluye las reglas nuevas en su lugar y deja intactas 5e 
     const i5h = sys.indexOf('\n5h. GRUPOS Y UNIDADES LIBRES:')
     const i6 = sys.indexOf('\n6. GENERACIÓN DE RESERVA')
     assert.ok(i5g > 0 && i5h > i5g && i5h < i6, '5h entre 5g y 6')
-    assert.match(sys, /comprueba la condición de solapamiento de la instrucción 5 para ESA unidad/)
-    assert.match(sys, /sin marcador y sin frases de espera, y ofrécele revisar otras fechas\./)
+    // Lote 6.4: 5h ya no manda leer el bloque de disponibilidad; el servidor decide qué unidades están libres y cuáles caben.
+    assert.match(sys, /nunca decidas tú qué unidades están libres ni cuáles caben/)
+    assert.match(sys, /REGLA DE ORO: nunca afirmes ni niegues por tu cuenta que una unidad está libre u ocupada/)
 
     const i10c = sys.indexOf('\n10c. ESTADO DE PAGO')
     const i10d = sys.indexOf('\n10d. Si le dices al huésped que el equipo le responderá o le escribirá, SIEMPRE incluye')
