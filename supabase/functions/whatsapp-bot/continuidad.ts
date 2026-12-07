@@ -1,0 +1,419 @@
+// Lote 6.5 — Continuidad de la conversación (módulo puro: sin Deno, sin red, sin base de datos; se prueba en Node).
+//
+// Objetivo: que el bot no vuelva a pedir lo que el huésped YA dijo. El servidor extrae, de forma determinística y SIN llamadas
+// adicionales al modelo, la «ficha» de la conversación a partir de los mensajes de la sesión (los que el bot ya carga) y la entrega al
+// modelo como contexto. La ficha NO es una verificación: disponibilidad, capacidad y precio siguen saliendo sólo de los marcadores.
+//
+// Principios:
+//  · Sólo se extrae lo que el huésped escribió (explícito) o lo que se deduce de una expresión suya como «mañana» (interpretado).
+//  · Ante ambigüedad o contradicción dentro de un mismo mensaje no se elige: el dato queda pendiente (se pregunta sólo eso).
+//  · El dato más reciente reemplaza al anterior (corrección del huésped) y se registra que hubo un cambio.
+//  · Nada se persiste: la ficha se recalcula en cada turno desde el historial (sin migraciones ni estructuras nuevas).
+import type { Idioma } from './alternativas.ts'
+import { detectarIdiomaHuesped } from './response-validator.ts'
+import { unidadesMencionadas, esFechaReal, type UnidadCatalogo } from './verificacion-comercial.ts'
+
+export type Origen = 'explicito' | 'interpretado'
+
+export interface Ficha {
+    nombre?: string
+    idioma: Idioma
+    checkIn?: string
+    checkOut?: string
+    /** 'interpretado' si alguna de las fechas salió de una expresión relativa («mañana», «una noche»…) */
+    fechasOrigen?: Origen
+    /** el último mensaje con fechas traía más de un rango distinto: no se eligió ninguno */
+    fechasAmbiguas?: boolean
+    adultos?: number
+    ninos?: number
+    total?: number
+    /** la composición (adultos/niños/total) es contradictoria: no se usa y se pide aclarar */
+    personasAmbiguas?: boolean
+    /** el huésped indicó edades de los niños */
+    edadesNinos?: boolean
+    unidad?: { code: string; name: string }
+    preferencias: string[]
+    /** el huésped modificó antes un dato ya entregado: cualquier verificación o cotización previa dejó de ser vigente */
+    cambios: { fechas: boolean; personas: boolean; unidad: boolean }
+}
+
+export interface MensajeHistorial { role: 'user' | 'assistant' | string; content: string }
+
+const norm = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+
+// ── Fechas ──────────────────────────────────────────────────────────────────
+
+const MES: Record<string, number> = {
+    enero: 1, febrero: 2, marzo: 3, abril: 4, mayo: 5, junio: 6, julio: 7, agosto: 8, septiembre: 9, setiembre: 9, octubre: 10, noviembre: 11, diciembre: 12,
+    january: 1, february: 2, march: 3, april: 4, may: 5, june: 6, july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
+    jan: 1, feb: 2, mar: 3, apr: 4, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12,
+    januar: 1, februar: 2, marz: 3, mai: 5, juni: 6, juli: 7, oktober: 10, dezember: 12,
+    janeiro: 1, fevereiro: 2, junho: 6, julho: 7, setembro: 9, outubro: 10, novembro: 11, dezembro: 12,
+}
+const MES_RE = Object.keys(MES).sort((a, b) => b.length - a.length).join('|')
+const SEP = '(?:al|a|to|until|through|bis|ate|hasta|au|-|–|—)'
+const DE = '(?:de\\s+|of\\s+|do\\s+|d[ae]\\s+)?'
+
+const NUM_PALABRA: Record<string, number> = {
+    un: 1, uno: 1, una: 1, one: 1, eine: 1, einen: 1, ein: 1, um: 1, uma: 1,
+    dos: 2, two: 2, zwei: 2, duas: 2, dois: 2,
+    tres: 3, three: 3, drei: 3,
+    cuatro: 4, four: 4, vier: 4, quatro: 4,
+    cinco: 5, five: 5, funf: 5, fuenf: 5,
+    seis: 6, six: 6, sechs: 6,
+    siete: 7, seven: 7, sieben: 7, sete: 7,
+    ocho: 8, eight: 8, acht: 8, oito: 8,
+    nueve: 9, nine: 9, neun: 9, nove: 9,
+    diez: 10, ten: 10, zehn: 10, dez: 10,
+}
+const NUM_RE = `\\d{1,2}|${Object.keys(NUM_PALABRA).join('|')}`
+const aNumero = (s: string): number | null => /^\d+$/.test(s) ? Number(s) : (NUM_PALABRA[s] ?? null)
+
+const pad = (n: number) => String(n).padStart(2, '0')
+const ymd = (y: number, m: number, d: number) => `${y}-${pad(m)}-${pad(d)}`
+
+export function sumarDias(fecha: string, dias: number): string {
+    const d = new Date(`${fecha}T00:00:00Z`)
+    d.setUTCDate(d.getUTCDate() + dias)
+    return d.toISOString().slice(0, 10)
+}
+
+/** Primera fecha d/m que cae el día `desde` o después (el huésped no escribe el año: se toma la próxima ocurrencia). */
+function proximaFecha(d: number, m: number, desde: string): string | null {
+    const y0 = Number(desde.slice(0, 4))
+    for (const y of [y0, y0 + 1]) {
+        const f = ymd(y, m, d)
+        if (esFechaReal(f) && f >= desde) return f
+    }
+    return null
+}
+
+type FechasMensaje = { checkIn?: string; checkOut?: string; noches?: number; origen: Origen; ambiguas: boolean } | null
+
+/** Fechas que un único mensaje del huésped expresa. `ambiguas`: más de un rango distinto (no se elige ninguno). */
+export function fechasDelMensaje(texto: string, hoy: string): FechasMensaje {
+    const t = norm(texto)
+    const rangos = new Set<string>()
+    let origen: Origen = 'explicito'
+
+    const agregar = (d1: number, m1: number | null, d2: number, m2: number) => {
+        const mi = m1 ?? m2
+        const inn = proximaFecha(d1, mi, hoy)
+        if (!inn) return
+        const out = proximaFecha(d2, m2, sumarDias(inn, 1))
+        if (out) rangos.add(`${inn}|${out}`)
+    }
+
+    // «del 10 al 12 de enero», «10 de enero al 12 de enero», «10 to 12 January», «10. bis 12. Januar»
+    const r1 = new RegExp(`(\\d{1,2})(?:\\.|st|nd|rd|th|o|º)?\\s*(?:${DE}(${MES_RE})\\b)?\\s*${SEP}\\s*(\\d{1,2})(?:\\.|st|nd|rd|th|o|º)?\\s*${DE}(${MES_RE})\\b`, 'g')
+    for (const x of t.matchAll(r1)) agregar(Number(x[1]), x[2] ? MES[x[2]] : null, Number(x[3]), MES[x[4]])
+    // «January 10 to 12», «Jan 10-12», «January 10 to February 2»
+    const r2 = new RegExp(`\\b(${MES_RE})\\.?\\s*(\\d{1,2})(?:st|nd|rd|th)?\\s*${SEP}\\s*(?:(${MES_RE})\\.?\\s*)?(\\d{1,2})\\b`, 'g')
+    for (const x of t.matchAll(r2)) agregar(Number(x[2]), MES[x[1]], Number(x[4]), x[3] ? MES[x[3]] : MES[x[1]])
+    // ISO: dos fechas
+    const iso = [...t.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/g)].map(x => x[0]).filter(esFechaReal)
+    if (iso.length >= 2) { const [a, b] = iso.slice(0, 2); if (a < b && a >= hoy) rangos.add(`${a}|${b}`) }
+    // d/m al d/m
+    const dm = [...t.matchAll(/\b(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.](\d{2,4}))?\b/g)]
+        .filter(x => !/^\d{4}-/.test(x[0]) && Number(x[2]) >= 1 && Number(x[2]) <= 12 && Number(x[1]) >= 1 && Number(x[1]) <= 31)
+    if (dm.length >= 2 && rangos.size === 0) agregar(Number(dm[0][1]), Number(dm[0][2]), Number(dm[1][1]), Number(dm[1][2]))
+
+    // Noches («2 noches», «for one night», «eine Nacht», «uma noite»)
+    let noches: number | undefined
+    const rn = new RegExp(`\\b(${NUM_RE})\\s*(?:noches?|nights?|naechte|nachte|nacht|noites?)\\b`)
+    const mn = t.match(rn)
+    if (mn) { const n = aNumero(mn[1]); if (n && n >= 1 && n <= 60) noches = n }
+
+    if (rangos.size > 1) return { origen, ambiguas: true }
+    if (rangos.size === 1) {
+        const [inn, out] = [...rangos][0].split('|')
+        return { checkIn: inn, checkOut: out, noches: Math.round((Date.parse(out) - Date.parse(inn)) / 86400000), origen, ambiguas: false }
+    }
+
+    // Fecha de entrada suelta («el 10 de enero», «January 10», «mañana»)
+    const sueltas = new Set<string>()
+    for (const x of t.matchAll(new RegExp(`\\b(\\d{1,2})(?:\\.|st|nd|rd|th|o|º)?\\s*${DE}(${MES_RE})\\b`, 'g'))) { const f = proximaFecha(Number(x[1]), MES[x[2]], hoy); if (f) sueltas.add(f) }
+    for (const x of t.matchAll(new RegExp(`\\b(${MES_RE})\\.?\\s*(\\d{1,2})(?:st|nd|rd|th)?\\b`, 'g'))) { const f = proximaFecha(Number(x[2]), MES[x[1]], hoy); if (f) sueltas.add(f) }
+    for (const x of t.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)) if (esFechaReal(x[0]) && x[0] >= hoy) sueltas.add(x[0])
+    if (sueltas.size === 0) {
+        // Relativas (sólo si no hay fecha de calendario): pasado mañana antes que mañana.
+        if (/\b(pasado manana|day after tomorrow|ubermorgen|uebermorgen|depois de amanha)\b/.test(t)) { sueltas.add(sumarDias(hoy, 2)); origen = 'interpretado' }
+        else if (/\b(manana|tomorrow|morgen|amanha)\b/.test(t)) { sueltas.add(sumarDias(hoy, 1)); origen = 'interpretado' }
+        else if (/\b(hoy|today|heute|hoje)\b/.test(t) && noches) { sueltas.add(hoy); origen = 'interpretado' }
+    }
+    if (sueltas.size > 1) return { origen, ambiguas: true }
+    if (sueltas.size === 1) {
+        const inn = [...sueltas][0]
+        if (noches) return { checkIn: inn, checkOut: sumarDias(inn, noches), noches, origen: 'interpretado', ambiguas: false }
+        return { checkIn: inn, origen, ambiguas: false }
+    }
+    if (noches) return { noches, origen: 'interpretado', ambiguas: false }
+    return null
+}
+
+// ── Personas ────────────────────────────────────────────────────────────────
+
+export interface PersonasMensaje { adultos?: number; ninos?: number; total?: number; edades?: boolean; ambiguas?: boolean }
+
+const ADULT = '(?:adultos?|adults?|erwachsene[rn]?|adulto|mayores)'
+const KID = '(?:ninos?|ninas?|chicos?|menores|ninitos?|children|child|kids?|kinder|kind|criancas?|filhos?|bebes?|babys?|babies|infants?)'
+const PERS = '(?:personas?|people|persons?|guests?|pax|personen|pessoas?|huespedes|viajeros|travell?ers)'
+
+/** Composición de grupo que expresa UN mensaje. Valores contradictorios dentro del mensaje → `ambiguas`. */
+export function personasDelMensaje(texto: string): PersonasMensaje | null {
+    const t = norm(texto)
+    const out: PersonasMensaje = {}
+    const num = (re: RegExp): number[] => [...t.matchAll(re)].map(x => aNumero(x[1])).filter((n): n is number => n !== null && n >= 0 && n <= 99)
+    const un = (v: number[]): number | undefined | 'amb' => v.length === 0 ? undefined : new Set(v).size > 1 ? 'amb' : v[0]
+    const a = un(num(new RegExp(`\\b(${NUM_RE})\\s*${ADULT}\\b`, 'g')))
+    const n = un(num(new RegExp(`\\b(${NUM_RE})\\s*${KID}\\b`, 'g')))
+    const tot = un([
+        ...num(new RegExp(`\\b(${NUM_RE})\\s*${PERS}\\b`, 'g')),
+        ...num(new RegExp(`\\b(?:somos|seremos|we are|we're|we will be|wir sind|vamos ser|a group of|un grupo de|grupo de)\\s*(${NUM_RE})\\b(?!\\s*(?:${ADULT}|${KID}))`, 'g')),
+    ])
+    if (a === 'amb' || n === 'amb' || tot === 'amb') return { ambiguas: true }
+    if (a !== undefined) out.adultos = a
+    if (n !== undefined) out.ninos = n
+    if (tot !== undefined) out.total = tot
+    // «una pareja»/«a couple»: 2 adultos explícitos en la palabra
+    if (out.adultos === undefined && out.total === undefined && /\b(pareja|a couple|ein paar|casal)\b/.test(t)) out.adultos = 2
+    if (out.adultos === undefined && out.ninos === undefined && out.total === undefined) return null
+    // Total + desglose que no suman: contradicción
+    if (out.total !== undefined && out.adultos !== undefined && out.ninos !== undefined && out.adultos + out.ninos !== out.total) return { ambiguas: true }
+    if (out.total !== undefined && out.adultos !== undefined && out.ninos === undefined && out.adultos > out.total) return { ambiguas: true }
+    if (out.ninos && (out.ninos > 0) && out.adultos === 0) return { ambiguas: true }
+    out.edades = out.ninos !== undefined && out.ninos > 0 && /\b\d{1,2}\s*(anos?|years?|yrs?|jahre|jahr|anos)\b|\b(meses|months)\b/.test(t)
+    return out
+}
+
+// ── Nombre ──────────────────────────────────────────────────────────────────
+
+const PREFIJO_NOMBRE = /(?:me llamo|mi nombre es|mi nombre completo es|mi nombre:|nombre completo:|nombre:|a nombre de|soy|my name is|my name's|name:|i am|i'm|ich heisse|ich heiße|ich bin|mein name ist|name ist|meu nome e|meu nome é|me chamo|eu sou|sou)\s+/giu
+const NO_NOMBRE = new Set(['hola', 'hello', 'hi', 'hallo', 'ola', 'olá', 'buenas', 'buenos', 'gracias', 'thanks', 'danke', 'obrigado', 'si', 'sí', 'no', 'ok', 'yes', 'ja', 'nein', 'sim', 'nao', 'não', 'un', 'una', 'the', 'here', 'from', 'de', 'el', 'la', 'looking', 'interested', 'travelling', 'traveling', 'chile', 'argentina', 'brasil', 'brazil', 'germany', 'alemania', 'alemanha', 'usa', 'espana', 'españa', 'por', 'para', 'turista', 'tourist', 'cliente', 'guest'])
+const PALABRA_NOMBRE = /^\p{Lu}[\p{L}'’-]*$/u
+
+function limpiarNombre(s: string): string | null {
+    const palabras = s.trim().split(/\s+/).filter(Boolean)
+    if (palabras.length === 0 || palabras.length > 4) return null
+    if (!palabras.every(p => PALABRA_NOMBRE.test(p))) return null
+    if (NO_NOMBRE.has(norm(palabras[0]).replace(/[^a-z]/g, '')) || NO_NOMBRE.has(palabras[0].toLowerCase())) return null
+    return palabras.join(' ')
+}
+
+/** Nombre dado de forma explícita («me llamo Ana Pérez») o como respuesta directa a la pregunta del bot («¿a nombre de quién?» → «Ana Pérez»). */
+export function nombreDelMensaje(texto: string, asistantePreguntoNombre: boolean): string | null {
+    const original = texto.trim()
+    for (const m of original.matchAll(PREFIJO_NOMBRE)) {
+        const resto = original.slice((m.index ?? 0) + m[0].length)
+        const cand = resto.match(/^(\p{Lu}[\p{L}'’-]*(?:\s+\p{Lu}[\p{L}'’-]*){0,3})/u)
+        if (cand) { const n = limpiarNombre(cand[1]); if (n) return n }
+    }
+    if (asistantePreguntoNombre) {
+        const primero = original.split(/[,;\n]/)[0].trim()
+        if (primero && !/\d/.test(primero) && !/[?!¿¡]/.test(primero)) {
+            // acepta nombres en minúsculas sólo como respuesta directa de 1–4 palabras
+            const palabras = primero.split(/\s+/)
+            if (palabras.length >= 1 && palabras.length <= 4 && palabras.every(p => /^[\p{L}'’.-]+$/u.test(p)) && !NO_NOMBRE.has(norm(palabras[0]))) {
+                return palabras.map(p => p.charAt(0).toLocaleUpperCase() + p.slice(1)).join(' ')
+            }
+        }
+    }
+    return null
+}
+
+const PREGUNTA_NOMBRE = /\b(nombre|a nombre de|como te llamas|como se llama|your name|name for|wie heissen|ihr name|seu nome|teu nome|qual (?:e )?o seu nome)\b/
+const PREGUNTA_PERSONAS = /\b(cuantas personas|cuantos (?:son|seran|viajan|adultos|huespedes)|how many (?:people|guests|persons|adults|of you)|wie viele|quantas pessoas|quantos (?:sao|serao|adultos)|numero de personas|numero de huespedes)\b/
+
+// ── Preferencias ────────────────────────────────────────────────────────────
+
+const PREFERENCIAS: Array<[RegExp, string]> = [
+    [/\b(mascotas?|perros?|gatos?|pets?|dogs?|hunde?|hund|cachorros?|caes|cao|cachorro)\b/, 'viaja con mascota'],
+    [/\b(cuna|crib|baby ?bett|babybett|berco)\b/, 'necesita cuna'],
+    [/\b(estacionamiento|parking|parkplatz|estacionamento)\b/, 'estacionamiento'],
+    [/\b(vista|view|aussicht)\b/, 'vista'],
+    [/\b(tina|hot ?tub|jacuzzi)\b/, 'tina / hot tub'],
+    [/\b(silla de ruedas|wheelchair|rollstuhl|cadeira de rodas|accesib\w*|movilidad reducida)\b/, 'accesibilidad / movilidad reducida'],
+    [/\b(cocina|kitchen|kuche|cozinha)\b/, 'cocina'],
+    [/\b(wifi|wi-fi|internet)\b/, 'wifi'],
+]
+
+// ── Extracción de la ficha ─────────────────────────────────────────────────
+
+function textoUnidad(u: { name: string }) { return u.name }
+
+/**
+ * Ficha de la conversación a partir de los mensajes de la sesión (en orden cronológico). `hoy` = fecha comercial de Puerto Natales.
+ * Función pura y determinística; nunca lanza (ante cualquier error devuelve lo extraído hasta ese momento).
+ */
+export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades: UnidadCatalogo[] = []): Ficha {
+    const ficha: Ficha = { idioma: 'es', preferencias: [], cambios: { fechas: false, personas: false, unidad: false } }
+    const prefs = new Set<string>()
+    let ultimoAsistente = ''
+    try {
+        for (const m of mensajes) {
+            if (m.role === 'assistant') { ultimoAsistente = norm(String(m.content ?? '')); continue }
+            if (m.role !== 'user') continue
+            const texto = String(m.content ?? '')
+            if (!texto.trim() || texto === '[Mensaje multimedia]') continue
+
+            // nombre
+            const nombre = nombreDelMensaje(texto, PREGUNTA_NOMBRE.test(ultimoAsistente))
+            if (nombre) ficha.nombre = nombre
+
+            // fechas
+            const f = fechasDelMensaje(texto, hoy)
+            if (f) {
+                if (f.ambiguas) {
+                    ficha.fechasAmbiguas = true
+                } else {
+                    ficha.fechasAmbiguas = false
+                    const previoIn = ficha.checkIn, previoOut = ficha.checkOut
+                    if (f.checkIn) {
+                        ficha.checkIn = f.checkIn
+                        ficha.checkOut = f.checkOut // sin salida nueva: la anterior ya no corresponde a la nueva entrada
+                        ficha.fechasOrigen = f.origen
+                    } else if (f.noches && ficha.checkIn) {
+                        // «mejor 3 noches»: la entrada se conserva y cambia la salida
+                        ficha.checkOut = sumarDias(ficha.checkIn, f.noches)
+                        ficha.fechasOrigen = 'interpretado'
+                    }
+                    if ((previoIn && ficha.checkIn !== previoIn) || (previoOut && ficha.checkOut !== previoOut)) ficha.cambios.fechas = true
+                }
+            }
+
+            // personas
+            let p = personasDelMensaje(texto)
+            if (!p && /^\s*(\d{1,2})\s*[.!]?\s*$/.test(texto) && PREGUNTA_PERSONAS.test(ultimoAsistente)) p = { total: Number(texto.trim().replace(/\D/g, '')) }
+            if (!p) {
+                const solo = norm(texto).trim().replace(/[.!]/g, '')
+                if (PREGUNTA_PERSONAS.test(ultimoAsistente) && NUM_PALABRA[solo] !== undefined) p = { total: NUM_PALABRA[solo] }
+            }
+            if (p) {
+                if (p.ambiguas) {
+                    ficha.personasAmbiguas = true
+                } else {
+                    ficha.personasAmbiguas = false
+                    const antes = ficha.total ?? (ficha.adultos !== undefined && ficha.ninos !== undefined ? ficha.adultos + ficha.ninos : undefined)
+                    if (p.total !== undefined && p.adultos === undefined && p.ninos === undefined) {
+                        // sólo un total: reemplaza la composición completa
+                        ficha.total = p.total; ficha.adultos = undefined; ficha.ninos = undefined; ficha.edadesNinos = false
+                    } else {
+                        // desglose (completo o parcial): se combina con lo ya conocido; el total lo calcula el servidor sólo si está completo
+                        if (p.adultos !== undefined) ficha.adultos = p.adultos
+                        if (p.ninos !== undefined) ficha.ninos = p.ninos
+                        ficha.total = p.total
+                        if (p.edades) ficha.edadesNinos = true
+                        if (p.ninos === 0) ficha.edadesNinos = false
+                    }
+                    const despues = ficha.total ?? (ficha.adultos !== undefined && ficha.ninos !== undefined ? ficha.adultos + ficha.ninos : undefined)
+                    if (antes !== undefined && despues !== undefined && antes !== despues) ficha.cambios.personas = true
+                    if (ficha.total === undefined && ficha.adultos !== undefined && ficha.ninos !== undefined) ficha.total = ficha.adultos + ficha.ninos
+                }
+            }
+
+            // unidad (si el mensaje nombra exactamente una)
+            if (unidades.length > 0) {
+                const us = unidadesMencionadas(texto, unidades)
+                if (us.size === 1) {
+                    const code = [...us][0]
+                    const u = unidades.find(x => x.code === code)
+                    if (u) {
+                        if (ficha.unidad && ficha.unidad.code !== code) ficha.cambios.unidad = true
+                        ficha.unidad = { code, name: textoUnidad(u) }
+                    }
+                }
+            }
+
+            // preferencias
+            const t = norm(texto)
+            for (const [re, etiqueta] of PREFERENCIAS) if (re.test(t)) prefs.add(etiqueta)
+            const dorm = t.match(new RegExp(`\\b(${NUM_RE})\\s*(?:dormitorios?|habitaciones?|piezas?|bedrooms?|schlafzimmer|quartos?)\\b`))
+            if (dorm) { const n = aNumero(dorm[1]); if (n) prefs.add(`${n} dormitorio${n > 1 ? 's' : ''}`) }
+        }
+    } catch { /* la ficha es una ayuda: un error de extracción nunca interrumpe el turno */ }
+
+    ficha.preferencias = [...prefs]
+    const ultimosUsuario = mensajes.filter(m => m.role === 'user').slice(-3).map(m => m.content).join('\n')
+    ficha.idioma = detectarIdiomaHuesped(ultimosUsuario) as Idioma
+    if (ficha.checkIn && ficha.checkOut && ficha.checkOut <= ficha.checkIn) { ficha.checkOut = undefined }
+    return ficha
+}
+
+/** Noches de la ficha (null si falta alguna fecha). */
+export function nochesDeFicha(f: Ficha): number | null {
+    if (!f.checkIn || !f.checkOut) return null
+    const n = Math.round((Date.parse(`${f.checkOut}T00:00:00Z`) - Date.parse(`${f.checkIn}T00:00:00Z`)) / 86400000)
+    return n >= 1 ? n : null
+}
+
+/** Total de huéspedes que la ficha conoce con certeza (total explícito, o desglose completo). */
+export function totalDeFicha(f: Ficha): number | null {
+    if (f.personasAmbiguas) return null
+    if (f.total !== undefined) return f.total
+    if (f.adultos !== undefined && f.ninos !== undefined) return f.adultos + f.ninos
+    return null
+}
+
+/** Datos que faltan, ambiguos o contradictorios (lo ÚNICO que el bot debería preguntar). */
+export function pendientesDeFicha(f: Ficha): string[] {
+    const p: string[] = []
+    if (f.fechasAmbiguas) p.push('fechas (el huésped mencionó más de un rango: pedir que confirme cuál)')
+    else if (!f.checkIn) p.push('fecha de entrada y de salida')
+    else if (!f.checkOut) p.push('fecha de salida (o número de noches)')
+    if (f.personasAmbiguas) p.push('número de personas (cifras contradictorias: pedir que confirme el total)')
+    else if (totalDeFicha(f) === null) {
+        if (f.adultos !== undefined && f.ninos === undefined) p.push('si viajan niños (adultos ya informados)')
+        else if (f.ninos !== undefined && f.adultos === undefined) p.push('cuántos adultos (niños ya informados)')
+        else p.push('número de personas (adultos y niños)')
+    }
+    if ((f.ninos ?? 0) > 0 && !f.edadesNinos) p.push('edades de los niños')
+    return p
+}
+
+const etiquetaPersonas = (f: Ficha): string | null => {
+    if (f.personasAmbiguas) return null
+    const t = totalDeFicha(f)
+    const partes: string[] = []
+    if (f.adultos !== undefined) partes.push(`${f.adultos} adulto${f.adultos === 1 ? '' : 's'}`)
+    if (f.ninos !== undefined) partes.push(`${f.ninos} niño${f.ninos === 1 ? '' : 's'}`)
+    if (partes.length === 0 && t === null) return null
+    return partes.length ? `${partes.join(' + ')}${t !== null ? ` = ${t} en total` : ' (total aún desconocido)'}` : `${t} en total (sin desglose)`
+}
+
+/**
+ * Bloque de contexto que se agrega al system prompt. Cadena vacía si la ficha no tiene nada que aportar.
+ * Es sólo memoria de lo que dijo el huésped: aclara que NO verifica disponibilidad, capacidad ni precio y que NO autoriza reservar.
+ */
+export function bloqueContinuidad(f: Ficha): string {
+    const datos: string[] = []
+    if (f.nombre) datos.push(`- Nombre: ${f.nombre} (lo dijo el huésped)`)
+    if (f.checkIn && !f.fechasAmbiguas) {
+        const n = nochesDeFicha(f)
+        const origen = f.fechasOrigen === 'interpretado' ? ' (interpretado por el servidor a partir de una expresión del huésped como «mañana» o «N noches»; si dudas, confírmalo con una frase corta)' : ' (lo dijo el huésped)'
+        datos.push(`- Fechas: entrada ${f.checkIn}${f.checkOut ? `, salida ${f.checkOut}${n ? ` (${n} noche${n === 1 ? '' : 's'})` : ''}` : ', salida aún desconocida'}${origen}`)
+    }
+    const pers = etiquetaPersonas(f)
+    if (pers) datos.push(`- Personas: ${pers} (lo dijo el huésped)`)
+    if (f.unidad) datos.push(`- Alojamiento de interés: ${f.unidad.name} (lo mencionó el huésped; no implica disponibilidad ni autoriza reservar)`)
+    if (f.preferencias.length) datos.push(`- Preferencias mencionadas: ${f.preferencias.join(', ')}`)
+    const pendientes = pendientesDeFicha(f)
+    if (datos.length === 0 && !f.fechasAmbiguas && !f.personasAmbiguas) return ''
+
+    const lineas = [
+        '=== CONTINUIDAD DE LA CONVERSACIÓN (memoria extraída por el servidor de los mensajes del huésped) ===',
+        'Datos que el huésped YA entregó en esta conversación:',
+        ...(datos.length ? datos : ['- (ninguno utilizable todavía)']),
+        pendientes.length ? `Falta, es ambiguo o es contradictorio (pregunta ÚNICAMENTE esto, todo junto en un solo mensaje): ${pendientes.join('; ')}.` : 'No falta ningún dato de estadía: no vuelvas a pedir fechas ni personas.',
+        'Reglas de continuidad:',
+        '- NO vuelvas a preguntar ningún dato de la lista anterior ni pidas que lo «confirme de nuevo»; úsalo directamente al armar los marcadores. Si el huésped corrige algo, vale lo más reciente.',
+        '- Esta lista sólo recuerda lo que dijo el huésped: NO verifica disponibilidad, capacidad ni precio (eso sale únicamente de los marcadores) y tener todos los datos NO autoriza a reservar ni a generar un enlace de pago: antes de ##RESERVA_LISTA## el huésped debe confirmar explícitamente que quiere reservar.',
+        '- Una consulta de disponibilidad o de precio NO es una orden de reservar.',
+        '- Si el huésped decide reservar, antes de ##RESERVA_LISTA## repite en UN solo mensaje nombre, fechas, personas y alojamiento para que los confirme de forma explícita (el nombre se extrajo automáticamente y puede ser inexacto); esa confirmación no cuenta como volver a preguntar.',
+        `- Responde en el idioma del huésped (${f.idioma === 'es' ? 'español' : f.idioma === 'en' ? 'inglés' : f.idioma === 'de' ? 'alemán' : 'portugués'}).`,
+    ]
+    if (f.cambios.fechas || f.cambios.personas || f.cambios.unidad) {
+        const que = [f.cambios.fechas ? 'las fechas' : '', f.cambios.personas ? 'la cantidad de personas' : '', f.cambios.unidad ? 'el alojamiento' : ''].filter(Boolean).join(', ')
+        lineas.push(`- ATENCIÓN: el huésped cambió ${que} durante la conversación. Cualquier disponibilidad, capacidad o precio dicho antes corresponde a condiciones anteriores y YA NO es vigente: vuelve a verificar con el marcador correspondiente antes de afirmar algo.`)
+    }
+    return lineas.join('\n')
+}

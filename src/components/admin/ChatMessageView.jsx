@@ -211,6 +211,16 @@ export default function ChatMessageView({ conversation, onStatusChange }) {
                                     </span>
                                 </div>
                             )}
+                            {msg.role === 'system' ? (
+                                <div className="flex justify-center" data-testid="resumen-derivacion">
+                                    <div className="w-full max-w-[90%] rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                                        <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-amber-700">
+                                            Nota interna · no enviada al cliente · {formatTime(msg.created_at)}
+                                        </p>
+                                        <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+                                    </div>
+                                </div>
+                            ) : (
                             <div
                                 className={`flex ${msg.role === 'assistant' ? 'justify-end' : 'justify-start'}`}
                             >
@@ -229,6 +239,7 @@ export default function ChatMessageView({ conversation, onStatusChange }) {
                                     </p>
                                 </div>
                             </div>
+                            )}
                         </Fragment>
                     )
                 })}
