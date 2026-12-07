@@ -83,6 +83,8 @@ jobs:
         env:
           BASE_URL: ${{ steps.target.outputs.url }}
           CI: "true"
+          # Mantener esta expectativa alineada con el despliegue de producción.
+          E2E_ALTERNATIVAS: ${{ vars.E2E_ALTERNATIVAS || 'false' }}
         run: npx playwright test
 
       - name: Fallo simulado (solo manual, para verificar la alerta)

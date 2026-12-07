@@ -6,6 +6,10 @@
 import { defineConfig, devices } from '@playwright/test'
 
 const REMOTE = process.env.BASE_URL
+// Expectativa explícita del despliegue; nunca inferirla de la UI (ocultaría regresiones).
+const REMOTE_ALT = process.env.E2E_ALTERNATIVAS || 'false'
+if (REMOTE && !['true', 'false'].includes(REMOTE_ALT)) throw new Error('E2E_ALTERNATIVAS debe ser true o false')
+const REMOTE_OFF = !!REMOTE && REMOTE_ALT === 'false'
 const PORT = Number(process.env.E2E_PORT || 4173)
 const PORT_ENVIO = Number(process.env.E2E_PORT_ENVIO || 4174)
 const PORT_GA = Number(process.env.E2E_PORT_GA || 4175)
@@ -36,8 +40,8 @@ export default defineConfig({
         serviceWorkers: 'block',
     },
     projects: [
-        { name: 'escritorio', testIgnore: [ENVIO, MEDICION, INTERRUPTOR], use: { ...devices['Desktop Chrome'] } },
-        { name: 'movil', testIgnore: [ENVIO, MEDICION, INTERRUPTOR], use: { ...devices['Pixel 7'] } },
+        { name: 'escritorio', testIgnore: [ENVIO, MEDICION, ...(REMOTE_OFF ? [] : [INTERRUPTOR])], ...(REMOTE_OFF ? { grepInvert: /@alternativas-on/ } : {}), use: { ...devices['Desktop Chrome'] } },
+        { name: 'movil', testIgnore: [ENVIO, MEDICION, ...(REMOTE_OFF ? [] : [INTERRUPTOR])], ...(REMOTE_OFF ? { grepInvert: /@alternativas-on/ } : {}), use: { ...devices['Pixel 7'] } },
         // Solo local/CI (no contra un sitio desplegado): compilación sin la guardia de solo lectura para poder
         // probar el envío en curso; la red sigue aislada y las llamadas del envío se retienen.
         ...(REMOTE ? [] : [{ name: 'medicion-ga', testMatch: MEDICION, use: { ...devices['Desktop Chrome'], baseURL: `http://127.0.0.1:${PORT_GA}` } }]),
@@ -54,6 +58,7 @@ export default defineConfig({
             VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',
             VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
             VITE_READ_ONLY: 'true',
+            VITE_ALTERNATIVAS: 'true',
             VITE_GA4_ID: '',
             VITE_GADS_ID: '',
             VITE_MP_PUBLIC_KEY: '',
@@ -81,6 +86,7 @@ export default defineConfig({
             VITE_SUPABASE_URL: 'https://e2e-sin-backend.supabase.co',
             VITE_SUPABASE_ANON_KEY: 'e2e-anon-key-ficticia',
             VITE_READ_ONLY: 'true',
+            VITE_ALTERNATIVAS: 'true',
             VITE_GA4_ID: 'G-E2EFICTICIO',
             VITE_GADS_ID: '',
             VITE_MP_PUBLIC_KEY: '',

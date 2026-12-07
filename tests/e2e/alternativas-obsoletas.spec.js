@@ -21,7 +21,7 @@ async function retenerAlternativas(page) {
 }
 
 test.describe('Lote 5 · alternativas obsoletas en el buscador', () => {
-    test('cambiar los huéspedes MIENTRAS se calculan: el estado «buscando» desaparece y la respuesta tardía no se muestra', async ({ page, net }) => {
+    test('cambiar los huéspedes MIENTRAS se calculan: el estado «buscando» desaparece y la respuesta tardía no se muestra', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         const liberar = await retenerAlternativas(page)
         await abrirHome(page)
@@ -36,7 +36,7 @@ test.describe('Lote 5 · alternativas obsoletas en el buscador', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('cambiar la fecha de salida (o la de entrada) MIENTRAS se calculan: la respuesta tardía se descarta', async ({ page, net }) => {
+    test('cambiar la fecha de salida (o la de entrada) MIENTRAS se calculan: la respuesta tardía se descarta', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         for (const campo of [1, 0]) {
             const liberar = await retenerAlternativas(page)
@@ -51,7 +51,7 @@ test.describe('Lote 5 · alternativas obsoletas en el buscador', () => {
         }
     })
 
-    test('cambiar huéspedes o fechas DESPUÉS de mostrarse: las alternativas anteriores desaparecen y no se pueden seleccionar', async ({ page, net }) => {
+    test('cambiar huéspedes o fechas DESPUÉS de mostrarse: las alternativas anteriores desaparecen y no se pueden seleccionar', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         await abrirHome(page)
         await buscar(page, { checkIn, checkOut, guests: 2 })
@@ -67,7 +67,7 @@ test.describe('Lote 5 · alternativas obsoletas en el buscador', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('seleccionar una alternativa busca con los huéspedes con que se calculó (no con el formulario)', async ({ page, net }) => {
+    test('seleccionar una alternativa busca con los huéspedes con que se calculó (no con el formulario)', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = ocupar(checkIn, checkOut)
         await abrirHome(page)
         await buscar(page, { checkIn, checkOut, guests: 2 })
@@ -87,7 +87,7 @@ test.describe('Lote 5 · alternativas obsoletas en la ficha', () => {
     const [, DEP2] = UNITS
     const fechasFicha = page => page.locator('form:has(input[type="date"]):visible').first().locator('input[type="date"]')
 
-    test('cambiar las fechas MIENTRAS se calculan: el estado desaparece y la respuesta tardía no se muestra', async ({ page, net }) => {
+    test('cambiar las fechas MIENTRAS se calculan: el estado desaparece y la respuesta tardía no se muestra', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = [blockingReservation(DEP2.id, checkIn, checkOut)]
         const liberar = await retenerAlternativas(page)
         await page.goto(`/unidad/dep-2?checkIn=${checkIn}&checkOut=${checkOut}&guests=2`)
@@ -100,7 +100,7 @@ test.describe('Lote 5 · alternativas obsoletas en la ficha', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('cambiar las fechas DESPUÉS de mostrarse: las alternativas anteriores desaparecen', async ({ page, net }) => {
+    test('cambiar las fechas DESPUÉS de mostrarse: las alternativas anteriores desaparecen', { tag: '@alternativas-on' }, async ({ page, net }) => {
         net.reservations = [blockingReservation(DEP2.id, checkIn, checkOut)]
         await page.goto(`/unidad/dep-2?checkIn=${checkIn}&checkOut=${checkOut}&guests=2`)
         await expect(page.locator('[data-testid="alternativas"]:visible')).toBeVisible()
@@ -109,7 +109,7 @@ test.describe('Lote 5 · alternativas obsoletas en la ficha', () => {
         expect(net.writes).toEqual([])
     })
 
-    test('consultas repetidas por exceso de capacidad: una sola presentación vigente y sin respuestas antiguas encima', async ({ page, net }) => {
+    test('consultas repetidas por exceso de capacidad: una sola presentación vigente y sin respuestas antiguas encima', { tag: '@alternativas-on' }, async ({ page, net }) => {
         await page.goto(`/unidad/dep-2?checkIn=${checkIn}&checkOut=${checkOut}&guests=3`)
         await expect(page.getByTestId('alternativas').first()).toBeAttached({ timeout: 15000 }).catch(() => {})
         const boton = page.getByRole('button', { name: /verificar disponibilidad/i }).filter({ visible: true }).first()
