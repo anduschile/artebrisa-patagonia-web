@@ -17,10 +17,12 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { createHmac } from 'node:crypto'
-import { calcularAlternativasBot, mensajeAlternativas, idiomaDelMarcador, preguntaPersonas, textoGrupoGrande, NOTA_PEDIR_PERSONAS, type AlternativasBot, type Idioma, type Situacion } from './alternativas.ts'
+import { calcularAlternativasBot, mensajeAlternativas, IDIOMAS, preguntaPersonas, textoGrupoGrande, NOTA_PEDIR_PERSONAS, type AlternativasBot, type Idioma, type Situacion } from './alternativas.ts'
 import { validarRespuesta, detectarIdiomaHuesped, textoRespaldo, NOTA_REINTENTO, type CodigoRespuesta } from './response-validator.ts'
 import { crearPresupuestoTurno } from './turn-budget.ts'
+import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
+import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -200,44 +202,62 @@ async function calculateReservationPrice(
     checkIn: string,
     checkOut: string,
     unitBasePrice: number,
-    // Opcional: los llamadores existentes no lo pasan y el resultado no cambia. Permite
-    // saber si el total es real o el respaldo base_price × noches por error de BD.
-    meta?: { usedBasePriceFallback: boolean }
+    // Lote 6.4: `usedBasePriceFallback` significa «el total NO está verificado»: la lectura de tarifas falló, una tarifa especial no es un número
+    // válido o la tarifa base necesaria no es válida. Un total con esa marca jamás se comunica ni se cobra como cotización.
+    meta?: { usedBasePriceFallback: boolean; lecturaTransitoria?: boolean },
+    // Lote 6.4C: señal de cancelación del plazo del turno (ver leerConLimite).
+    opts?: { signal?: AbortSignal }
 ): Promise<number> {
-    const checkInDate = new Date(checkIn)
-    const checkOutDate = new Date(checkOut)
-    const nights = Math.ceil((checkOutDate.getTime() - checkInDate.getTime()) / (24 * 60 * 60 * 1000))
+    const nights = Math.max(0, Math.round((Date.parse(`${checkOut}T00:00:00Z`) - Date.parse(`${checkIn}T00:00:00Z`)) / (24 * 60 * 60 * 1000)))
 
-    // UNA SOLA consulta para todos los overrides del rango
-    const { data: overrides, error: err } = await supabase
-        .from('core_unit_daily_rates')
-        .select('date, price')
-        .eq('unit_id', unitId)
-        .gte('date', checkIn)
-        .lt('date', checkOut)
-
-    if (err) {
-        console.error(`[whatsapp-bot] calculateReservationPrice: error fetching rates: ${errorSeguro(err)}`)
-        if (meta) meta.usedBasePriceFallback = true
+    // Lote 6.4C: las tarifas especiales se leen COMPLETAS (páginas con orden estable, conteo exacto e ids únicos): una respuesta sin error
+    // pero recortada por el límite de filas dejaría noches con la tarifa base en vez de la especial. Una noche SIN tarifa especial
+    // (fila inexistente) es normal y se cotiza con la tarifa base; una LECTURA incompleta, no: marca el total como no verificado.
+    let overrides: { id: string; date: string; price: number | string }[]
+    try {
+        overrides = await leerPaginasCompletas<{ id: string; date: string; price: number | string }>(
+            () => supabase
+                .from('core_unit_daily_rates')
+                .select('id, date, price', { count: 'exact' })
+                .eq('unit_id', unitId)
+                .gte('date', checkIn)
+                .lt('date', checkOut),
+            { signal: opts?.signal },
+        )
+    } catch (err) {
+        console.error(`[whatsapp-bot] calculateReservationPrice: lectura de tarifas no verificada: ${errorSeguro(err instanceof ErrorLectura ? (err.causa ?? err.message) : err)} motivo=${err instanceof ErrorLectura ? err.message : 'excepcion'}`)
+        if (meta) { meta.usedBasePriceFallback = true; meta.lecturaTransitoria = esErrorTransitorio(err) }
         return unitBasePrice * nights
     }
 
-    // Construir mapa { date: price }
+    // Construir mapa { date: price }. UNIQUE(unit_id, date): una fecha repetida o fuera del rango pedido es una lectura inconsistente.
     const overridesMap: Record<string, number> = {}
-    overrides?.forEach((r: { date: string; price: number | string }) => {
+    for (const r of overrides) {
+        if (typeof r.date !== 'string' || r.date < checkIn || r.date >= checkOut || r.date in overridesMap) {
+            console.error(`[whatsapp-bot] calculateReservationPrice: tarifas inconsistentes (fecha repetida o fuera de rango), total no verificado`)
+            if (meta) { meta.usedBasePriceFallback = true; meta.lecturaTransitoria = false }
+            return unitBasePrice * nights
+        }
         overridesMap[r.date] = Number(r.price)
-    })
+    }
 
-    // Calcular precio por cada noche
+    // Calcular precio por cada noche: tarifa especial si existe; si no, la tarifa base (sólo si es válida)
     let totalPrice = 0
     for (let i = 0; i < nights; i++) {
-        const currentDate = new Date(checkInDate)
-        currentDate.setDate(currentDate.getDate() + i)
-        const dateStr = currentDate.toISOString().split('T')[0]
-        const priceForDate = overridesMap[dateStr] ?? unitBasePrice
+        const dateStr = addDaysToDateString(checkIn, i)
+        const especial = overridesMap[dateStr]
+        let priceForDate: number
+        if (especial !== undefined) {
+            if (!precioValido(especial)) { if (meta) meta.usedBasePriceFallback = true }
+            priceForDate = especial
+        } else {
+            if (!precioValido(unitBasePrice)) { if (meta) meta.usedBasePriceFallback = true }
+            priceForDate = unitBasePrice
+        }
         totalPrice += priceForDate
     }
 
+    if (!Number.isFinite(totalPrice) && meta) meta.usedBasePriceFallback = true
     return totalPrice
 }
 
@@ -255,10 +275,6 @@ const FALLA_API_CLAUDE_TEXT = 'Gracias por escribirnos. Tuvimos un inconveniente
 // Texto fijo cuando ##LISTAR_PRECIOS## llega con lista vacía y el servidor confirma que no queda
 // ninguna unidad libre para las fechas: respuesta directa, sin derivar ni alertar.
 const SIN_DISPONIBILIDAD_TEXT = 'Lamentablemente no tenemos disponibilidad en esas fechas. Si tienes flexibilidad, dime otras fechas y las reviso.'
-
-// Fechas inválidas vienen casi siempre de un año mal inferido por el modelo: se le pide al
-// huésped que las confirme en vez de derivar.
-const PEDIR_FECHAS_TEXT = '¿Me confirmas las fechas exactas de llegada y salida, con el año? Así reviso la disponibilidad al tiro 😊'
 
 const MESES_ES = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre']
 
@@ -296,9 +312,10 @@ function unidadConArticulo(unit: Pick<Unit, 'name' | 'unit_type'>): string {
 }
 
 type DeterministicReplyInput =
-    | { tipo: 'cotizacion'; unit: Pick<Unit, 'name' | 'unit_type'>; checkIn: string; checkOut: string; total: number }
-    | { tipo: 'disponible_sin_precio'; unit: Pick<Unit, 'name' | 'unit_type'>; checkIn: string; checkOut: string }
-    | { tipo: 'listado'; checkIn: string; checkOut: string; libres: Array<{ unit: Pick<Unit, 'name' | 'capacity_total' | 'unit_type'>; total: number }>; ocupadas: Array<Pick<Unit, 'name' | 'unit_type'>> }
+    | { tipo: 'cotizacion'; unit: Pick<Unit, 'name' | 'unit_type' | 'capacity_total'>; checkIn: string; checkOut: string; total: number; grupoConocido?: boolean }
+    | { tipo: 'listado'; checkIn: string; checkOut: string; libres: Array<{ unit: Pick<Unit, 'name' | 'capacity_total' | 'unit_type'>; total: number }>; ocupadas: Array<Pick<Unit, 'name' | 'unit_type'>>; sinGrupo?: boolean; sinPrecio?: Array<Pick<Unit, 'name' | 'unit_type'>> }
+    | { tipo: 'libre_sin_grupo'; unit: Pick<Unit, 'name' | 'unit_type' | 'capacity_total'>; checkIn: string; checkOut: string }
+    | { tipo: 'libre_con_grupo'; unit: Pick<Unit, 'name' | 'unit_type' | 'capacity_total'>; checkIn: string; checkOut: string; personas: number }
     | { tipo: 'no_disponible'; unit: Pick<Unit, 'name' | 'unit_type'>; checkIn: string; checkOut: string; libres: Array<Pick<Unit, 'name' | 'capacity_total'>> | null }
 
 function buildDeterministicReply(input: DeterministicReplyInput): string {
@@ -308,14 +325,20 @@ function buildDeterministicReply(input: DeterministicReplyInput): string {
         case 'cotizacion': {
             const n = countNights(input.checkIn, input.checkOut)
             const reservarla = input.unit.unit_type === 'departamento' ? 'reservarlo' : 'reservarla'
-            return `${unidadConArticulo(input.unit)} está disponible del ${rango} (${n} ${n === 1 ? 'noche' : 'noches'}). El valor total es ${formatCLP(input.total)} (impuestos incluidos). Para ${reservarla} necesito tu nombre completo 😊`
+            const cap = Number.isInteger(input.unit.capacity_total) && input.unit.capacity_total > 0 ? ` (hasta ${input.unit.capacity_total} personas)` : ''
+            // el promedio por noche se DERIVA del total verificado (nunca lo informa el modelo); con una sola noche coincide con el total y se omite
+            const prom = n > 1 ? `, un promedio de ${formatCLP(promedioNoche(input.total, n))} por noche` : ''
+            return `${unidadConArticulo(input.unit)}${cap} está disponible del ${rango} (${n} ${n === 1 ? 'noche' : 'noches'}). El valor total es ${formatCLP(input.total)} (impuestos incluidos)${prom}. Para ${reservarla} necesito tu nombre completo 😊`
         }
-        case 'disponible_sin_precio':
-            return `${unidadConArticulo(input.unit)} está disponible del ${rango}. ¿Me confirmas cuántas personas son para darte el valor exacto?`
         case 'listado': {
+            const nn = countNights(input.checkIn, input.checkOut)
+            // cada línea sale de UNA sola unidad verificada: su nombre, capacidad, total y el promedio derivado de ese mismo total
             const lineas = input.libres
-                .map(l => `- ${l.unit.name} (hasta ${l.unit.capacity_total} personas): ${formatCLP(l.total)} en total`)
+                .map(l => `- ${l.unit.name} (hasta ${l.unit.capacity_total} personas): ${formatCLP(l.total)} en total${nn > 1 ? ` (promedio ${formatCLP(promedioNoche(l.total, nn))} por noche)` : ''}`)
                 .join('\n')
+            const sinPrecioNota = input.sinPrecio && input.sinPrecio.length > 0
+                ? `\n\nTambién tenemos libre ${input.sinPrecio.map(u => u.name).join(', ')}, pero no pude calcular su valor en este momento; el equipo de Arte Brisa te lo confirmará directamente.`
+                : ''
             const encabezado = input.libres.length === 1 ? 'tengo disponible' : 'tengo disponibles'
             const pregunta = input.libres.length === 1 ? '¿Te acomoda?' : '¿Cuál te acomoda más?'
             let ocupadasNota = ''
@@ -324,8 +347,12 @@ function buildDeterministicReply(input: DeterministicReplyInput): string {
             } else if (input.ocupadas.length > 1) {
                 ocupadasNota = `\n\n${input.ocupadas.map(u => u.name).join(', ')} no están disponibles en esas fechas.`
             }
-            return `Para el ${rango} ${encabezado}:\n${lineas}${ocupadasNota}\n\n${pregunta}`
+            return `Del ${rango} (${nn} ${nn === 1 ? 'noche' : 'noches'}) ${encabezado}:\n${lineas}${sinPrecioNota}${ocupadasNota}\n\n${pregunta}`
         }
+        case 'libre_sin_grupo':
+            return T.libreSinGrupo('es', input.unit, input.checkIn, input.checkOut)
+        case 'libre_con_grupo':
+            return T.libreConGrupo('es', { ...input.unit, name: unidadConArticulo(input.unit) }, input.checkIn, input.checkOut, input.personas)
         case 'no_disponible': {
             const base = `${unidadConArticulo(input.unit)} no está disponible del ${rango}.`
             if (input.libres === null) {
@@ -450,7 +477,7 @@ function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'segunda
  *   - 'invalid_json': marcador presente pero JSON no parsea (derivar + email)
  */
 function parseReservaLista(text: string):
-    | { success: true; data: { nombre: string; check_in: string; check_out: string; personas: number; unidad_codigo: string } }
+    | { success: true; data: { nombre: string; check_in: string; check_out: string; personas?: unknown; adultos?: unknown; ninos?: unknown; unidad_codigo: string } }
     | { success: false; reason: 'no_marker' | 'invalid_json'; rawText?: string } {
 
     const match = text.match(/##RESERVA_LISTA##(\{[^}]*\})/)
@@ -473,7 +500,7 @@ function parseReservaLista(text: string):
  * ni dispara email — simplemente no se activa el flujo de cotización con precio real.
  */
 function parseCotizar(text: string):
-    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown } }
+    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; adultos?: unknown; ninos?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##COTIZAR##(\{[^}]*\})/)
@@ -501,7 +528,7 @@ function parseCotizar(text: string):
  * hacer con ella calculando las unidades libres en el servidor.
  */
 function parseListarPrecios(text: string):
-    | { success: true; data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; idioma?: unknown } }
+    | { success: true; data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; adultos?: unknown; ninos?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##LISTAR_PRECIOS##(\{[^}]*\})/)
@@ -567,7 +594,7 @@ function parseEnviarFotos(text: string):
  * determinista de disponibilidad para este turno.
  */
 function parseVerificarDisponibilidad(text: string):
-    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown } }
+    | { success: true; data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; adultos?: unknown; ninos?: unknown; idioma?: unknown } }
     | { success: false } {
 
     const match = text.match(/##VERIFICAR_DISPONIBILIDAD##(\{[^}]*\})/)
@@ -657,7 +684,10 @@ async function processReservaLista(
         nombre: string
         check_in: string
         check_out: string
-        personas: number
+        // Lote 6.4C: total explícito o desglose completo (adultos + niños); un desglose parcial o contradictorio no genera reserva
+        personas?: unknown
+        adultos?: unknown
+        ninos?: unknown
         unidad_codigo: string
     },
     phone: string,
@@ -665,7 +695,13 @@ async function processReservaLista(
     activeUnits: Unit[],
     // Lote 6.2b: comprobación de vigencia del turno (propiedad del lock, vencimiento y estado de la conversación), invocada antes
     // de cada efecto. Si devuelve false se interrumpe con reason 'turno_obsoleto'. Sin ella (otros llamadores) no se comprueba.
-    puedoActuar?: (punto: string) => Promise<boolean>
+    puedoActuar?: (punto: string) => Promise<boolean>,
+    // Lote 6.4C: lecturas con plazo real (presupuesto del turno y lock), sin reintento: la creación de la reserva no se repite ni se demora.
+    // Sin ellas (otros llamadores) se usan las mismas lecturas completas pero sin plazo.
+    lecturas?: {
+        disponibilidad: (unitId: string, checkIn: string, checkOut: string) => Promise<{ error: true; transitorio: boolean } | { error: false; disponible: boolean }>
+        precio: (unit: Unit, checkIn: string, checkOut: string) => Promise<{ verificado: boolean; total: number }>
+    }
 ): Promise<{ success: boolean; paymentUrl?: string; monto?: number; isLastMinute?: boolean; reason?: string }> {
     try {
         // ── VALIDACIÓN DE FORMATO (antes de cualquier consulta a BD) ──────────
@@ -677,9 +713,13 @@ async function processReservaLista(
         if (!dateRegex.test(parsed.check_out)) {
             return { success: false, reason: 'formato_check_out_invalido' }
         }
-        if (!Number.isInteger(parsed.personas) || parsed.personas <= 0) {
+        // Lote 6.4C: el total de personas sale de totalPersonas (total explícito o desglose completo); un dato parcial, contradictorio o
+        // inválido NO se completa con ceros ni se corrige en silencio: no se crea la reserva ni el enlace de pago.
+        const grupo = totalPersonas(parsed)
+        if (grupo.estado !== 'ok' || grupo.total === null) {
             return { success: false, reason: 'personas_invalido' }
         }
+        const personasTotal: number = grupo.total
 
         // a. Lookup unit_id por code
         const unit = activeUnits.find(u => u.code === parsed.unidad_codigo)
@@ -701,7 +741,7 @@ async function processReservaLista(
         }
 
         // c. Validar personas <= capacity_total
-        if (parsed.personas > unit.capacity_total) {
+        if (personasTotal > unit.capacity_total) {
             return { success: false, reason: 'capacidad_insuficiente' }
         }
 
@@ -711,25 +751,15 @@ async function processReservaLista(
         const isLastMinute = isLastMinuteReservation(parsed.check_in, today)
 
         // d. Re-verificar disponibilidad (conflictos)
-        const { data: conflicts, error: conflictsErr } = await supabase
-            .from('core_reservations')
-            .select('check_in, check_out, status, created_at, notes')
-            .eq('unit_id', unit.id)
-            .in('status', ['inquiry', 'confirmed', 'blocked'])
-            .lt('check_in', parsed.check_out)
-
-        if (conflictsErr) {
-            console.error(`[whatsapp-bot] processReservaLista: error checking conflicts: ${errorSeguro(conflictsErr)}`)
+        // Lote 6.4C: misma lectura completa y verificada (ambos filtros de solapamiento en el servidor, paginación y conteo exacto) que la
+        // consulta de disponibilidad. Si no se puede confirmar que se leyeron TODAS las reservas, no se crea la reserva ni el enlace de pago.
+        const disp = lecturas
+            ? await lecturas.disponibilidad(unit.id, parsed.check_in, parsed.check_out)
+            : await checkUnitAvailability(supabase, unit.id, parsed.check_in, parsed.check_out)
+        if (disp.error) {
             return { success: false, reason: 'error_verificando_disponibilidad' }
         }
-
-        const activeConflicts = (conflicts || []).filter((r: { status: string; created_at: string; notes: string | null; check_out: string }) => {
-            const isExpiredInquiry = r.status === 'inquiry' &&
-                new Date(r.created_at).getTime() < Date.now() - inquiryExpiryMs(r.notes)
-            return !isExpiredInquiry && r.check_out > parsed.check_in
-        })
-
-        if (activeConflicts.length > 0) {
+        if (!disp.disponible) {
             return { success: false, reason: 'no_disponible' }
         }
 
@@ -791,7 +821,20 @@ async function processReservaLista(
             console.log(`[whatsapp-bot] processReservaLista: reusando reserva existente ${reservationId}`)
         } else {
             // h. Calcular precios y crear nueva reserva
-            const totalPrice = await calculateReservationPrice(supabase, unit.id, parsed.check_in, parsed.check_out, Number(unit.base_price))
+            // Lote 6.4: jamás se crea una reserva ni un enlace de pago con la tarifa base como respaldo de una lectura fallida o inválida.
+            const precioMeta = { usedBasePriceFallback: false }
+            let totalPrice: number
+            if (lecturas) {
+                const leido = await lecturas.precio(unit, parsed.check_in, parsed.check_out)
+                totalPrice = leido.total
+                precioMeta.usedBasePriceFallback = !leido.verificado
+            } else {
+                totalPrice = await calculateReservationPrice(supabase, unit.id, parsed.check_in, parsed.check_out, Number(unit.base_price), precioMeta)
+            }
+            if (precioMeta.usedBasePriceFallback) {
+                console.error(`[whatsapp-bot] processReservaLista: precio no verificado, no se crea la reserva`)
+                return { success: false, reason: 'precio_no_verificado' }
+            }
             const nights = Math.ceil((new Date(parsed.check_out).getTime() - new Date(parsed.check_in).getTime()) / (24 * 60 * 60 * 1000))
 
             if (puedoActuar && !(await puedoActuar('reserva_insert'))) return { success: false, reason: 'turno_obsoleto' }
@@ -805,7 +848,7 @@ async function processReservaLista(
                     status: 'inquiry',
                     check_in: parsed.check_in,
                     check_out: parsed.check_out,
-                    adults: parsed.personas,
+                    adults: personasTotal, // política existente: el total que ocupa plaza se registra en `adults` (no se cambia sin autorización)
                     children: 0,
                     quoted_total: totalPrice,
                     quoted_currency: 'CLP',
@@ -970,75 +1013,74 @@ async function processReservaLista(
  * mientras el huésped puede estar completando el pago) — o menos de 2 horas si la
  * inquiry está marcada como de ÚLTIMO MOMENTO (LAST_MINUTE_NOTES_TAG en notes).
  */
+// Lote 6.4C: tipo de resultado de lectura de disponibilidad. `vencida` = se agotó el plazo del turno; `verificada` jamás se infiere de «sin error».
+type ErrorDisponibilidad = { error: true; transitorio: boolean; vencida?: boolean }
+
+/** Una inquiry vencida (4 h; 2 h si es de último momento) deja de bloquear; confirmed/blocked siempre bloquean. */
+function bloqueaReserva(r: { status: string; created_at: string; notes: string | null }): boolean {
+    const isExpiredInquiry = r.status === 'inquiry' && new Date(r.created_at).getTime() < Date.now() - inquiryExpiryMs(r.notes)
+    return !isExpiredInquiry
+}
+
+function errorLecturaDisponibilidad(punto: string, e: unknown): ErrorDisponibilidad {
+    const esLectura = e instanceof ErrorLectura
+    console.error(`[whatsapp-bot] ${punto}: lectura de disponibilidad no verificada: ${errorSeguro(esLectura ? (e.causa ?? e.message) : e)} motivo=${esLectura ? e.message : 'excepcion'}`)
+    return { error: true, transitorio: esErrorTransitorio(e), ...(esLectura && e.vencida ? { vencida: true } : {}) }
+}
+
 async function checkUnitAvailability(
     supabase: any,
     unitId: string,
     checkIn: string,
     checkOut: string,
-): Promise<{ error: true } | { error: false; disponible: boolean }> {
-    const { data: conflicts, error } = await supabase
-        .from('core_reservations')
-        .select('check_in, check_out, status, created_at, notes')
-        .eq('unit_id', unitId)
-        .in('status', ['inquiry', 'confirmed', 'blocked'])
-        .lt('check_in', checkOut)
-
-    if (error) {
-        console.error(`[whatsapp-bot] checkUnitAvailability: error consultando conflictos: ${errorSeguro(error)}`)
-        return { error: true }
+    opts?: { signal?: AbortSignal },
+): Promise<ErrorDisponibilidad | { error: false; disponible: boolean }> {
+    try {
+        // Lote 6.4C: AMBOS filtros de solapamiento en el servidor (check_in < salida AND check_out > entrada) y lectura completa por páginas
+        // con orden estable y conteo exacto. Antes sólo se filtraba `check_in < salida`: con muchas reservas históricas la respuesta se
+        // recortaba (límite de filas) y un conflicto real podía quedar fuera. Una salida el mismo día de la entrada pedida (o una entrada
+        // el día de la salida pedida) NO es conflicto (intervalo semiabierto).
+        const conflicts = await leerPaginasCompletas<{ id: string; status: string; created_at: string; notes: string | null }>(
+            () => supabase
+                .from('core_reservations')
+                .select('id, check_in, check_out, status, created_at, notes', { count: 'exact' })
+                .eq('unit_id', unitId)
+                .in('status', ['inquiry', 'confirmed', 'blocked'])
+                .lt('check_in', checkOut)
+                .gt('check_out', checkIn),
+            { signal: opts?.signal },
+        )
+        return { error: false, disponible: !conflicts.some(bloqueaReserva) }
+    } catch (e) {
+        return errorLecturaDisponibilidad('checkUnitAvailability', e)
     }
-
-    const activeConflicts = (conflicts || []).filter((r: { status: string; created_at: string; notes: string | null; check_out: string }) => {
-        const isExpiredInquiry = r.status === 'inquiry' &&
-            new Date(r.created_at).getTime() < Date.now() - inquiryExpiryMs(r.notes)
-        return !isExpiredInquiry && r.check_out > checkIn
-    })
-
-    return { error: false, disponible: activeConflicts.length === 0 }
 }
 
 /**
- * Devuelve el Set de unit_id ocupados para un rango de fechas en UNA SOLA consulta a
- * core_reservations (en vez de llamar checkUnitAvailability por cada unidad). Duplica a
- * propósito la lógica de checkUnitAvailability, para no tocar código ya probado.
- *
- * El .gt('check_out', checkIn) es obligatorio: acota la consulta a reservas que se solapan
- * con el rango pedido y evita el límite de 1000 filas de PostgREST.
- *
- * Fail-open: cualquier error de BD o excepción retorna { error: true } y se loguea; nunca
- * debe impedir la respuesta al huésped.
+ * Devuelve el Set de unit_id ocupados para un rango de fechas (todas las unidades) con la misma lectura completa y verificada que
+ * checkUnitAvailability. Cualquier lectura incompleta o fallida devuelve { error: true }: nunca se interpreta como «todo libre».
  */
 async function getOccupiedUnitIds(
     supabase: any,
     checkIn: string,
     checkOut: string,
-): Promise<{ error: true } | { error: false; occupied: Set<string> }> {
+    opts?: { signal?: AbortSignal },
+): Promise<ErrorDisponibilidad | { error: false; occupied: Set<string> }> {
     try {
-        const { data: conflicts, error } = await supabase
-            .from('core_reservations')
-            .select('unit_id, check_in, check_out, status, created_at, notes')
-            .in('status', ['inquiry', 'confirmed', 'blocked'])
-            .lt('check_in', checkOut)
-            .gt('check_out', checkIn)
-
-        if (error) {
-            console.error(`[whatsapp-bot] getOccupiedUnitIds: error consultando conflictos: ${errorSeguro(error)}`)
-            return { error: true }
-        }
-
+        const conflicts = await leerPaginasCompletas<{ id: string; unit_id: string; status: string; created_at: string; notes: string | null }>(
+            () => supabase
+                .from('core_reservations')
+                .select('id, unit_id, check_in, check_out, status, created_at, notes', { count: 'exact' })
+                .in('status', ['inquiry', 'confirmed', 'blocked'])
+                .lt('check_in', checkOut)
+                .gt('check_out', checkIn),
+            { signal: opts?.signal },
+        )
         const occupied = new Set<string>()
-        for (const r of conflicts || []) {
-            const isExpiredInquiry = r.status === 'inquiry' &&
-                new Date(r.created_at).getTime() < Date.now() - inquiryExpiryMs(r.notes)
-            if (!isExpiredInquiry) {
-                occupied.add(r.unit_id)
-            }
-        }
-
+        for (const r of conflicts) if (bloqueaReserva(r)) occupied.add(r.unit_id)
         return { error: false, occupied }
     } catch (e) {
-        console.error(`[whatsapp-bot] getOccupiedUnitIds: excepción: ${errorSeguro(e)}`)
-        return { error: true }
+        return errorLecturaDisponibilidad('getOccupiedUnitIds', e)
     }
 }
 
@@ -1157,7 +1199,7 @@ INCLUIDO EN TODAS LAS UNIDADES:
 FOTOS:
 - Pueden verse en nuestro sitio web: https://artebrisapatagonia.com
 
-DISPONIBILIDAD ACTUAL:
+DISPONIBILIDAD ACTUAL (REFERENCIA INTERNA aproximada: NO es fuente para confirmar ni descartar una estadía, ver instrucción 5):
 {context_disponibilidad}
 
 INSTRUCCIONES:
@@ -1217,8 +1259,8 @@ INSTRUCCIONES:
    porque la unidad que pidió originalmente no está disponible para esas fechas — responde
    ÚNICAMENTE con el siguiente marcador, sin ningún otro texto antes o después en ese turno:
    ##LISTAR_PRECIOS##{"check_in":"YYYY-MM-DD","check_out":"YYYY-MM-DD","unit_codes":["CODE1","CODE2"]}
-   - Incluye en unit_codes SOLO unidades que ya verificaste como disponibles para esas fechas
-     según DISPONIBILIDAD ACTUAL (instrucción 5)
+   - Incluye en unit_codes las unidades candidatas que le interesan al turista (o déjalo vacío
+     si no hay candidatas): el sistema verifica cuáles están realmente libres y cuáles caben
    - Usa los CODE exactos de las unidades (mismos códigos de la instrucción 6)
    - El JSON debe estar en UNA SOLA línea, sin espacios extra ni saltos
    - Este marcador se procesa automáticamente servidor-side — el turista nunca lo verá; el
@@ -1251,51 +1293,37 @@ INSTRUCCIONES:
    los impuestos aplicables y que no existe exención para ningún huésped — nunca afirmes que el
    alojamiento turístico en general está exento de IVA.
 5. VERIFICACIÓN DE DISPONIBILIDAD (sigue este procedimiento exacto):
-   El bloque DISPONIBILIDAD ACTUAL sirve para CONVERSAR y EXPLORAR opciones con el turista:
-   sugerir unidades alternativas, responder "¿qué tienen libre en julio?", comparar varias
-   unidades entre sí, decidir qué unidades incluir en ##LISTAR_PRECIOS##, etc. Para eso, una
-   unidad está OCUPADA para las fechas solicitadas si se cumple esta condición:
-   (fecha_checkin_solicitada < fecha_fin_bloqueo) Y (fecha_checkout_solicitada > fecha_inicio_bloqueo)
-   Es decir: si el rango solicitado se superpone EN CUALQUIER PARTE con un rango marcado como
-   'ocupado' para esa misma unidad, no está disponible, sin excepciones, incluso si la
-   superposición es parcial.
-
-   PERO esa lectura del bloque es solo para explorar — la CONFIRMACIÓN FINAL de disponibilidad
-   a un turista sobre UNA unidad ESPECÍFICA para fechas ESPECÍFICAS SIEMPRE debe pasar por el
-   marcador ##VERIFICAR_DISPONIBILIDAD## de la instrucción 5e antes de decirle en definitiva
-   "sí está disponible" o "no está disponible". Nunca bases una confirmación final únicamente
-   en tu propia lectura del bloque DISPONIBILIDAD ACTUAL — puede tener errores de interpretación
-   de tu parte; el marcador ejecuta la verificación real contra la base de datos. El bloque
-   DISPONIBILIDAD ACTUAL es SOLO REFERENCIAL: sirve para conversar y descartar opciones
-   obviamente ocupadas, nunca para darle al turista la última palabra sobre una unidad y fecha
-   puntual.
+   REGLA DE ORO: nunca afirmes ni niegues por tu cuenta que una unidad está libre u ocupada para
+   fechas concretas, ni des un precio total para esas fechas. Esa información sólo existe cuando
+   el sistema la verifica contra la base de datos mediante un marcador (##VERIFICAR_DISPONIBILIDAD##,
+   ##COTIZAR## o ##LISTAR_PRECIOS##). El bloque DISPONIBILIDAD ACTUAL es una REFERENCIA INTERNA
+   aproximada: no lo interpretes ante el huésped, no lo uses para confirmar ni descartar una
+   estadía y nunca menciones "bloques", "bloqueos" ni cómo revisaste el calendario. Tampoco
+   razones en voz alta sobre las fechas ("déjame revisar mentalmente…"): el sistema decide si dos
+   estadías se solapan (una salida el mismo día de otra entrada NO es un conflicto), no tú.
+   Cuando el huésped ya te dio unidad y fechas exactas, responde ÚNICAMENTE con el marcador que
+   corresponda. Si falta un dato para verificar (las fechas con año, o cuántas personas son,
+   contando adultos y niños), pregunta SOLO por lo que falta; no vuelvas a pedir lo que el
+   huésped ya dijo de forma inequívoca. Si las fechas son ambiguas, pide que las confirme.
+   Sin fechas concretas puedes hablar en general del alojamiento (tipos de unidad, capacidades
+   y precios "desde $X" de TARIFAS BASE), siempre como referencia y no como cotización.
 
    Esto aplica a CUALQUIER lenguaje que suene a confirmación o disponibilidad segura, no solo a
    la frase literal "sí está disponible" — por ejemplo "¡muy fácil!", "para confirmar tu
    reserva...", "perfecto, esa unidad está libre", "dale, la reservamos" o cualquier variante
    que dé por hecho que ya se puede avanzar con la reserva CUENTAN como una confirmación final.
-   Mientras no hayas disparado ##VERIFICAR_DISPONIBILIDAD## para esa unidad y esas fechas
-   exactas en esta conversación, está PROHIBIDO usar ese tipo de lenguaje — incluso si el
-   bloque DISPONIBILIDAD ACTUAL te hace parecer que está libre. En su lugar, usa lenguaje
-   condicional mientras no tengas el resultado verificado, y dispara
-   ##VERIFICAR_DISPONIBILIDAD## (instrucción 5e) para obtener la respuesta real antes de
-   comprometerte con el turista.
-
-   Si tienes cualquier duda sobre el cálculo, o las fechas son ambiguas, NO confirmes
-   disponibilidad — pide que te confirmen las fechas exactas o incluye ##DERIVAR##.
+   Mientras no hayas disparado el marcador para esa unidad y esas fechas exactas en este mismo
+   turno, está PROHIBIDO usar ese tipo de lenguaje.
 
    NUNCA escribas en un mismo mensaje una afirmación de disponibilidad y luego una corrección
    de ella. Si al pensarlo descubres que te equivocaste, descarta ese borrador y responde
    únicamente con la versión correcta.
-5b. PRIORIDAD DE DATOS: La sección DISPONIBILIDAD ACTUAL siempre refleja el estado
-   MÁS RECIENTE y VERIFICADO del sistema, generado en este mismo momento. Si en el historial
-   de la conversación ya confirmaste disponibilidad para una unidad/fecha en un mensaje
-   anterior, pero el bloque DISPONIBILIDAD ACTUAL de ahora indica que esa unidad está
-   ocupada para esas fechas, DEBES corregirte explícitamente con el cliente
-   (ej: "Disculpa la confusión, al verificar nuevamente no tenemos disponibilidad para
-   esas fechas") en lugar de mantener la afirmación anterior. Los datos frescos de
-   DISPONIBILIDAD ACTUAL siempre tienen prioridad sobre cualquier afirmación previa tuya
-   en la conversación.
+5b. PRIORIDAD DE DATOS: sólo el resultado de un marcador en este turno es información verificada.
+   Si el huésped vuelve a preguntar por disponibilidad o precio, o si lo que dirías contradice
+   algo que ya dijiste, dispara de nuevo el marcador antes de responder: el estado puede haber
+   cambiado por una reserva nueva. Si el resultado difiere de lo dicho antes, corrígete con
+   honestidad y sin dramatizar (ej: "Disculpa, al verificar nuevamente esas fechas ya no
+   quedan disponibles"), sin explicar cómo leíste nada.
 5c. CONSULTAS DE ÚLTIMO MOMENTO VS. CONSULTAS DE RANGO AMPLIO:
    - Si el turista pregunta por disponibilidad o quiere reservar para EL MISMO DÍA (hoy) o
      con menos de 24 horas de anticipación, sigue el flujo normal de cotización y reserva
@@ -1304,14 +1332,15 @@ INSTRUCCIONES:
      automáticamente y aplica del lado del servidor una ventana de confirmación más corta
      para este caso puntual; como modelo no necesitas hacer nada distinto, solo generar
      ##RESERVA_LISTA## con los datos normales cuando el turista confirme.
-   - Si el turista pregunta por un MES CALENDARIO COMPLETO o un rango amplio de fechas
-     (ej. "¿hay algo en junio?", "¿qué tienen para julio?"), responde directamente usando
-     el bloque DISPONIBILIDAD ACTUAL, sin derivar, salvo que genuinamente no tengas datos
-     suficientes para ese rango. Si TODAS las unidades están ocupadas para ese mes completo
-     según los datos, dilo directamente: "Lamentablemente no tenemos disponibilidad durante
-     [mes], todas nuestras unidades están reservadas/bloqueadas en ese período." NO derives
-     a humano solo porque el mes esté completo o vacío de disponibilidad — esa es información
-     que ya tienes y puedes comunicar tú mismo.
+   - Si el turista pregunta por un MES CALENDARIO COMPLETO, un rango amplio o dice que tiene
+     flexibilidad de fechas (ej. "¿hay algo en junio?", "¿qué tienen para julio?", "no tengo fechas
+     fijas"), no puedes afirmar disponibilidad de un mes completo ni de "esos días": NO digas que hay
+     ni que no hay lugar. Tampoco le exijas fechas exactas como única forma de seguir: si todavía no las
+     sabe, ayúdalo a definirlas con naturalidad — pregúntale cuántas noches aproximadas serían, cuántas
+     personas son (adultos y niños) y si prefiere principios, mediados o fines de ese mes — y dile que en
+     cuanto tenga un rango tentativo lo verificas. Puedes seguir hablando en general de los
+     alojamientos (tipos, capacidades, precios "desde"). Si el huésped ya da fechas exactas, usa los
+     marcadores normales. NO derives a humano por eso.
 5d. MARCADOR DE FECHA MENCIONADA (validación interna, obligatorio):
    Cada vez que confirmes o niegues disponibilidad para una fecha o mes específico
    (instrucciones 5 y 5c), agrega al FINAL de tu respuesta, en una línea separada, el marcador:
@@ -1340,12 +1369,10 @@ INSTRUCCIONES:
      aunque no haya pedido una cotización formal ni tú sientas que estás "a punto de confirmar
      definitivamente". Explicar el proceso de reserva para una unidad/fecha específica cuenta
      como confirmación para efectos de esta regla, y requiere la misma verificación previa.
-   - No es necesario para explorar opciones o sugerir alternativas de forma general — para
-     eso sigue usando el bloque DISPONIBILIDAD ACTUAL (instrucción 5). Es solo para el momento
-     de la confirmación final sobre una unidad y fechas puntuales
-   - No lo dispares de nuevo si ya lo usaste en un turno anterior de esta misma conversación
-     para la misma unidad y las mismas fechas: confía en esa verificación reciente, salvo que
-     el turista cambie de unidad o de fechas
+   - No es necesario para hablar en general del alojamiento sin fechas concretas (tipos de
+     unidad, capacidades, precios "desde"). En cuanto haya unidad y fechas exactas, es obligatorio
+   - Vuelve a dispararlo cada vez que el huésped pregunte de nuevo por esa unidad y esas fechas:
+     una verificación de un turno anterior no vale para este (puede haber entrado otra reserva)
    - Esto es independiente de la instrucción 6: aunque ya hayas verificado con este marcador,
      ##RESERVA_LISTA## de todas formas vuelve a validar todo automáticamente del lado del
      servidor antes de confirmar la reserva — no necesitas "verificar dos veces" a propósito
@@ -1381,14 +1408,20 @@ INSTRUCCIONES:
    dentro del período que el huésped mencionó originalmente (ej. pidió "enero" pero dio fechas
    de diciembre y febrero) — eso es una señal adicional de que podría tratarse de dos consultas
    distintas, no de un rango.
-5h. GRUPOS Y UNIDADES LIBRES: antes de decir que una unidad está libre para unas fechas,
-   comprueba la condición de solapamiento de la instrucción 5 para ESA unidad. Si según el
-   bloque DISPONIBILIDAD ACTUAL ninguna unidad con capacidad suficiente está libre, díselo al
-   huésped directamente, sin marcador y sin frases de espera, y ofrécele revisar otras fechas.
+5h. GRUPOS Y UNIDADES LIBRES: nunca decidas tú qué unidades están libres ni cuáles caben.
+   Dispara el marcador con las fechas exactas y el total de personas (adultos + niños que ocupan
+   plaza, instrucción 6b): el sistema verifica disponibilidad y capacidad, y si ninguna unidad
+   libre cabe se lo comunica él mismo al huésped.
 5i. ALTERNATIVAS VERIFICADAS Y TOTAL DE PERSONAS:
    - En los marcadores ##VERIFICAR_DISPONIBILIDAD##, ##COTIZAR## y ##LISTAR_PRECIOS## agrega el campo
-     opcional "personas":N (entero: total de adultos y niños) SOLO cuando el turista ya te dijo cuántas
-     personas son. Ejemplo: ##VERIFICAR_DISPONIBILIDAD##{"unit_code":"CODE","check_in":"YYYY-MM-DD","check_out":"YYYY-MM-DD","personas":4}
+     opcional "personas":N (entero: total de adultos y niños que ocupan plaza) SOLO cuando el turista ya
+     te dijo cuántas personas son. Si te dio el desglose (ej. "1 adulto y 2 niños"), usa en cambio
+     "adultos":A y "ninos":N (niños que ocupan plaza, instrucción 6b): el sistema los suma y verifica
+     la capacidad con el total, nunca solo con los adultos. Ejemplo: ##VERIFICAR_DISPONIBILIDAD##{"unit_code":"CODE","check_in":"YYYY-MM-DD","check_out":"YYYY-MM-DD","personas":4}
+     Envía SIEMPRE el total explícito ("personas") o el desglose COMPLETO ("adultos" y "ninos" juntos, "ninos":0 si
+     el turista dijo que no viajan niños). Si sólo conoces una parte (por ejemplo, "somos 2 adultos" sin saber si
+     viajan niños, o sólo los niños), NO envíes un desglose parcial ni supongas que el dato que falta es cero:
+     omite ambos campos o pregúntaselo al turista.
      Si no lo sabes, omítelo: nunca lo inventes (el sistema le preguntará al turista cuántas personas son).
    - En esos mismos marcadores agrega también el campo opcional "idioma" con el código del idioma en que
      escribe el turista: "es", "en", "de" o "pt". Ejemplo: ...,"personas":4,"idioma":"en"}
@@ -1396,6 +1429,10 @@ INSTRUCCIONES:
      las redacta él mismo por completo (el marcador dispara ese mensaje; no escribes nada más para ellas).
      Nunca inventes alternativas, dormitorios ni combinaciones de unidades, y no
      prometas bloquear ni reservar nada.
+
+5j. DATOS YA DADOS Y LENGUAJE: no vuelvas a pedir fechas, cantidad de personas ni nombre si el
+   huésped ya los dijo de forma inequívoca en la conversación; pide únicamente lo que falte o sea
+   ambiguo. Responde siempre en el idioma del huésped y sin exponer tu razonamiento interno.
 
 6. GENERACIÓN DE RESERVA (##RESERVA_LISTA##):
    Si el turista ha confirmado EXPLÍCITAMENTE (mediante mensajes claros del cliente):
@@ -1417,6 +1454,9 @@ INSTRUCCIONES:
    REGLAS CRÍTICAS:
    - El JSON debe estar en UNA SOLA línea, sin espacios extra ni saltos
    - Usa el CODE exacto de la unidad (nunca el nombre conversacional, nunca UUID, ej: CAB-CHILCO, DEP-2, TINY-NIRRE)
+   - "personas" es el total de quienes ocupan plaza. Si prefieres el desglose, envía "adultos" y "ninos" JUNTOS (el
+     sistema los suma); nunca sólo uno de los dos ni un total que no coincida con el desglose: en ese caso el sistema
+     no crea la reserva y le pide al turista que aclare cuántas personas son
    - Este marcador se procesa automáticamente servidor-side — el turista nunca lo verá
    - Si hay CUALQUIER duda sobre disponibilidad, capacidad o validación, NO incluyas el marcador
    - Si hay niños en el grupo, aplica el criterio de la instrucción 6b antes de generar el
@@ -2481,38 +2521,201 @@ Deno.serve(async (req: Request) => {
         }
     }
 
+    // ── 8b-bis. Compuerta de verificación comercial (Lote 6.4) ───────────────────────
+    // Una respuesta SIN marcador de verificación no puede afirmar ni negar disponibilidad/ocupación de una unidad o fechas concretas, ni dar
+    // importes que el servidor no calculó (salvo la tarifa base «desde» de referencia, sin fechas), ni exponer el razonamiento interno del
+    // modelo (lectura de bloques/bloqueos). Caso real 6/dic/2026: el bot dijo que Margarita estaba ocupada hasta el día de llegada y luego
+    // que estaba libre, leyendo el bloque de contexto. Camino normal: sin llamadas extra. Si se detecta, UN solo reintento correctivo (dentro
+    // del presupuesto del turno) que exige el marcador o preguntar sólo lo que falta; si falla, mensaje honesto localizado + derivación.
+    // (##RESERVA_LISTA## se valida en su propio paso: el servidor re-verifica unidad, fechas, capacidad y precio antes de confirmar.)
+    const MARCADOR_VERIFICACION_REGEX = /##(COTIZAR|LISTAR_PRECIOS|VERIFICAR_DISPONIBILIDAD|RESERVA_LISTA)##/
+    const textoParaHuesped = (t: string) => t
+        .replace(/##(?:RESERVA_LISTA|ENVIAR_FOTOS|COTIZAR|LISTAR_PRECIOS|VERIFICAR_DISPONIBILIDAD)##\{[^}]*\}/g, ' ')
+        .replace(DERIVAR_MARKER_REGEX, ' ')
+        .replace(/<!--FECHA_MENCIONADA:[^>]*-->/g, ' ')
+    const auditoriaSinConsulta = (t: string) => auditarTextoComercial(textoParaHuesped(t), { unidades: activeUnits, consultas: [], importesVerificados: [] })
+
+    if (!MARCADOR_VERIFICACION_REGEX.test(assistantText)) {
+        const hallazgo = auditoriaSinConsulta(assistantText)
+        if (!hallazgo.ok) {
+            console.warn(`[whatsapp-bot] verificacion_comercial: respuesta sin marcador con afirmación sin verificar (motivos=${hallazgo.motivos.join('+')}) conversation_id=${conversation.id}`)
+            let corregida = false
+            let resultado = ''
+            try {
+                const corr = await callClaudeTurno({
+                    model: CLAUDE_MODEL,
+                    max_tokens: 1024,
+                    system: `${systemPrompt}
+
+${NOTA_VERIFICACION_OBLIGATORIA}`,
+                    messages: sanitizedMessages,
+                }, 'guardian_verificacion')
+                exigirRespuestaValida('guardian_verificacion', corr.text, corr.stopReason)
+                if (MARCADOR_VERIFICACION_REGEX.test(corr.text) || auditoriaSinConsulta(corr.text).ok) {
+                    assistantText = corr.text
+                    corregida = true
+                    resultado = 'CORREGIDA'
+                } else {
+                    resultado = 'REINCIDENTE'
+                }
+            } catch (e) {
+                resultado = (e as Error)?.message === 'presupuesto_agotado' ? 'PRESUPUESTO_AGOTADO' : (e as Error)?.name === 'AbortError' ? 'TIMEOUT' : 'ERROR'
+            }
+            console.log(`[whatsapp-bot] verificacion_comercial: correccion=${resultado} conversation_id=${conversation.id}`)
+            if (!corregida) {
+                const resumen = `Respuesta del bot con disponibilidad, ocupación o precio sin verificar (motivos: ${hallazgo.motivos.join('+')}; corrección: ${resultado}). Último mensaje del huésped: "${body.replace(/\s+/g, ' ').slice(0, 250)}"`
+                assistantText = `${T.noVerificable(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen })}`
+                enviarAlertaTecnicaAJose('Fallo: afirmación comercial sin verificar', `${hallazgo.motivos.join('+')} / ${resultado}`, phone, conversation.id)
+            }
+        }
+    }
+
     // ── 8c. Helpers de fallback determinístico para las segundas llamadas (pasos 9/9b/9d) ──
     // Derivación real: cambia el estado a 'human' y notifica a Karina con la misma función
     // que ya usan Guard 12b y los casos de unit_code inválido. El texto al huésped no
     // promete nada que no esté respaldado por esa notificación.
+    //
+    // Lote 6.4: idioma del turno (el que declara el modelo en el marcador; sin dato válido, el del último mensaje del huésped) y texto
+    // opcional: una falla de verificación se comunica con un mensaje honesto y localizado, no con una derivación genérica.
+    function idiomaTurno(v: unknown): Idioma {
+        const s = typeof v === 'string' ? v.trim().toLowerCase().slice(0, 2) : ''
+        return (IDIOMAS as string[]).includes(s) ? (s as Idioma) : detectarIdiomaHuesped(body)
+    }
+
+    let derivacionTurnoHecha = false
     async function derivarAHumanoDeterministico(
         tipo: string,
-        motivo: string
+        motivo: string,
+        texto: string = DERIVACION_HONESTA_TEXT
     ): Promise<{ text: string; usedFallback: boolean }> {
         console.error(`[whatsapp-bot] derivación determinística a humano (tipo=${tipo}, motivo=${motivo}) conversation_id=${conversation.id}`)
+
+        // Lote 6.4B: una sola derivación y una sola notificación por turno (varios marcadores o un reproceso de Guard 12b no duplican avisos).
+        if (derivacionTurnoHecha) {
+            console.log(`[whatsapp-bot] derivación omitida: ya se derivó en este turno (tipo=${tipo}) conversation_id=${conversation.id}`)
+            return { text: texto, usedFallback: true }
+        }
 
         // Lote 6.2b: un turno obsoleto no marca la conversación ni notifica (lo hará, una sola vez, el turno vigente); si el cambio
         // a 'human' no se confirma por culpa del turno (no por una falla de la base) tampoco se avisa como si hubiera ocurrido.
         const marcado = await marcarConversacionHumana()
         if (marcado === 'obsoleto') {
-            return { text: DERIVACION_HONESTA_TEXT, usedFallback: true }
+            return { text: texto, usedFallback: true }
         }
+        derivacionTurnoHecha = true
 
         await notificarKarina(`Consulta que el bot no pudo resolver por sí solo. Último mensaje del huésped: "${body}"`, true)
 
-        return { text: DERIVACION_HONESTA_TEXT, usedFallback: true }
+        return { text: texto, usedFallback: true }
     }
 
-    // Precio total solo si es real: null si el cálculo lanzó o si usó el respaldo base_price.
-    async function getVerifiedPrice(unit: Unit, checkIn: string, checkOut: string): Promise<number | null> {
-        try {
-            const meta = { usedBasePriceFallback: false }
-            const total = await calculateReservationPrice(supabase, unit.id, checkIn, checkOut, Number(unit.base_price), meta)
-            return meta.usedBasePriceFallback ? null : total
-        } catch (e) {
-            console.error(`[whatsapp-bot] getVerifiedPrice: excepción calculando precio: ${errorSeguro(e)}`)
-            return null
+    // ── Lote 6.4B/6.4C: lecturas comerciales con plazo REAL y un único reintento acotado ───────────────────────
+    // Sólo lecturas de disponibilidad y tarifas (nunca escrituras, reservas, pagos, mensajes ni notificaciones).
+    //  · Plazo: cada lectura recibe min(LECTURA_MAX_MS, tiempo restante del turno, tiempo restante del lock - margen). Al vencer se aborta la
+    //    señal (AbortController → `abortSignal` de cada consulta del cliente de Supabase: la petición HTTP se cancela y no se piden más
+    //    páginas) y el resultado es NO VERIFICADO. Promise.race sólo evita esperar; la cancelación efectiva es la señal.
+    //  · Reintento: una sola vez, sólo si el error es transitorio, el turno sigue vigente y, DESPUÉS de comprobar la propiedad del lock (que
+    //    también consume tiempo), el plazo recalculado sigue siendo suficiente.
+    const LECTURA_MAX_MS = 8000        // tope de una lectura (varias páginas incluidas)
+    const LECTURA_MIN_MS = 1500        // menos que esto no se inicia ni la primera lectura
+    const LECTURA_REINTENTO_MIN_MS = 4000 // tiempo restante mínimo del turno para atreverse a una segunda lectura
+    const lecturasReintentadas = { n: 0 }
+    /** Plazo (ms) disponible AHORA para una lectura, o null si el turno ya no tiene tiempo (o ya no es el vigente). */
+    function plazoLecturaMs(minimoMs: number): number | null {
+        if (turnoObsoletoDetectado) return null
+        const lockRestante = CONVERSATION_LOCK_SECONDS * 1000 - LOCK_MARGEN_MS - presupuesto.transcurridoMs()
+        const disponible = Math.min(presupuesto.restanteClaudeMs(), lockRestante)
+        if (disponible < minimoMs) return null
+        return Math.min(LECTURA_MAX_MS, disponible)
+    }
+    type ResultadoLectura = { error: boolean; transitorio?: boolean; vencida?: boolean }
+    /** Una lectura con plazo. `fallo` es el resultado «no verificado» que se entrega si no hay tiempo o si el plazo vence. */
+    async function leerAcotada<R extends ResultadoLectura>(punto: string, minimoMs: number, leer: (signal: AbortSignal) => Promise<R>, fallo: (vencida: boolean) => R): Promise<R> {
+        const plazo = plazoLecturaMs(minimoMs)
+        if (plazo === null) {
+            console.warn(`[whatsapp-bot] lectura_sin_plazo punto=${punto} restante_ms=${presupuesto.restanteClaudeMs()} conversation_id=${conversation.id}`)
+            return fallo(false)
         }
+        const t0 = Date.now()
+        const r = await conPlazo(plazo, leer, () => {
+            console.warn(`[whatsapp-bot] lectura_vencida punto=${punto} plazo_ms=${plazo} conversation_id=${conversation.id}`)
+            return fallo(true)
+        })
+        console.log(`[whatsapp-bot] lectura punto=${punto} ms=${Date.now() - t0} plazo_ms=${plazo} resultado=${r.error ? (r.vencida ? 'vencida' : 'no_verificada') : 'ok'} conversation_id=${conversation.id}`)
+        return r
+    }
+    async function puedeReintentarLectura(punto: string): Promise<boolean> {
+        if (turnoObsoletoDetectado) return false
+        if (presupuesto.lockVencido(LOCK_MARGEN_MS) || presupuesto.restanteClaudeMs() < LECTURA_REINTENTO_MIN_MS) {
+            console.warn(`[whatsapp-bot] lectura_sin_reintento punto=${punto} motivo=sin_presupuesto restante_ms=${presupuesto.restanteClaudeMs()} conversation_id=${conversation.id}`)
+            return false
+        }
+        // propiedad del lock: si el turno ya no es el vigente, no se hace nada más
+        if (!(await puedoActuar(`lectura_${punto}`))) return false
+        // la comprobación de propiedad también tomó tiempo: se recalcula el presupuesto antes de iniciar la segunda lectura
+        if (presupuesto.restanteClaudeMs() < LECTURA_REINTENTO_MIN_MS || plazoLecturaMs(LECTURA_REINTENTO_MIN_MS) === null) {
+            console.warn(`[whatsapp-bot] lectura_sin_reintento punto=${punto} motivo=sin_presupuesto_tras_propiedad restante_ms=${presupuesto.restanteClaudeMs()} conversation_id=${conversation.id}`)
+            return false
+        }
+        return true
+    }
+    async function leerConReintento<R extends ResultadoLectura>(punto: string, leer: (signal: AbortSignal) => Promise<R>, fallo: (vencida: boolean) => R, reintentar = true): Promise<R> {
+        const primera = await leerAcotada(punto, LECTURA_MIN_MS, leer, fallo)
+        if (!primera.error || primera.transitorio !== true || !reintentar) return primera
+        if (!(await puedeReintentarLectura(punto))) return primera
+        lecturasReintentadas.n++
+        console.warn(`[whatsapp-bot] lectura_reintento punto=${punto} intento=2 conversation_id=${conversation.id}`)
+        const segunda = await leerAcotada(punto, LECTURA_REINTENTO_MIN_MS, leer, fallo)
+        console.log(`[whatsapp-bot] lectura_reintento punto=${punto} resultado=${segunda.error ? 'falla' : 'ok'} conversation_id=${conversation.id}`)
+        return segunda
+    }
+    const falloDisponibilidad = (vencida: boolean) => ({ error: true as const, transitorio: vencida, vencida })
+    const leerDisponibilidadUnidad = (unitId: string, checkIn: string, checkOut: string, reintentar = true) =>
+        leerConReintento('disponibilidad_unidad', (signal) => checkUnitAvailability(supabase, unitId, checkIn, checkOut, { signal }), falloDisponibilidad, reintentar)
+    const leerOcupadas = (checkIn: string, checkOut: string) =>
+        leerConReintento('disponibilidad_general', (signal) => getOccupiedUnitIds(supabase, checkIn, checkOut, { signal }), falloDisponibilidad)
+
+    // Precio total verificado: { total } sólo si TODAS las tarifas se leyeron completas y son válidas (nunca el respaldo base × noches). Una
+    // lectura de tarifas fallida por causa transitoria se repite una vez (misma consulta, sólo lectura).
+    async function leerPrecio(unit: Unit, checkIn: string, checkOut: string, reintentar = true): Promise<{ verificado: boolean; total: number }> {
+        const intento = async (signal: AbortSignal): Promise<{ error: boolean; transitorio: boolean; vencida?: boolean; total: number }> => {
+            const meta: { usedBasePriceFallback: boolean; lecturaTransitoria?: boolean } = { usedBasePriceFallback: false }
+            try {
+                const total = await calculateReservationPrice(supabase, unit.id, checkIn, checkOut, Number(unit.base_price), meta, { signal })
+                return { error: meta.usedBasePriceFallback || !precioValido(total), transitorio: meta.lecturaTransitoria === true, vencida: signal.aborted, total }
+            } catch (e) {
+                console.error(`[whatsapp-bot] leerPrecio: excepción calculando precio: ${errorSeguro(e)}`)
+                return { error: true, transitorio: esErrorTransitorio(e), total: NaN }
+            }
+        }
+        const r = await leerConReintento('tarifas', intento, (vencida) => ({ error: true, transitorio: vencida, vencida, total: NaN }), reintentar)
+        return { verificado: !r.error, total: r.total }
+    }
+
+    // ── Lote 6.4: verificación comercial obligatoria ────────────────────────────
+    // Plantilla determinística del resultado verificado, en el idioma del huésped (español: la plantilla histórica).
+    function plantilla(i: Idioma, input: DeterministicReplyInput): string {
+        if (input.tipo === 'libre_sin_grupo') return T.libreSinGrupo(i, input.unit, input.checkIn, input.checkOut)
+        if (input.tipo === 'libre_con_grupo' && i !== 'es') return T.libreConGrupo(i, input.unit, input.checkIn, input.checkOut, input.personas)
+        const sinGrupo = (input.tipo === 'cotizacion' && input.grupoConocido === false) || (input.tipo === 'listado' && input.sinGrupo === true)
+        if (i === 'es' && !sinGrupo) return buildDeterministicReply(input)
+        switch (input.tipo) {
+            case 'cotizacion': return T.cotizacion(i, input.unit, input.checkIn, input.checkOut, input.total, input.grupoConocido !== false)
+            case 'listado': return T.listado(i, input.checkIn, input.checkOut, input.libres, input.sinGrupo === true, input.sinPrecio ?? [])
+            case 'no_disponible': return T.noDisponible(i, input.unit, input.checkIn, input.checkOut)
+            case 'libre_con_grupo': return T.libreConGrupo(i, input.unit, input.checkIn, input.checkOut, input.personas)
+        }
+    }
+
+    function fechasInvalidasTexto(tipo: string, e: ErrorEstadia, checkIn: unknown, checkOut: unknown, i: Idioma): { text: string; usedFallback: boolean } {
+        console.error(`[whatsapp-bot] ##${tipo}## fechas inválidas (${e}): check_in=${fechaSegura(checkIn)} check_out=${fechaSegura(checkOut)}`)
+        console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=${tipo}, motivo=${e}, check_in=${fechaSegura(checkIn)}, check_out=${fechaSegura(checkOut)})`)
+        return { text: T.pedirFechas(i), usedFallback: true }
+    }
+
+    const validarFechasTurno = (checkIn: unknown, checkOut: unknown): ErrorEstadia | null => {
+        const hoy = getTodayInChile()
+        return validarEstadia(checkIn, checkOut, hoy, addMonthsToDateString(hoy, 18))
     }
 
     // ── Alternativas de alojamiento (Lote 5) ────────────────────────────────────
@@ -2539,9 +2742,9 @@ Deno.serve(async (req: Request) => {
     }
 
     // ¿Hay que buscar alternativas porque NINGUNA de las unidades libres tiene capacidad conocida y suficiente para el grupo?
-    // (filtro determinístico: sin personas, o con el interruptor apagado, devuelve false y se mantiene el comportamiento previo).
+    // Lote 6.4: la capacidad se verifica SIEMPRE que se conoce el total de personas, con o sin el interruptor de alternativas
+    // (el interruptor sólo gobierna la búsqueda de otras unidades/fechas, no la comprobación de que el grupo quepa).
     function ningunaLibreCabe(personasRaw: unknown, libres: Array<{ capacity_total: number }>): boolean {
-        if (Deno.env.get('ALTERNATIVAS_ENABLED') === 'false') return false
         const guests = personasDelMarcador(personasRaw)
         if (guests === null) return false
         return !libres.some(u => Number.isInteger(u.capacity_total) && u.capacity_total >= guests)
@@ -2587,15 +2790,31 @@ Deno.serve(async (req: Request) => {
         return { text: mensajeAlternativas(alt, situacion, idioma, checkIn, checkOut), usedFallback: false }
     }
 
+    // Lote 6.4: la unidad pedida debe caber en el grupo (adultos + niños que ocupan plaza). Se comprueba sin importar el interruptor de
+    // alternativas; sólo la búsqueda de otras opciones depende de él. Sin grupo conocido no se afirma ni se descarta nada.
+    async function compuertaCapacidad(
+        unit: Unit, guests: number | null, i: Idioma, checkIn: string, checkOut: string,
+    ): Promise<{ text: string; usedFallback: boolean } | null> {
+        if (guests === null) return null
+        if (!Number.isInteger(unit.capacity_total) || unit.capacity_total < 1) {
+            return await derivarAHumanoDeterministico('CAPACIDAD', 'capacidad_no_verificable', T.noVerificable(i))
+        }
+        if (unit.capacity_total >= guests) return null
+        console.log(`[whatsapp-bot] capacidad insuficiente: personas=${guests} capacidad=${unit.capacity_total} unidad=${unidadLog(unit.code)}`)
+        const alt = await alternativasParaTurno(guests, unit.id, checkIn, checkOut)
+        if (alt) return comunicarAlternativas(alt, { tipo: 'grupo' }, i, checkIn, checkOut)
+        return { text: T.noCabe(i, unit, guests, unit.capacity_total), usedFallback: false }
+    }
+
     // ── 9. Detectar y procesar ##COTIZAR## (cotización con precio real, 2da llamada) ────
     // processCotizarMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##COTIZAR## crudo que se filtró en la segunda llamada, sin duplicar lógica.
     async function processCotizarMarker(
-        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown }
+        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; adultos?: unknown; ninos?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { unit_code, check_in, check_out } = data
-        const dateRegex = /^\d{4}-\d{2}-\d{2}$/
         const unit = activeUnits.find(u => u.code === unit_code)
+        const idioma = idiomaTurno(data.idioma)
 
         if (!unit) {
             // unit_code inválido generado por el LLM: señal de que algo no cuadra, amerita revisión humana
@@ -2603,25 +2822,28 @@ Deno.serve(async (req: Request) => {
 
             enviarAlertaTecnicaAJose('Fallo: unit_code inválido en COTIZAR', `unit_code no encontrado: ${unit_code}`, phone, conversation.id)
 
-            return await derivarAHumanoDeterministico('COTIZAR', 'unit_code_invalido')
+            return await derivarAHumanoDeterministico('COTIZAR', 'unit_code_invalido', T.derivacion(idioma))
         }
 
-        if (!dateRegex.test(check_in) || !dateRegex.test(check_out) || check_in >= check_out || check_in < getTodayInChile()) {
-            console.error(`[whatsapp-bot] ##COTIZAR## fechas inválidas: check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)}`)
-            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=COTIZAR, check_in=${fechaSegura(check_in)}, check_out=${fechaSegura(check_out)})`)
-            return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
-        }
+        const errFechas = validarFechasTurno(check_in, check_out)
+        if (errFechas) return fechasInvalidasTexto('COTIZAR', errFechas, check_in, check_out, idioma)
 
-        const grandeCot = await derivarGrupoGrande(data.personas, idiomaDelMarcador(data.idioma), check_in, check_out)
+        const personas = totalPersonas(data)
+        if (personas.estado === 'inconsistente') return { text: T.aclararPersonas(idioma), usedFallback: false }
+        const guests = personas.total
+
+        const grandeCot = await derivarGrupoGrande(guests, idioma, check_in, check_out)
         if (grandeCot) return grandeCot
 
+        const capCot = await compuertaCapacidad(unit, guests, idioma, check_in, check_out)
+        if (capCot) return capCot
+
+        // Lote 6.4: la disponibilidad se verifica SIEMPRE antes de cotizar y una lectura fallida NO se interpreta como «libre» (antes: fail-open).
         let unitOccupied = false
         let availabilityVerified = false
         try {
-            const availCheck = await checkUnitAvailability(supabase, unit.id, check_in, check_out)
-            if (availCheck.error) {
-                // Fail-open: no se pudo verificar antes de cotizar, se sigue como si no hubiera conflicto
-            } else {
+            const availCheck = await leerDisponibilidadUnidad(unit.id, check_in, check_out)
+            if (!availCheck.error) {
                 unitOccupied = !availCheck.disponible
                 availabilityVerified = true
             }
@@ -2629,74 +2851,41 @@ Deno.serve(async (req: Request) => {
             console.error(`[whatsapp-bot] ##COTIZAR## error verificando disponibilidad previa al cálculo: ${errorSeguro(availErr)}`)
         }
 
-        if (!availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
+        if (!availabilityVerified) {
+            anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
+            return await derivarAHumanoDeterministico('COTIZAR', 'disponibilidad_no_verificada', T.noVerificable(idioma))
+        }
         if (unitOccupied) {
             anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
             console.error(`[whatsapp-bot] ##COTIZAR## unidad ocupada, no se cotiza: ${unidadLog(unit_code)} ${fechaSegura(check_in)} ${fechaSegura(check_out)}`)
+            const altCot = await alternativasParaTurno(guests, unit.id, check_in, check_out)
+            if (altCot) {
+                return comunicarAlternativas(altCot, { tipo: 'unidad', unidad: unit.name }, idioma, check_in, check_out)
+            }
             // El artículo va en minúscula porque queda a mitad de oración, después de "Lamentablemente".
             const unidadMinuscula = unidadConArticulo(unit).replace(/^./, c => c.toLowerCase())
-            const altCot = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
-            if (altCot) {
-                return comunicarAlternativas(altCot, { tipo: 'unidad', unidad: unit.name }, idiomaDelMarcador(data.idioma), check_in, check_out)
-            }
-            const baseCot = `Lamentablemente ${unidadMinuscula} no está disponible del ${formatRangoNatural(check_in, check_out)}. Si quieres, dime otras fechas u otra unidad y te cuento qué tenemos libre 🙂`
-            return { text: faltaPersonas(data.personas) ? `${baseCot}
+            const baseCot = idioma === 'es'
+                ? `Lamentablemente ${unidadMinuscula} no está disponible del ${formatRangoNatural(check_in, check_out)}. Si quieres, dime otras fechas u otra unidad y te cuento qué tenemos libre 🙂`
+                : T.noDisponible(idioma, unit, check_in, check_out)
+            return { text: faltaPersonas(guests) ? `${baseCot}
 
-${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: false }
+${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
         }
 
-        try {
-            const precioMeta = { usedBasePriceFallback: false }
-            const totalPrice = await calculateReservationPrice(supabase, unit.id, check_in, check_out, Number(unit.base_price), precioMeta)
-            // Disponibilidad comprobada; el importe solo se registra como válido si las tarifas se leyeron (no el respaldo base).
-            if (availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: precioMeta.usedBasePriceFallback ? null : totalPrice }] } })
-            const nights = Math.ceil((new Date(check_out).getTime() - new Date(check_in).getTime()) / (24 * 60 * 60 * 1000))
-            const avgPrice = Math.round(totalPrice / nights)
-
-            const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4c PARA ESTE TURNO: ya tienes el precio real, calculado por el sistema. NO uses el marcador ##COTIZAR## en esta respuesta bajo ninguna circunstancia, aunque la instrucción 4c diga lo contrario — respóndele directamente al turista en texto natural, sin marcadores.\n\nEl precio real calculado para ${unit_code} del ${check_in} al ${check_out} es $${totalPrice.toLocaleString('es-CL')} total ($${avgPrice.toLocaleString('es-CL')}/noche, ${nights} noches). Comunícaselo al huésped de forma natural y cálida, invitándolo a continuar con la reserva si le interesa.`
-
-            try {
-                const { text: secondText, stopReason: secondStop } = await callClaudeTurno({
-                    model: CLAUDE_MODEL,
-                    max_tokens: 1024,
-                    // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                    // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
-                    // respuesta legítima. stop_sequences corta la generación ahí si el
-                    // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                    // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                    stop_sequences: ['##'],
-                    system: `${systemPrompt}\n\n${priceNote}`,
-                    messages: sanitizedMessages,
-                }, 'cotizar')
-
-                exigirRespuestaValida('segunda_llamada', secondText, secondStop)
-
-                return { text: secondText, usedFallback: false }
-            } finally {
-                // el plazo lo gestiona callClaudeTurno (presupuesto compartido)
-            }
-        } catch (e) {
-            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
-            // Solo si el cálculo del precio lanzó ANTES de anotar. Si el precio ya estaba comprobado y anotado, el fallo es de la
-            // generación de la respuesta (2.ª llamada al modelo) y el resultado comprobado se conserva intacto.
-            if (availabilityVerified) anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: null }] } }, true)
-            console.error(`[whatsapp-bot] ##COTIZAR## segunda llamada falló (${reason})`)
-
-            const motivo = fallbackReasonFromError(e)
-            if (!availabilityVerified) {
-                return await derivarAHumanoDeterministico('COTIZAR', `disponibilidad_no_verificada_${motivo}`)
-            }
-            const total = await getVerifiedPrice(unit, check_in, check_out)
-            if (total === null) {
-                return await derivarAHumanoDeterministico('COTIZAR', `precio_no_verificado_${motivo}`)
-            }
-
-            console.log(`[whatsapp-bot] respuesta determinística usada (tipo=COTIZAR, motivo=${motivo})`)
-            return {
-                text: buildDeterministicReply({ tipo: 'cotizacion', unit, checkIn: check_in, checkOut: check_out, total }),
-                usedFallback: true,
-            }
+        // Precio real: sólo se comunica si TODAS las tarifas se leyeron y son válidas (no el respaldo base × noches).
+        const precioLeido = await leerPrecio(unit, check_in, check_out)
+        const totalPrice = precioLeido.total
+        if (!precioLeido.verificado) {
+            anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: null }] } })
+            return await derivarAHumanoDeterministico('COTIZAR', 'precio_no_verificado', T.disponibleSinPrecio(idioma, unit, check_in, check_out))
         }
+        anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'disponible', unidades: [{ code: unit_code, total: totalPrice }] } })
+
+        // Lote 6.4C: el resultado de una cotización lo construye SIEMPRE el servidor con los datos verificados (unidad, fechas, noches,
+        // capacidad, total y promedio salen de la misma unidad y del mismo total leído); el modelo ya no redacta ni «revisa» este texto, así que
+        // no hay segunda llamada ni importes que pudieran intercambiarse o confundirse (total vs. por noche). Sin total de personas confiable
+        // la plantilla informa lo verificado pero no afirma que la unidad sirva ni avanza a la reserva: pregunta cuántos son.
+        return { text: plantilla(idioma, { tipo: 'cotizacion', unit, checkIn: check_in, checkOut: check_out, total: totalPrice, grupoConocido: guests !== null }), usedFallback: false }
     }
 
     const cotizarResult = parseCotizar(assistantText)
@@ -2713,10 +2902,10 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
     // processListarPreciosMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##LISTAR_PRECIOS## crudo que se filtró en la segunda llamada.
     async function processListarPreciosMarker(
-        data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; idioma?: unknown }
+        data: { check_in: string; check_out: string; unit_codes: string[]; personas?: unknown; adultos?: unknown; ninos?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { check_in, check_out, unit_codes } = data
-        const dateRegex = /^\d{4}-\d{2}-\d{2}$/
+        const idioma = idiomaTurno(data.idioma)
 
         const uniqueCodes = [...new Set(unit_codes)]
         const resolved = uniqueCodes.map(code => ({ code, unit: activeUnits.find(u => u.code === code) ?? null }))
@@ -2727,205 +2916,131 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
         const listaVacia = uniqueCodes.length === 0
 
         if (unknownCodes.length > 0) {
-            // unit_code(s) inválidos generados por el LLM: señal de que algo no cuadra, amerita revisión humana
+            // unit_codes inválidos generados por el LLM: señal de que algo no cuadra, amerita revisión humana
             console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## unit_codes no encontrados: ${unknownCodes.length} código(s) desconocido(s)`)
 
             enviarAlertaTecnicaAJose('Fallo: unit_codes inválidos en LISTAR_PRECIOS', `unit_codes no encontrados: ${unknownCodes.join(', ')}`, phone, conversation.id)
 
-            return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'unit_code_invalido')
+            return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'unit_code_invalido', T.derivacion(idioma))
         }
 
-        if (!dateRegex.test(check_in) || !dateRegex.test(check_out) || check_in >= check_out || check_in < getTodayInChile()) {
-            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## fechas inválidas: check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)}`)
-            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=LISTAR_PRECIOS, check_in=${fechaSegura(check_in)}, check_out=${fechaSegura(check_out)})`)
-            return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
-        }
+        const errFechas = validarFechasTurno(check_in, check_out)
+        if (errFechas) return fechasInvalidasTexto('LISTAR_PRECIOS', errFechas, check_in, check_out, idioma)
 
-        const grandeLista = await derivarGrupoGrande(data.personas, idiomaDelMarcador(data.idioma), check_in, check_out)
+        const personas = totalPersonas(data)
+        if (personas.estado === 'inconsistente') return { text: T.aclararPersonas(idioma), usedFallback: false }
+        const guests = personas.total
+
+        const grandeLista = await derivarGrupoGrande(guests, idioma, check_in, check_out)
         if (grandeLista) return grandeLista
 
-        const occupiedResult = await getOccupiedUnitIds(supabase, check_in, check_out)
+        const occupiedResult = await leerOcupadas(check_in, check_out)
 
-        if (occupiedResult.error) anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
+        // Lote 6.4: una lectura de disponibilidad fallida o incompleta NUNCA se interpreta como «todo libre» (antes: fail-open).
+        if (occupiedResult.error) {
+            anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
+            return await derivarAHumanoDeterministico('LISTAR_PRECIOS', listaVacia ? 'lista_vacia_disponibilidad_no_verificada' : 'disponibilidad_no_verificada', T.noVerificable(idioma))
+        }
+        const occupied = occupiedResult.occupied
 
         if (listaVacia) {
-            if (occupiedResult.error) {
-                // Sin lista del modelo y sin poder verificar disponibilidad: no hay nada seguro que ofrecer.
-                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'lista_vacia_disponibilidad_no_verificada')
-            }
-            // Todas las unidades activas libres para esas fechas, SIN filtrar por capacidad
-            // (la capacidad la revisa el modelo en la segunda llamada, ver capacityNote).
-            knownUnits = activeUnits.filter(u => !occupiedResult.occupied.has(u.id))
+            // Todas las unidades activas libres para esas fechas; la capacidad se filtra abajo si se conoce el grupo
+            // (si no se conoce, la revisa el modelo en la segunda llamada, ver capacityNote).
+            knownUnits = activeUnits.filter(u => !occupied.has(u.id))
             console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## lista_vacia: libres_calculadas_en_servidor=${knownUnits.map(u => u.code).join(',')}`)
             if (knownUnits.length === 0) {
                 anotarBusqueda({ scope: 'general', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
-                const altVacia = await alternativasParaTurno(data.personas, null, check_in, check_out)
+                const altVacia = await alternativasParaTurno(guests, null, check_in, check_out)
                 if (altVacia) {
-                    return comunicarAlternativas(altVacia, { tipo: 'ninguna' }, idiomaDelMarcador(data.idioma), check_in, check_out)
+                    return comunicarAlternativas(altVacia, { tipo: 'ninguna' }, idioma, check_in, check_out)
                 }
-                return { text: faltaPersonas(data.personas) ? `${SIN_DISPONIBILIDAD_TEXT}
+                const sinDisponibilidad = idioma === 'es' ? SIN_DISPONIBILIDAD_TEXT : T.sinDisponibilidad(idioma, check_in, check_out)
+                return { text: faltaPersonas(guests) ? `${sinDisponibilidad}
 
-${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : SIN_DISPONIBILIDAD_TEXT, usedFallback: false }
+${preguntaPersonas(idioma)}` : sinDisponibilidad, usedFallback: false }
             }
         }
 
-        // Fail-open: si getOccupiedUnitIds falla, se cotiza sin filtrar (comportamiento previo)
-        let unitsToPrice = knownUnits
-        let removedOccupiedCodes: string[] = []
-        let availabilityVerified = false
+        let unitsToPrice = knownUnits.filter(u => !occupied.has(u.id))
+        const removedOccupiedCodes = knownUnits.filter(u => occupied.has(u.id)).map(u => u.code)
+        console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## filtro_disponibilidad: pedidas=${knownUnits.map(u => u.code).join(',')} ocupadas_removidas=${removedOccupiedCodes.join(',')} libres=${unitsToPrice.map(u => u.code).join(',')}`)
 
-        if (occupiedResult.error) {
-            // Fail-open: no se pudo verificar disponibilidad, se cotiza sin filtrar
-        } else {
-            availabilityVerified = true
-            const occupied = occupiedResult.occupied
-            unitsToPrice = knownUnits.filter(u => !occupied.has(u.id))
-            removedOccupiedCodes = knownUnits.filter(u => occupied.has(u.id)).map(u => u.code)
-
-            console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## filtro_disponibilidad: pedidas=${knownUnits.map(u => u.code).join(',')} ocupadas_removidas=${removedOccupiedCodes.join(',')} libres=${unitsToPrice.map(u => u.code).join(',')}`)
-        }
-
-        // Filtro determinístico por capacidad (cuando se conoce el total de personas): sólo se cotizan y se entregan al modelo las unidades libres
-        // con capacidad conocida y suficiente. Si ninguna cabe, abajo se buscan alternativas. El total ya sigue el criterio de niños y bebés
-        // (instrucción 6b: el modelo lo informa como plazas ocupadas). Con el interruptor apagado o sin total de personas no se filtra.
+        // Filtro determinístico por capacidad (cuando se conoce el total de personas = adultos + niños que ocupan plaza): sólo se cotizan y se
+        // entregan al modelo las unidades libres con capacidad conocida y suficiente. Si ninguna cabe, abajo se buscan alternativas.
+        // Lote 6.4: este filtro ya NO depende del interruptor de alternativas.
         let removedCapacityCodes: string[] = []
-        if (availabilityVerified && unitsToPrice.length > 0 && !ningunaLibreCabe(data.personas, unitsToPrice)) {
-            const guestsCap = personasDelMarcador(data.personas)
-            if (guestsCap !== null && Deno.env.get('ALTERNATIVAS_ENABLED') !== 'false') {
-                const caben = unitsToPrice.filter(u => Number.isInteger(u.capacity_total) && u.capacity_total >= guestsCap)
-                removedCapacityCodes = unitsToPrice.filter(u => !caben.includes(u)).map(u => u.code)
-                if (removedCapacityCodes.length > 0) {
-                    console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## filtro_capacidad: personas=${guestsCap} sin_capacidad=${removedCapacityCodes.join(',')} aptas=${caben.map(u => u.code).join(',')}`)
-                    unitsToPrice = caben
-                }
+        if (unitsToPrice.length > 0 && guests !== null && !ningunaLibreCabe(guests, unitsToPrice)) {
+            const caben = unitsToPrice.filter(u => Number.isInteger(u.capacity_total) && u.capacity_total >= guests)
+            removedCapacityCodes = unitsToPrice.filter(u => !caben.includes(u)).map(u => u.code)
+            if (removedCapacityCodes.length > 0) {
+                console.log(`[whatsapp-bot] ##LISTAR_PRECIOS## filtro_capacidad: personas=${guests} sin_capacidad=${removedCapacityCodes.join(',')} aptas=${caben.map(u => u.code).join(',')}`)
+                unitsToPrice = caben
             }
         }
 
         // Precio real por unidad EN PARALELO — son consultas a BD, no llamadas a Claude
         const settled = await Promise.allSettled(
             unitsToPrice.map(async unit => {
-                const precioMeta = { usedBasePriceFallback: false }
-                const totalPrice = await calculateReservationPrice(supabase, unit.id, check_in, check_out, Number(unit.base_price), precioMeta)
-                const nights = Math.ceil((new Date(check_out).getTime() - new Date(check_in).getTime()) / (24 * 60 * 60 * 1000))
-                return { code: unit.code, totalPrice, nights, avgPrice: Math.round(totalPrice / nights), tarifaLeida: !precioMeta.usedBasePriceFallback }
+                const leido = await leerPrecio(unit, check_in, check_out)
+                const totalPrice = leido.total
+                const nights = countNights(check_in, check_out)
+                return { code: unit.code, totalPrice, nights, avgPrice: Math.round(totalPrice / nights), tarifaLeida: leido.verificado }
             })
         )
 
+        // Lote 6.4: sólo cuentan los totales con TODAS las tarifas leídas y válidas; una unidad sin precio verificado nunca se cotiza con la tarifa base.
         const priced = settled
             .filter((r): r is PromiseFulfilledResult<{ code: string; totalPrice: number; nights: number; avgPrice: number; tarifaLeida: boolean }> => r.status === 'fulfilled')
             .map(r => r.value)
+            .filter(p => p.tarifaLeida)
 
-        // Registro interno: solo con disponibilidad verificada; importes únicamente de tarifas realmente leídas.
-        if (availabilityVerified) {
-            anotarBusqueda({
-                scope: 'general', checkIn: check_in, checkOut: check_out,
-                resultado: unitsToPrice.length === 0
-                    ? { tipo: 'ninguna', motivo: 'occupied' }
-                    : { tipo: 'disponible', unidades: unitsToPrice.map(u => ({ code: u.code, total: priced.find(p => p.code === u.code && p.tarifaLeida)?.totalPrice ?? null })) },
-            })
-        }
+        anotarBusqueda({
+            scope: 'general', checkIn: check_in, checkOut: check_out,
+            resultado: unitsToPrice.length === 0
+                ? { tipo: 'ninguna', motivo: 'occupied' }
+                : { tipo: 'disponible', unidades: unitsToPrice.map(u => ({ code: u.code, total: priced.find(p => p.code === u.code)?.totalPrice ?? null })) },
+        })
 
         // Disponibilidad verificada, pero ninguna unidad libre cabe en el grupo: se buscan alternativas (otras unidades aptas en las mismas
         // fechas o fechas cercanas); nunca se ofrece una unidad que no cabe ni se combinan unidades.
-        if (availabilityVerified && unitsToPrice.length > 0 && ningunaLibreCabe(data.personas, unitsToPrice)) {
-            const altGrupo = await alternativasParaTurno(data.personas, null, check_in, check_out)
-            if (altGrupo) return comunicarAlternativas(altGrupo, { tipo: 'grupo' }, idiomaDelMarcador(data.idioma), check_in, check_out)
+        if (unitsToPrice.length > 0 && ningunaLibreCabe(guests, unitsToPrice)) {
+            const altGrupo = await alternativasParaTurno(guests, null, check_in, check_out)
+            if (altGrupo) return comunicarAlternativas(altGrupo, { tipo: 'grupo' }, idioma, check_in, check_out)
+            return { text: T.grupoSinUnidad(idioma, guests as number, check_in, check_out), usedFallback: false }
         }
 
-        const failedCodes = unitsToPrice
-            .filter((_, i) => settled[i].status === 'rejected')
-            .map(u => u.code)
+        const pricedCodes = new Set(priced.map(p => p.code))
+        const failedCodes = unitsToPrice.filter(u => !pricedCodes.has(u.code)).map(u => u.code)
 
         if (failedCodes.length > 0) {
-            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## fallo calculando precio para: ${failedCodes.join(', ')}`)
+            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## precio no verificado para: ${failedCodes.join(', ')}`)
         }
 
         if (priced.length === 0) {
             if (unitsToPrice.length === 0) {
-                const altNinguna = availabilityVerified ? await alternativasParaTurno(data.personas, null, check_in, check_out) : null
+                const altNinguna = await alternativasParaTurno(guests, null, check_in, check_out)
                 if (altNinguna) {
-                    return comunicarAlternativas(altNinguna, { tipo: 'consultadas' }, idiomaDelMarcador(data.idioma), check_in, check_out)
+                    return comunicarAlternativas(altNinguna, { tipo: 'consultadas' }, idioma, check_in, check_out)
                 }
-                const baseNinguna = 'Lamentablemente no tenemos disponibilidad en esas fechas en las unidades que consultaste. Si quieres, dime otras fechas y te cuento qué tenemos libre 🙂'
-                return { text: availabilityVerified && faltaPersonas(data.personas) ? `${baseNinguna}
+                const baseNinguna = idioma === 'es'
+                    ? 'Lamentablemente no tenemos disponibilidad en esas fechas en las unidades que consultaste. Si quieres, dime otras fechas y te cuento qué tenemos libre 🙂'
+                    : T.sinDisponibilidad(idioma, check_in, check_out)
+                return { text: faltaPersonas(guests) ? `${baseNinguna}
 
-${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseNinguna, usedFallback: false }
+${preguntaPersonas(idioma)}` : baseNinguna, usedFallback: false }
             }
-            return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'precio_no_verificado')
+            return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'precio_no_verificado', T.noVerificable(idioma))
         }
 
-        const priceLines = priced
-            .map(p => `- ${p.code}: $${p.totalPrice.toLocaleString('es-CL')} total ($${p.avgPrice.toLocaleString('es-CL')}/noche, ${p.nights} noches)`)
-            .join('\n')
-
-        const missingNote = failedCodes.length > 0
-            ? `\n\nNo se pudo calcular el precio de: ${failedCodes.join(', ')} — para esas NO des ningún precio, dile al huésped que se las confirmas aparte.`
-            : ''
-
-        const removedNote = removedOccupiedCodes.length > 0
-            ? `\n\nEstas unidades NO están disponibles para esas fechas, no las ofrezcas: ${removedOccupiedCodes.join(', ')}.`
-            : ''
-
-        const capacityRemovedNote = removedCapacityCodes.length > 0
-            ? `
-
-Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofrezcas: ${removedCapacityCodes.join(', ')}.`
-            : ''
-
-        const capacityNote = listaVacia
-            ? '\n\nOfrece solo las unidades en cuya capacidad real quepa el grupo (revisa ESTABLECIMIENTOS y las Tiny Houses de 2 personas); si ninguna cabe, dile con calidez que no tenemos disponibilidad para el grupo en esas fechas.'
-            : ''
-
-        const priceNote = `IMPORTANTE — ANULA LA INSTRUCCIÓN 4d PARA ESTE TURNO: ya tienes los precios reales de estas unidades, calculados por el sistema. NO uses el marcador ##LISTAR_PRECIOS## en esta respuesta bajo ninguna circunstancia. Respóndele directamente al turista en texto natural, sin marcadores, con SOLO estas unidades y SOLO estos precios (no inventes precios para ninguna otra):\n\nPrecios reales para ${check_in} → ${check_out}:\n${priceLines}${missingNote}\n\nComunícaselo de forma natural y cálida, invitándolo a elegir una para continuar con la reserva.${removedNote}${capacityRemovedNote}${capacityNote}`
-
-        try {
-            const { text: secondText, stopReason: secondStop } = await callClaudeTurno({
-                model: CLAUDE_MODEL,
-                max_tokens: 1024,
-                // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                // marcador (ver priceNote arriba) — "##" nunca debería aparecer en una
-                // respuesta legítima. stop_sequences corta la generación ahí si el
-                // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                stop_sequences: ['##'],
-                system: `${systemPrompt}\n\n${priceNote}`,
-                messages: sanitizedMessages,
-            }, 'listar_precios')
-
-            exigirRespuestaValida('segunda_llamada', secondText, secondStop)
-
-            return { text: secondText, usedFallback: false }
-        } catch (e) {
-            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
-            console.error(`[whatsapp-bot] ##LISTAR_PRECIOS## segunda llamada falló (${reason})`)
-
-            const motivo = fallbackReasonFromError(e)
-            if (!availabilityVerified) {
-                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', `disponibilidad_no_verificada_${motivo}`)
-            }
-            if (listaVacia) {
-                // La plantilla determinística listaría unidades libres sin revisar la capacidad
-                // del grupo (eso lo hacía el modelo): no se arriesga a ofrecer una que no cabe.
-                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', `lista_vacia_capacidad_no_verificada_${motivo}`)
-            }
-
-            const verified = await Promise.all(
-                unitsToPrice.map(async unit => ({ unit, total: await getVerifiedPrice(unit, check_in, check_out) }))
-            )
-            const libres = verified.filter((v): v is { unit: Unit; total: number } => v.total !== null)
-            if (libres.length === 0) {
-                return await derivarAHumanoDeterministico('LISTAR_PRECIOS', `precio_no_verificado_${motivo}`)
-            }
-
-            const ocupadas = knownUnits.filter(u => removedOccupiedCodes.includes(u.code))
-            console.log(`[whatsapp-bot] respuesta determinística usada (tipo=LISTAR_PRECIOS, motivo=${motivo})`)
-            return {
-                text: buildDeterministicReply({ tipo: 'listado', checkIn: check_in, checkOut: check_out, libres, ocupadas }),
-                usedFallback: true,
-            }
-        } finally {
-            // el plazo lo gestiona callClaudeTurno (presupuesto compartido)
-        }
+        // Lote 6.4C: el listado lo construye el servidor. Cada línea sale de UNA unidad verificada (nombre, capacidad, total y promedio
+        // derivado de ese mismo total): el modelo no puede intercambiar precios entre unidades ni confundir total con promedio. Las unidades
+        // libres cuyo precio no se pudo verificar se nombran SIN importe (y se deriva a una persona del equipo, que es lo que el texto promete).
+        const libresPlantilla = priced.map(p => ({ unit: activeUnits.find(u => u.code === p.code) as Unit, total: p.totalPrice }))
+        const ocupadasPlantilla = knownUnits.filter(u => removedOccupiedCodes.includes(u.code))
+        const sinPrecio = unitsToPrice.filter(u => failedCodes.includes(u.code))
+        const textoLista = plantilla(idioma, { tipo: 'listado', checkIn: check_in, checkOut: check_out, libres: libresPlantilla, ocupadas: ocupadasPlantilla, sinGrupo: guests === null, sinPrecio })
+        if (sinPrecio.length > 0) return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'precio_parcial_no_verificado', textoLista)
+        return { text: textoLista, usedFallback: false }
     }
 
     const listarPreciosResult = parseListarPrecios(assistantText)
@@ -3067,11 +3182,11 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
     // processVerificarDisponibilidadMarker se reutiliza también desde Guard 12b (paso 12b)
     // para reprocesar un marcador ##VERIFICAR_DISPONIBILIDAD## crudo filtrado en la 2da llamada.
     async function processVerificarDisponibilidadMarker(
-        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; idioma?: unknown }
+        data: { unit_code: string; check_in: string; check_out: string; personas?: unknown; adultos?: unknown; ninos?: unknown; idioma?: unknown }
     ): Promise<{ text: string; usedFallback: boolean }> {
         const { unit_code, check_in, check_out } = data
-        const dateRegex = /^\d{4}-\d{2}-\d{2}$/
         const unit = activeUnits.find(u => u.code === unit_code)
+        const idioma = idiomaTurno(data.idioma)
 
         if (!unit) {
             // unit_code inválido generado por el LLM: señal de que algo no cuadra, amerita revisión humana
@@ -3079,23 +3194,27 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
 
             enviarAlertaTecnicaAJose('Fallo: unit_code inválido en VERIFICAR_DISPONIBILIDAD', `unit_code no encontrado: ${unit_code}`, phone, conversation.id)
 
-            return await derivarAHumanoDeterministico('VERIFICAR_DISPONIBILIDAD', 'unit_code_invalido')
+            return await derivarAHumanoDeterministico('VERIFICAR_DISPONIBILIDAD', 'unit_code_invalido', T.derivacion(idioma))
         }
 
-        if (!dateRegex.test(check_in) || !dateRegex.test(check_out) || check_in >= check_out || check_in < getTodayInChile()) {
-            console.error(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## fechas inválidas: check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)}`)
-            console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=VERIFICAR_DISPONIBILIDAD, check_in=${fechaSegura(check_in)}, check_out=${fechaSegura(check_out)})`)
-            return { text: PEDIR_FECHAS_TEXT, usedFallback: true }
-        }
+        const errFechas = validarFechasTurno(check_in, check_out)
+        if (errFechas) return fechasInvalidasTexto('VERIFICAR_DISPONIBILIDAD', errFechas, check_in, check_out, idioma)
 
-        const grandeVerif = await derivarGrupoGrande(data.personas, idiomaDelMarcador(data.idioma), check_in, check_out)
+        const personas = totalPersonas(data)
+        if (personas.estado === 'inconsistente') return { text: T.aclararPersonas(idioma), usedFallback: false }
+        const guests = personas.total
+
+        const grandeVerif = await derivarGrupoGrande(guests, idioma, check_in, check_out)
         if (grandeVerif) return grandeVerif
 
-        const availabilityCheck = await checkUnitAvailability(supabase, unit.id, check_in, check_out)
+        const capVerif = await compuertaCapacidad(unit, guests, idioma, check_in, check_out)
+        if (capVerif) return capVerif
+
+        const availabilityCheck = await leerDisponibilidadUnidad(unit.id, check_in, check_out)
 
         if (availabilityCheck.error) {
             anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
-            return await derivarAHumanoDeterministico('VERIFICAR_DISPONIBILIDAD', 'error_bd_disponibilidad')
+            return await derivarAHumanoDeterministico('VERIFICAR_DISPONIBILIDAD', 'error_bd_disponibilidad', T.noVerificable(idioma))
         }
         anotarBusqueda({
             scope: 'unit', checkIn: check_in, checkOut: check_out,
@@ -3107,78 +3226,33 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
         console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## resultado: unit_code=${unidadLog(unit_code)} check_in=${fechaSegura(check_in)} check_out=${fechaSegura(check_out)} disponible=${availabilityCheck.disponible}`)
 
         if (!availabilityCheck.disponible) {
-            const altVerif = await alternativasParaTurno(data.personas, unit.id, check_in, check_out)
+            const altVerif = await alternativasParaTurno(guests, unit.id, check_in, check_out)
             if (altVerif) {
-                return comunicarAlternativas(altVerif, { tipo: 'unidad', unidad: unit.name }, idiomaDelMarcador(data.idioma), check_in, check_out)
+                return comunicarAlternativas(altVerif, { tipo: 'unidad', unidad: unit.name }, idioma, check_in, check_out)
             }
         }
 
-        const occupiedResult = await getOccupiedUnitIds(supabase, check_in, check_out)
-        let libresSuffix = ''
-        let freeUnitsVerified: Unit[] | null = null
-        if (occupiedResult.error) {
-            // Fail-open: no se pudo verificar unidades libres, no se agrega sufijo
-        } else {
-            const occupied = occupiedResult.occupied
-            const freeUnits = activeUnits.filter(u => !occupied.has(u.id))
-            freeUnitsVerified = freeUnits
-            const libresList = freeUnits.map(u => `${u.name} [${u.code}] (máx ${u.capacity_total} personas)`).join('; ')
-
-            libresSuffix = libresList
-                ? `\n\nUNIDADES LIBRES VERIFICADAS EN LA BASE DE DATOS para ${check_in} → ${check_out} (única fuente válida para ofrecer alternativas o mencionar otras opciones; no uses el bloque DISPONIBILIDAD ACTUAL para eso, y ofrece solo las que caben en el grupo): ${libresList}. Toda unidad que no esté en esta lista está OCUPADA para esas fechas: no la presentes como disponible.`
-                : `\n\nNo hay ninguna unidad libre para esas fechas: infórmalo con calidez y sugiere otras fechas.`
-
-            console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## libres_verificadas: ${freeUnits.map(u => u.code).join(',')}`)
-        }
-
-        // Sin tercera llamada: esta segunda respuesta debe quedar en texto natural,
-        // así que se prohíbe explícitamente CUALQUIER marcador (no solo el propio),
-        // mismo principio de seguridad que ya usan ##COTIZAR## y ##LISTAR_PRECIOS##.
-        const availNote = (availabilityCheck.disponible
-            ? `IMPORTANTE — ANULA LA INSTRUCCIÓN 5 PARA ESTE TURNO: ya verificaste de forma determinista (consulta real a la base de datos, no una lectura del bloque de contexto) que ${unit_code} SÍ está disponible para el rango ${check_in} → ${check_out}. Confírmaselo al turista con naturalidad. NO uses ningún marcador (##COTIZAR##, ##LISTAR_PRECIOS##, ##RESERVA_LISTA##, ##VERIFICAR_DISPONIBILIDAD##, etc.) en esta respuesta bajo ninguna circunstancia, aunque otra instrucción diga lo contrario — responde solo en texto natural, y si te faltan datos para cotizar o completar la reserva, pídeselos en este mismo mensaje. Si corresponde según la instrucción 5d, agrega el marcador <!--FECHA_MENCIONADA:YYYY-MM-DD--> al final.`
-            : `IMPORTANTE — ANULA LA INSTRUCCIÓN 5 PARA ESTE TURNO: ya verificaste de forma determinista (consulta real a la base de datos, no una lectura del bloque de contexto) que ${unit_code} NO está disponible para el rango ${check_in} → ${check_out}: hay un conflicto real en el sistema. NO confirmes disponibilidad para esa unidad y esas fechas bajo ninguna circunstancia, aunque el bloque DISPONIBILIDAD ACTUAL te haya parecido ambiguo. Informa al turista con calidez que esas fechas específicas ya están ocupadas para esa unidad, y ofrécele alternativas (otra unidad disponible para esas fechas, u otras fechas para la misma unidad) usando el bloque DISPONIBILIDAD ACTUAL que ya tienes en tu contexto. NO uses ningún marcador en esta respuesta bajo ninguna circunstancia — responde solo en texto natural. Si corresponde según la instrucción 5d, agrega el marcador <!--FECHA_MENCIONADA:YYYY-MM-DD--> al final.`
-        ) + libresSuffix + (!availabilityCheck.disponible && faltaPersonas(data.personas) ? `
-
-${NOTA_PEDIR_PERSONAS}` : '')
-
-        try {
-            const { text: secondText, stopReason: secondStop } = await callClaudeTurno({
-                model: CLAUDE_MODEL,
-                max_tokens: 1024,
-                // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
-                // marcador (ver availNote arriba) — "##" nunca debería aparecer en una
-                // respuesta legítima. stop_sequences corta la generación ahí si el
-                // modelo igual intenta escribir uno, en vez de dejarlo pasar completo
-                // y depender solo de Guard 12b (paso 12b) para filtrarlo después.
-                stop_sequences: ['##'],
-                system: `${systemPrompt}\n\n${availNote}`,
-                messages: sanitizedMessages,
-            }, 'verificar_disponibilidad')
-
-            exigirRespuestaValida('segunda_llamada', secondText, secondStop)
-
-            console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## segunda_respuesta: chars=${secondText.length} conversation_id=${conversation.id}`)
-            return { text: secondText, usedFallback: false }
-        } catch (e) {
-            const reason = (e as Error).name === 'AbortError' ? `timeout_${CLAUDE_RETRY_TIMEOUT_MS / 1000}s` : motivoSeguro(e)
-            console.error(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## segunda llamada falló (${reason})`)
-
-            const motivo = fallbackReasonFromError(e)
-            let text: string
-            if (availabilityCheck.disponible) {
-                const total = await getVerifiedPrice(unit, check_in, check_out)
-                text = total !== null
-                    ? buildDeterministicReply({ tipo: 'cotizacion', unit, checkIn: check_in, checkOut: check_out, total })
-                    : buildDeterministicReply({ tipo: 'disponible_sin_precio', unit, checkIn: check_in, checkOut: check_out })
-            } else {
-                text = buildDeterministicReply({ tipo: 'no_disponible', unit, checkIn: check_in, checkOut: check_out, libres: freeUnitsVerified })
+        // Lote 6.4C: el resultado de la verificación lo construye SIEMPRE el servidor (sin segunda llamada al modelo).
+        if (!availabilityCheck.disponible) {
+            // Otras unidades libres verificadas (y, si se conoce el grupo, con capacidad suficiente), sólo como información adicional.
+            const occupiedResult = await leerOcupadas(check_in, check_out)
+            let freeUnitsVerified: Unit[] | null = null
+            if (!occupiedResult.error) {
+                const occupied = occupiedResult.occupied
+                const encajan = (u: Unit) => guests === null || (Number.isInteger(u.capacity_total) && u.capacity_total >= guests)
+                freeUnitsVerified = activeUnits.filter(u => !occupied.has(u.id) && encajan(u))
+                console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## libres_verificadas: ${freeUnitsVerified.map(u => u.code).join(',')}`)
             }
+            const base = plantilla(idioma, { tipo: 'no_disponible', unit, checkIn: check_in, checkOut: check_out, libres: freeUnitsVerified })
+            // Con las alternativas activas y sin total de personas, se pregunta cuántos son (para poder buscar opciones que quepan).
+            return { text: faltaPersonas(guests) ? `${base}
 
-            console.log(`[whatsapp-bot] respuesta determinística usada (tipo=VERIFICAR_DISPONIBILIDAD, motivo=${motivo})`)
-            return { text, usedFallback: true }
-        } finally {
-            // el plazo lo gestiona callClaudeTurno (presupuesto compartido)
+${preguntaPersonas(idioma)}` : base, usedFallback: false }
         }
+        // Libre: sin total de personas no se afirma que sirva para el grupo (se pregunta cuántos son); con grupo conocido (y capacidad ya
+        // comprobada) se informa la disponibilidad y se ofrece cotizar. No se calcula ni se informa ningún precio en esta respuesta.
+        if (guests === null) return { text: plantilla(idioma, { tipo: 'libre_sin_grupo', unit, checkIn: check_in, checkOut: check_out }), usedFallback: false }
+        return { text: plantilla(idioma, { tipo: 'libre_con_grupo', unit, checkIn: check_in, checkOut: check_out, personas: guests }), usedFallback: false }
     }
 
     const verificarDispoResult = parseVerificarDisponibilidad(assistantText)
@@ -3201,7 +3275,13 @@ ${NOTA_PEDIR_PERSONAS}` : '')
         return twimlEmpty()
     }
 
-    if (parseResult.success) {
+    // Lote 6.4C: sin un total de personas verificable (falta, desglose parcial o contradictorio) no se procesa la reserva: se pide aclarar el total
+    // en lugar de completar con ceros; no se crea reserva, ni enlace de pago, ni derivación.
+    const grupoReserva = parseResult.success ? totalPersonas(parseResult.data) : null
+    if (parseResult.success && grupoReserva !== null && grupoReserva.estado !== 'ok') {
+        console.warn(`[whatsapp-bot] ##RESERVA_LISTA## sin total de personas verificable (estado=${grupoReserva.estado}): se pide aclarar, no se crea reserva ni enlace de pago conversation_id=${conversation.id}`)
+        assistantText = T.aclararPersonas(idiomaTurno(undefined))
+    } else if (parseResult.success) {
         // JSON parseó correctamente — procesar la reserva
         assistantText = assistantText.replace(/##RESERVA_LISTA##\{[^}]*\}/, '').trim()
 
@@ -3211,12 +3291,30 @@ ${NOTA_PEDIR_PERSONAS}` : '')
             phone,
             conversation.id,
             activeUnits,
-            puedoActuar
+            puedoActuar,
+            { disponibilidad: (u, ci, co) => leerDisponibilidadUnidad(u, ci, co, false), precio: (u, ci, co) => leerPrecio(u, ci, co, false) }
         )
 
         if (!paymentResult.success && paymentResult.reason === 'turno_obsoleto') {
             console.warn(`[whatsapp-bot] ##RESERVA_LISTA## interrumpida: el turno dejó de ser vigente durante el procesamiento conversation_id=${conversation.id}`)
             return twimlEmpty()
+        }
+
+        // Lote 6.4: el texto que redactó el modelo junto al marcador sólo se conserva si no contradice lo que el servidor verificó
+        // (en éxito: unidad libre, fechas y monto reales; en fallo: nada está verificado, así que no puede afirmar disponibilidad ni precios).
+        {
+            const ur = activeUnits.find(u => u.code === parseResult.data.unidad_codigo)
+            const consultaReserva: ConsultaVerificada[] = paymentResult.success && ur
+                ? [{ checkIn: parseResult.data.check_in, checkOut: parseResult.data.check_out, libres: new Set([ur.code]), noLibres: new Set() }]
+                : []
+            const aud = auditarTextoComercial(textoParaHuesped(assistantText), {
+                unidades: activeUnits, consultas: consultaReserva,
+                importesVerificados: paymentResult.success && paymentResult.monto ? [paymentResult.monto] : [],
+            })
+            if (!aud.ok) {
+                console.warn(`[whatsapp-bot] texto_comercial_rechazado origen=reserva_lista motivos=${aud.motivos.join('+')} conversation_id=${conversation.id}`)
+                assistantText = ''
+            }
         }
 
         if (paymentResult.success) {

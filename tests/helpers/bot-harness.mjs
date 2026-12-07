@@ -32,13 +32,20 @@ export function makeUnits() {
     ]
 }
 
+// Lote 6.4C: las filas reales siempre tienen `id` (clave de la paginación estable); los fixtures de prueba lo reciben al insertarlos.
+let idFixture = 0
+class FilasConId extends Array {
+    static get [Symbol.species]() { return Array }
+    push(...items) { for (const i of items) if (i && typeof i === 'object' && i.id === undefined) i.id = `fx-${String(++idFixture).padStart(7, '0')}`; return super.push(...items) }
+}
+
 class FakeDb {
     constructor() {
         this.conversations = [{ id: 'conv1', phone: '+56911111111', status: 'bot', processing_lock_until: null }]
         this.messages = []
         this.units = makeUnits()
-        this.reservations = []
-        this.rates = []
+        this.reservations = new FilasConId()
+        this.rates = new FilasConId()
         this.seq = 0
         this.hooks = {}
         this.statusReads = 0
@@ -82,10 +89,13 @@ class FakeDb {
         let out = hit.map(r => ({ ...r }))
         if (q.order) out.sort((a, b) => (a[q.order[0]] < b[q.order[0]] ? -1 : 1) * (q.order[1] ? 1 : -1))
         if (q.limit) out = out.slice(0, q.limit)
+        if (q.range) out = out.slice(q.range[0], q.range[1] + 1)
         if (q.single) return { data: out[0] ?? null, error: null }
         // Lote 5: conteo exacto (Prefer: count=exact) y límite de filas del servidor simulable (db.maxRows) para probar lecturas recortadas.
-        const total = out.length
-        if (this.maxRows != null && q.countExact && out.length > this.maxRows) out = out.slice(0, this.maxRows)
+        // Lote 6.4C: el total exacto es el de TODAS las filas que cumplen el filtro; la respuesta se recorta como PostgREST (max_rows).
+        const total = q.range ? hit.length : out.length
+        // (Lote 6.4C) db.maxRowsTables: tablas cuyas lecturas se recortan SIEMPRE (como PostgREST), aunque la consulta no pida conteo exacto.
+        if (this.maxRows != null && (q.countExact || this.maxRowsTables?.includes(q.table)) && out.length > this.maxRows) out = out.slice(0, this.maxRows)
         return q.countExact ? { data: out, error: null, count: total } : { data: out, error: null }
     }
     client() {
@@ -93,7 +103,18 @@ class FakeDb {
         return {
             from(table) {
                 const q = { table, action: 'select', filters: [], payload: null }
-                const run = () => Promise.resolve(db.exec(q))
+                // Lote 6.4C: abortSignal: si la señal se aborta antes de que responda la consulta, devuelve un error de aborto (como supabase-js).
+                const run = () => {
+                    const r = Promise.resolve().then(() => db.exec(q))
+                    if (!q.signal) return r
+                    db.aborts = db.aborts ?? []
+                    return new Promise(resolve => {
+                        const abort = () => { q.abortada = true; resolve({ data: null, error: { message: 'AbortError: The operation was aborted', name: 'AbortError' } }) }
+                        if (q.signal.aborted) return abort()
+                        q.signal.addEventListener('abort', abort, { once: true })
+                        r.then(resolve, resolve)
+                    })
+                }
                 const b = {
                     select(cols, opts) { q.cols = cols; q.countExact = opts?.count === 'exact'; if (q.action === 'update') q.returning = true; return b },
                     delete() { q.action = 'delete'; return b },
@@ -101,6 +122,8 @@ class FakeDb {
                     update(p) { q.action = 'update'; q.payload = p; return b },
                     order(c, o) { q.order = [c, o?.ascending !== false]; return b },
                     limit(n) { q.limit = n; return b },
+                    range(from, to) { q.range = [from, to]; return b },
+                    abortSignal(sig) { q.signal = sig; return b },
                     maybeSingle() { q.single = true; return run() },
                     single() { q.single = true; return run() },
                     then(res, rej) { return run().then(res, rej) },

@@ -105,26 +105,27 @@ test('control: un grupo que SÍ cabe en alguna unidad (6) no se deriva y sigue e
     bot.restore()
 })
 
-test('interruptor ALTERNATIVAS_ENABLED=false: no deriva ni filtra por capacidad (comportamiento previo)', async () => {
+test('interruptor ALTERNATIVAS_ENABLED=false: no deriva ni busca alternativas, pero la capacidad SÍ se verifica (Lote 6.4)', async () => {
     const bot = await loadBot({ ALTERNATIVAS_ENABLED: 'false' })
-    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 11, idioma: 'es' })), claudeOk('Respuesta del modelo.'))
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 11, idioma: 'es' })))
     await bot.send('11 personas')
     assert.equal(bot.conv().status, 'bot')
     assert.equal(bot.karinaNotices().length, 0)
-    assert.equal(bot.claude.calls.length, 2)
-    assert.doesNotMatch(bot.claude.calls[1].body.system, /NO admiten al grupo/)
+    // Lote 6.4: ningún alojamiento libre cabe → mensaje determinístico, sin segunda llamada ni cotización de unidades que no caben.
+    assert.equal(bot.claude.calls.length, 1)
+    assert.match(bot.guestMessages()[0], /11 personas no tenemos una unidad libre con capacidad suficiente/)
     bot.restore()
 })
 
 test('LISTAR con 6 personas: Cabaña 1 (6) libre y Cabaña 2 (4)/Tiny (2) libres → sólo se cotiza la que admite al grupo', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2', 'TINY1'], personas: 6, idioma: 'es' })), claudeOk('Cabaña 1 por $100.000.'))
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2', 'TINY1'], personas: 6, idioma: 'es' })))
     await bot.send('somos 6')
-    const sistema = bot.claude.calls[1].body.system
-    assert.match(sistema, /- CAB1: \$100\.000 total/)
-    assert.doesNotMatch(sistema, /- CAB2: /)
-    assert.doesNotMatch(sistema, /- TINY1: /)
-    assert.match(sistema, /NO admiten al grupo, no las cotices ni las ofrezcas: CAB2, TINY1/)
+    // Lote 6.4C: sin segunda llamada; el servidor lista sólo la unidad que admite al grupo y no menciona las que no caben
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\): \$100\.000 en total \(promedio \$50\.000 por noche\)/)
+    assert.doesNotMatch(msg, /Cabaña 2|Tiny House/)
     bot.restore()
 })
 
@@ -132,8 +133,12 @@ test('LISTAR sin «personas»: no se filtra por capacidad (se mantienen las regl
     const bot = await loadBot()
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'], idioma: 'es' })), claudeOk('ok'))
     await bot.send('hola')
-    const sistema = bot.claude.calls[1].body.system
-    assert.match(sistema, /- CAB1: /); assert.match(sistema, /- CAB2: /)
+    // Lote 6.4B: sin «personas» no hay filtro de capacidad ni segunda llamada: lista verificada por el servidor (con la capacidad de cada unidad) + pregunta
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\): \$100\.000 CLP en total/); assert.match(msg, /- Cabaña 2 \(hasta 4 personas\)/)
+    assert.match(msg, /cuántas personas son en total/)
+    assert.doesNotMatch(msg, /¿Cuál te acomoda/)
     bot.restore()
 })
 

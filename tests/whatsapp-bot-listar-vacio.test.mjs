@@ -25,34 +25,47 @@ test('lista vacía y TODAS las unidades ocupadas: texto fijo, sin segunda llamad
     bot.restore()
 })
 
-test('lista vacía con unidades libres: ignora al modelo, cotiza las libres y agrega la nota de capacidad', async () => {
+test('lista vacía con unidades libres: ignora al modelo, cotiza las libres; sin total de personas el servidor arma la lista y pregunta cuántos son', async () => {
     const bot = await loadBot()
     occupy(bot, 'u1') // CAB1 ocupada; CAB2 y TINY1 libres
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })), claudeOk('Tenemos la Cabaña 2 libre.'))
     await bot.send('Somos 4 personas')
-    assert.equal(bot.claude.calls.length, 2)
-    const sys = bot.claude.calls[1].body.system
-    assert.match(sys, /- CAB2: \$/)
-    assert.match(sys, /- TINY1: \$/)
-    assert.doesNotMatch(sys, /- CAB1: \$/)
-    assert.match(sys, /Ofrece solo las unidades en cuya capacidad real quepa el grupo \(revisa ESTABLECIMIENTOS y las Tiny Houses de 2 personas\); si ninguna cabe, dile con calidez que no tenemos disponibilidad para el grupo en esas fechas\./)
-    assert.deepEqual(bot.claude.calls[1].body.stop_sequences, ['##'])
-    assert.deepEqual(bot.guestMessages(), ['Tenemos la Cabaña 2 libre.'])
+    // Lote 6.4B: el marcador no trae el total confiable → no se afirma que alguna unidad sirva: lista determinística (libres + capacidad + valor) y pregunta.
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 2 \(hasta 4 personas\): \$/)
+    assert.match(msg, /- Tiny House 1 \(hasta 2 personas\): \$/)
+    assert.doesNotMatch(msg, /Cabaña 1/)
+    assert.match(msg, /cuántas personas son en total/)
     assert.equal(bot.conv().status, 'bot')
     assert.equal(bot.joseAlerts().length, 0)
+    bot.restore()
+})
+
+test('lista vacía con unidades libres y total de personas: filtra por capacidad, el modelo sólo comunica las que caben', async () => {
+    const bot = await loadBot()
+    occupy(bot, 'u1')
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 4 })))
+    await bot.send('Somos 4 personas')
+    // Lote 6.4C: sin segunda llamada; el servidor lista sólo la unidad libre que cabe (Cabaña 2); Cabaña 1 está ocupada y la Tiny House no cabe
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 2 \(hasta 4 personas\): \$/)
+    assert.doesNotMatch(msg, /Tiny House 1|- Cabaña 1/)
     bot.restore()
 })
 
 test('lista NO vacía: sin nota de capacidad y comportamiento previo (filtra ocupadas)', async () => {
     const bot = await loadBot()
     occupy(bot, 'u1')
-    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'] })), claudeOk('Solo la 2.'))
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'], personas: 2 })))
     await bot.send('hola')
-    const sys = bot.claude.calls[1].body.system
-    assert.doesNotMatch(sys, /Ofrece solo las unidades en cuya capacidad real/)
-    assert.match(sys, /no las ofrezcas: CAB1/)
-    assert.match(sys, /- CAB2: \$/)
-    assert.doesNotMatch(sys, /- TINY1: \$/)
+    // Lote 6.4C: sin segunda llamada; la lista del servidor sólo trae la Cabaña 2 y avisa que la Cabaña 1 no está disponible
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 2 \(hasta 4 personas\): \$/)
+    assert.match(msg, /La Cabaña 1 no está disponible/)
+    assert.doesNotMatch(msg, /Tiny House 1|- Cabaña 1/)
     bot.restore()
 })
 
@@ -94,14 +107,19 @@ test('formas inválidas se siguen rechazando (marcador crudo → Guard 12b deriv
 
 test('Guard 12b: marcador LISTAR_PRECIOS vacío filtrado en una segunda llamada se reprocesa con la misma lógica', async () => {
     const bot = await loadBot()
-    ;['u1', 'u2', 'u3'].forEach(u => occupy(bot, u))
-    // Primera llamada: VERIFICAR_DISPONIBILIDAD; su segunda llamada "filtra" un LISTAR_PRECIOS vacío crudo.
+    ;['u2', 'u3'].forEach(u => occupy(bot, u)) // sólo CAB1 queda libre
+    // Lote 6.4C: la «segunda llamada» de VERIFICAR ya no existe, así que la fuga del marcador se reproduce en otra llamada correctiva real: la
+    // primera respuesta promete verificar sin marcador y la llamada correctiva devuelve un LISTAR_PRECIOS vacío crudo, que se reprocesa con la
+    // misma lógica del servidor (unidades libres reales + precios reales) y su redacción verificada.
     bot.claude.queue.push(
-        claudeOk(`##VERIFICAR_DISPONIBILIDAD##${JSON.stringify({ unit_code: 'CAB1', check_in: IN, check_out: OUT })}`),
-        claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })),
+        claudeOk('Déjame verificar eso un momento'),
+        claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [], personas: 2 })),
     )
     await bot.send('hola')
-    assert.deepEqual(bot.guestMessages(), [SIN_DISPO_PREGUNTA]) // Lote 5: sin "personas" se pide el dato con naturalidad
+    assert.equal(bot.claude.calls.length, 2)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\): \$/)
+    assert.doesNotMatch(msg, /Cabaña 2|Tiny House/)
     assert.equal(bot.conv().status, 'bot')
     assert.equal(bot.joseAlerts().length, 0)
     bot.restore()

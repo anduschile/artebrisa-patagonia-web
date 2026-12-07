@@ -53,27 +53,26 @@ test('llamada 2 (guardián de promesa sin marcador): cuerpo idéntico, sin stop_
     bot.restore()
 })
 
-test('llamada 3 (COTIZAR, segunda llamada): stop_sequences y signal conservados', async () => {
-    const bot = await scenario(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT }), [claudeOk('Son $150.000 en total.')])
-    const c = bot.claude.calls[1]
-    assert.deepEqual(c.body, expectedFor(c, { stop: true }))
-    assert.ok(c.signal)
+// Lote 6.4C: COTIZAR, LISTAR_PRECIOS y VERIFICAR_DISPONIBILIDAD ya NO hacen segunda llamada al modelo: el servidor redacta el resultado verificado.
+// Estas pruebas (antes: cuerpo, stop_sequences y signal de esas segundas llamadas) pasan a comprobar que esa llamada no existe.
+test('llamada 3 (COTIZAR): sin segunda llamada; el resultado lo redacta el servidor', async () => {
+    const bot = await scenario(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 }), [claudeOk('Son $150.000 en total.')])
+    assert.equal(bot.claude.calls.length, 1)
+    assert.match(bot.guestMessages()[0], /Cabaña 1.*está disponible.*\$150\.000/s)
     bot.restore()
 })
 
-test('llamada 4 (LISTAR_PRECIOS, segunda llamada)', async () => {
-    const bot = await scenario(marker('LISTAR_PRECIOS', { check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'] }), [claudeOk('Tenemos dos opciones.')])
-    const c = bot.claude.calls[1]
-    assert.deepEqual(c.body, expectedFor(c, { stop: true }))
-    assert.ok(c.signal)
+test('llamada 4 (LISTAR_PRECIOS): sin segunda llamada', async () => {
+    const bot = await scenario(marker('LISTAR_PRECIOS', { check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'], personas: 2 }), [claudeOk('Tenemos dos opciones.')])
+    assert.equal(bot.claude.calls.length, 1)
+    assert.match(bot.guestMessages()[0], /- Cabaña 1 .*\n- Cabaña 2 /)
     bot.restore()
 })
 
-test('llamada 5 (VERIFICAR_DISPONIBILIDAD, segunda llamada)', async () => {
-    const bot = await scenario(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT }), [claudeOk('Sí, está disponible.')])
-    const c = bot.claude.calls[1]
-    assert.deepEqual(c.body, expectedFor(c, { stop: true }))
-    assert.ok(c.signal)
+test('llamada 5 (VERIFICAR_DISPONIBILIDAD): sin segunda llamada', async () => {
+    const bot = await scenario(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 }), [claudeOk('Sí, está disponible.')])
+    assert.equal(bot.claude.calls.length, 1)
+    assert.match(bot.guestMessages()[0], /Cabaña 1.*está disponible/s)
     bot.restore()
 })
 

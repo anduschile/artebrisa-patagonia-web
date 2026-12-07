@@ -103,9 +103,13 @@ test('sin "personas" (o inválido) y hace falta: el modelo lo pide con naturalid
         ocupar(b, 'u2')
         b.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', check_in: IN, check_out: OUT, ...(personas === undefined ? {} : { personas }) })), claudeOk('Esa cabaña está ocupada esas fechas. ¿Cuántas personas son?'))
         await b.send('Quiero la cabaña 2')
-        const sys = b.claude.calls[1].body.system
-        assert.ok(!sys.includes('ALTERNATIVAS VERIFICADAS: el sistema'), `personas=${JSON.stringify(personas)}`)
-        assert.ok(sys.includes(NOTA_PEDIR_PERSONAS), `personas=${JSON.stringify(personas)}`)
+        // Lote 6.4B: el resultado negativo lo redacta el servidor (una sola llamada). Sin cantidad se pregunta el total; con una cantidad inválida
+        // (0, negativa, fraccionaria, texto, fuera de rango) se pide únicamente aclararla. No se inventan alternativas ni se deriva.
+        assert.equal(b.claude.calls.length, 1, `personas=${JSON.stringify(personas)}`)
+        const msg = b.guestMessages()[0]
+        assert.ok(!msg.includes('Son opciones sujetas a confirmación'), `personas=${JSON.stringify(personas)}`)
+        if (personas === undefined || personas === null) assert.match(msg, /no está disponible[^]*cuántas personas son/, `personas=${JSON.stringify(personas)}`)
+        else assert.match(msg, /confirmas cuántas personas viajan en total/, `personas=${JSON.stringify(personas)}`)
         assert.equal(b.conv().status, 'bot')
         assert.equal(b.joseAlerts().length, 0)
         b.restore()
@@ -195,8 +199,8 @@ test('interruptor ALTERNATIVAS_ENABLED=false: vuelve exactamente al comportamien
     ocupar(bot, 'u2')
     bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', check_in: IN, check_out: OUT, personas: 4 })), claudeOk('No disponible.'))
     await bot.send('cabaña 2 para 4')
-    assert.equal(bot.claude.calls.length, 2)
-    assert.equal(bot.guestMessages()[0], 'No disponible.')
+    assert.equal(bot.claude.calls.length, 1) // Lote 6.4B: el resultado negativo lo redacta el servidor
+    assert.match(bot.guestMessages()[0], /^Lamentablemente Cabaña 2 no está disponible|La Cabaña 2 no está disponible/)
     assert.ok(!bot.logs.some(l => /alternativas:/.test(l)))
     bot.restore()
     // VERIFICAR sin personas: tampoco se pide el dato
@@ -204,7 +208,8 @@ test('interruptor ALTERNATIVAS_ENABLED=false: vuelve exactamente al comportamien
     ocupar(bot, 'u2')
     bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', check_in: IN, check_out: OUT })), claudeOk('No disponible.'))
     await bot.send('x')
-    assert.ok(!bot.claude.calls[1].body.system.includes(NOTA_PEDIR_PERSONAS))
+    assert.equal(bot.claude.calls.length, 1)
+    assert.doesNotMatch(bot.guestMessages()[0], /cuántas personas/)
     bot.restore()
     // COTIZAR: una sola llamada, texto previo sin pregunta
     bot = await loadBot({ ALTERNATIVAS_ENABLED: 'false' })
