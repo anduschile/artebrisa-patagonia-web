@@ -95,7 +95,7 @@ test('segunda llamada demasiado lenta (no queda presupuesto): respuesta determin
     const bot = await loadBot()
     const reloj = relojSimulado()
     try {
-        bot.claude.queue.push(async () => { reloj.offset += 30000; return claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })) })
+        bot.claude.queue.push(async () => { reloj.offset += 30000; return claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })) })
         await bot.send('¿Cuánto cuesta la cabaña 1?')
     } finally { reloj.restore() }
     assert.equal(bot.claude.calls.length, 1, 'restan 3 s (< 6 s): la segunda llamada no se hace')
@@ -109,7 +109,7 @@ test('segunda llamada demasiado lenta (no queda presupuesto): respuesta determin
 
 test('segunda llamada con timeout: respuesta determinística y nada duplicado', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })), abort())
+    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), abort())
     await bot.send('¿Cuánto cuesta la cabaña 1?')
     assert.equal(bot.claude.calls.length, 2)
     assert.equal(bot.guestMessages().length, 1)
@@ -125,7 +125,7 @@ test('cadena de llamadas lentas: el total nunca excede el presupuesto y el turno
         const lenta = (r) => async () => { reloj.offset += 12000; return r }
         bot.claude.queue.push(
             lenta(claudeOk(GRIEGO)),                                                                             // 12 s, inválida
-            lenta(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT }))),             // recuperación 12 s (24 s)
+            lenta(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 }))),             // recuperación 12 s (24 s)
             lenta(claudeOk('Son $150.000 en total 😊')),                                                         // segunda llamada (36 s)
             lenta(claudeOk('no debería llamarse')),
         )
@@ -205,7 +205,7 @@ test('turno obsoleto con ##DERIVAR##: no se marca humano ni se notifica (lo har�
 
 test('turno que pierde el lock durante la 2.ª llamada: se descarta', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })), async () => { otroTurno(bot); return claudeOk('Son $150.000 en total 😊') })
+    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), async () => { otroTurno(bot); return claudeOk('Son $150.000 en total 😊') })
     await bot.send('¿Cuánto cuesta?')
     assert.deepEqual(bot.guestMessages(), [])
     assert.equal(bot.conv().processing_lock_until, 'lock-otro-turno')
@@ -230,7 +230,7 @@ test('lock vencido por tiempo SIN que nadie lo tomara: ya NO autoriza acciones (
 
 test('operador toma la conversación durante la 2.ª llamada: se descarta la respuesta', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })), async () => { bot.conv().status = 'human'; return claudeOk('Son $150.000 en total 😊') })
+    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), async () => { bot.conv().status = 'human'; return claudeOk('Son $150.000 en total 😊') })
     await bot.send('¿Cuánto cuesta?')
     assert.deepEqual(bot.guestMessages(), [])
     assert.equal(assistantMessages(bot).length, 0)

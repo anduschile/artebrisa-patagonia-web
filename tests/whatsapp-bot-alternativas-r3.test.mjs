@@ -133,8 +133,12 @@ test('LISTAR sin «personas»: no se filtra por capacidad (se mantienen las regl
     const bot = await loadBot()
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'], idioma: 'es' })), claudeOk('ok'))
     await bot.send('hola')
-    const sistema = bot.claude.calls[1].body.system
-    assert.match(sistema, /- CAB1: /); assert.match(sistema, /- CAB2: /)
+    // Lote 6.4B: sin «personas» no hay filtro de capacidad ni segunda llamada: lista verificada por el servidor (con la capacidad de cada unidad) + pregunta
+    assert.equal(bot.claude.calls.length, 1)
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /- Cabaña 1 \(hasta 6 personas\): \$100\.000 CLP en total/); assert.match(msg, /- Cabaña 2 \(hasta 4 personas\)/)
+    assert.match(msg, /cuántas personas son en total/)
+    assert.doesNotMatch(msg, /¿Cuál te acomoda/)
     bot.restore()
 })
 

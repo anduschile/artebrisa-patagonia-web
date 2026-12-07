@@ -7,9 +7,11 @@ import { auditarTextoComercial, totalPersonas, validarEstadia, fechasMencionadas
 
 const IN = ymdFromToday(30), OUT = ymdFromToday(32) // 2 noches
 const marker = (name, obj) => `##${name}##${JSON.stringify(obj)}`
-const verificar = o => marker('VERIFICAR_DISPONIBILIDAD', { check_in: IN, check_out: OUT, ...o })
-const cotizar = o => marker('COTIZAR', { check_in: IN, check_out: OUT, ...o })
-const listar = o => marker('LISTAR_PRECIOS', { check_in: IN, check_out: OUT, ...o })
+// Por defecto el huésped declara 2 personas; con desglose (adultos/niños) o con `personas: undefined` el marcador no trae el total.
+const conGrupo = o => ('adultos' in o || 'ninos' in o || 'personas' in o) ? o : { personas: 2, ...o }
+const verificar = o => marker('VERIFICAR_DISPONIBILIDAD', { check_in: IN, check_out: OUT, ...conGrupo(o) })
+const cotizar = o => marker('COTIZAR', { check_in: IN, check_out: OUT, ...conGrupo(o) })
+const listar = o => marker('LISTAR_PRECIOS', { check_in: IN, check_out: OUT, ...conGrupo(o) })
 const dia = ymd => new Date(`${ymd}T12:00:00Z`).toLocaleDateString('es-CL', { day: 'numeric', month: 'long', timeZone: 'UTC' })
 const reserva = (bot, unitId, ci, co, status = 'confirmed') => bot.db.reservations.push({ unit_id: unitId, check_in: ci, check_out: co, status, created_at: new Date().toISOString(), notes: null })
 const errorBase = { data: null, error: { message: 'error simulado', code: 'XX000' } }
@@ -54,11 +56,13 @@ test('2 solapamiento real (bloqueo que cruza la llegada): no disponible; si el m
         const bot = await loadBot()
         bot.db.units[2].name = 'Tiny House Margarita'
         reserva(bot, 'u3', ymdFromToday(29), ymdFromToday(31), status) // cubre la primera noche
+        // Lote 6.4B: un resultado NEGATIVO lo redacta el servidor (plantilla), el modelo no interviene: una sola llamada, sin segunda redacción.
         bot.claude.queue.push(claudeOk(verificar({ unit_code: 'TINY1' })), claudeOk(`La Tiny House Margarita está disponible del ${dia(IN)} al ${dia(OUT)}.`))
         await bot.send('Quiero Margarita')
         const msg = bot.guestMessages()[0]
         assert.match(msg, /no está disponible/, status)
-        assert.ok(bot.logs.some(l => /texto_comercial_rechazado origen=verificar_disponibilidad motivos=unidad_no_verificada/.test(l)), status)
+        assert.doesNotMatch(msg, /Margarita está disponible/, status)
+        assert.equal(bot.claude.calls.length, 1, status)
         bot.restore()
     }
 })
@@ -86,13 +90,12 @@ test('3 reserva registrada entre dos consultas: la segunda consulta se verifica 
     bot.claude.queue.push(
         claudeOk(`Sí, la Tiny House 1 sigue disponible del ${dia(IN)} al ${dia(OUT)}.`),
         claudeOk(verificar({ unit_code: 'TINY1' })),
-        claudeOk('Lamentablemente la Tiny House 1 ya no está disponible para esas fechas.'),
     )
     await bot.send('¿Sigue libre?')
     const msg = bot.guestMessages()[1]
-    assert.match(msg, /ya no está disponible/)
+    assert.match(msg, /no está disponible/) // plantilla del servidor con el resultado de la nueva lectura
     assert.doesNotMatch(msg, /sigue disponible/)
-    assert.equal(bot.claude.calls.length, 5)
+    assert.equal(bot.claude.calls.length, 4) // marcador + redacción + respuesta sin marcador + corrección (el resultado negativo no se redacta con el modelo)
     assert.ok(bot.claude.calls[3].body.system.includes('SIN haber ejecutado la verificación del servidor'))
     bot.restore()
 })
@@ -362,7 +365,7 @@ test('11b LISTAR con 1 adulto + 2 niños: sólo las unidades con capacidad ≥ 3
     bot.claude.queue.push(claudeOk(verificar({ unit_code: 'CAB2', personas: 2, adultos: 1, ninos: 2 })))
     await bot.send('somos 1 adulto y 2 niños')
     assert.equal(bot.claude.calls.length, 1)
-    assert.equal(bot.guestMessages()[0], T.pedirPersonas('es'))
+    assert.equal(bot.guestMessages()[0], T.aclararPersonas('es')) // cantidades contradictorias: sólo se pide aclarar el total
     assert.equal(bot.conv().status, 'bot')
     bot.restore()
 })
@@ -422,7 +425,7 @@ test('13 fechas inválidas, pasadas, ambiguas o fuera de rango: se piden las fec
 test('13b una fecha relativa bien resuelta por el modelo (mañana, año correcto) se verifica con normalidad; la zona horaria es la de Puerto Natales', async () => {
     const bot = await loadBot()
     const manana = ymdFromToday(1)
-    bot.claude.queue.push(claudeOk(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB2', check_in: manana, check_out: ymdFromToday(3) })), claudeOk('La Cabaña 2 está disponible desde mañana.'))
+    bot.claude.queue.push(claudeOk(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB2', check_in: manana, check_out: ymdFromToday(3), personas: 2 })), claudeOk('La Cabaña 2 está disponible desde mañana.'))
     await bot.send('desde mañana por 2 noches')
     assert.match(bot.guestMessages()[0], /disponible desde mañana/)
     assert.match(bot.claude.calls[0].body.system, new RegExp(`La fecha de hoy es ${ymdFromToday(0)}`))
@@ -519,7 +522,12 @@ test('14c validadores puros: personas (adultos + niños), estadía y fechas menc
     assert.deepEqual(totalPersonas({ adultos: '2', ninos: 0, personas: 2 }), { total: 2, estado: 'ok' })
     assert.equal(totalPersonas({ adultos: 1, ninos: 2, personas: 2 }).estado, 'inconsistente')
     assert.equal(totalPersonas({ adultos: 0, ninos: 0 }).estado, 'inconsistente')
-    assert.equal(totalPersonas({ personas: 'cuatro' }).estado, 'falta')
+    // Cantidades inválidas (texto, negativas, fraccionarias, fuera de rango) o contradictorias: se pide SÓLO la aclaración, nunca se adivina.
+    for (const personas of ['cuatro', -2, 2.5, 0, 100, NaN, '3.5']) assert.deepEqual(totalPersonas({ personas }), { total: null, estado: 'inconsistente' }, String(personas))
+    assert.equal(totalPersonas({ adultos: -1, ninos: 3 }).estado, 'inconsistente')
+    assert.equal(totalPersonas({ adultos: 2, ninos: 1.5 }).estado, 'inconsistente')
+    assert.equal(totalPersonas({ adultos: 0, ninos: 2 }).estado, 'inconsistente') // niños sin adulto
+    assert.equal(totalPersonas({ adultos: 2 }).total, 2) // sin niños declarados: sólo los adultos informados
     assert.equal(totalPersonas({}).estado, 'falta')
     assert.equal(validarEstadia('2026-12-07', '2026-12-09', '2026-12-06', '2028-06-06'), null)
     assert.equal(validarEstadia('2026-12-06', '2026-12-07', '2026-12-06', '2028-06-06'), null) // entrar hoy es válido
@@ -606,7 +614,7 @@ test('18 con ALTERNATIVAS_ENABLED=false: no se buscan alternativas, no se pregun
     const msg = bot.guestMessages()[0]
     assert.match(msg, /Cabaña 2 no está disponible/)
     assert.doesNotMatch(msg, /cuántas personas son/)
-    assert.equal(bot.claude.calls[1].body.system.includes('todavía no sabes cuántas personas son'), false)
+    assert.equal(bot.claude.calls.length, 1) // el resultado negativo lo redacta el servidor
     bot.restore()
 })
 

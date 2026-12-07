@@ -87,12 +87,12 @@ No hay migraciones, variables nuevas ni cambios de datos. Para volver atrás: `g
 ## 6. Desviaciones y decisiones que requieren revisión
 1. **Interruptor `ALTERNATIVAS_ENABLED=false`:** la capacidad del grupo ahora se verifica siempre (antes con el interruptor apagado se cotizaban unidades que no caben). Sigue sin buscar alternativas ni derivar grupos grandes. El interruptor no se reactivó.
 2. **Campos opcionales `adultos` y `ninos` en los marcadores** (desglose para sumar niños); `personas` sigue funcionando.
-3. **Meses completos / rangos amplios (5c):** el bot ya no responde desde el bloque; pide fechas exactas y personas. Cambio comercial a validar con Karina.
+3. **Meses completos / rangos amplios (5c):** el bot ya no responde desde el bloque. *(6.4B: ya no exige fechas exactas; ayuda a definirlas, ver §8.3.)* Cambio comercial a validar con Karina.
 4. **Fail-closed:** una falla transitoria de la base ahora produce un mensaje «no pude verificar» + derivación a Karina, en vez de seguir cotizando.
 5. **Textos nuevos en en/de/pt** (y el «no pude verificar» en es) requieren la misma aprobación de Karina que el respaldo del Lote 6.1.
 6. Se eliminó la plantilla `disponible_sin_precio` en español («¿cuántas personas son para darte el valor exacto?»), que presentaba una falla técnica de tarifas como falta de datos del huésped.
 
-## 7. Riesgos residuales y limitaciones
+## 7. Riesgos residuales y limitaciones (del Lote 6.4; versión vigente en §10)
 - **Detección heurística:** la polaridad («disponible» / «no disponible») se reconoce con palabras de los cuatro idiomas. Frases indirectas («puedes quedarte ahí esas noches», «te la dejo anotada») o importes sin marca de moneda («50 mil», «50k») pueden no detectarse; la garantía dura es la de datos (unidades, importes con moneda, fechas citadas), no la lingüística. Falsos positivos posibles ante frases informativas que mezclen una fecha y «libre/free»; el costo es la plantilla verificada o un reintento.
 - **Niños no declarados:** el servidor suma `adultos + ninos`, pero si el modelo omite a los niños o envía solo `personas`, el servidor no puede deducirlo del texto del huésped. Con total de personas desconocido, la disponibilidad se verifica pero no la capacidad (el bot debe preguntarlo; `##RESERVA_LISTA##` sí valida capacidad).
 - **No es atómico:** entre «disponible» y la reserva puede entrar otra (Booking/Airbnb, otro canal). `##RESERVA_LISTA##` re-verifica, pero la creación sigue siendo lectura-luego-inserción (ver Lote 6.2B). La verificación refleja lo registrado en el sistema al consultar; **no hay sincronización instantánea** con Booking o Airbnb.
@@ -100,3 +100,84 @@ No hay migraciones, variables nuevas ni cambios de datos. Para volver atrás: `g
 - Con un mensaje inicial sin idioma reconocible, el idioma por defecto es español.
 - Los textos determinísticos en es usan el formato histórico de fechas; en en/de/pt el importe lleva «CLP».
 - Quedan fuera de este lote (6.5/6.6): memoria estructurada y resumen de traspaso a humano.
+
+---
+
+# Lote 6.4B — Correcciones de cierre
+
+Rama `fix/lote6-4-confiabilidad-comercial`, sobre `50b523e`. Sólo se atendieron los cuatro hallazgos de la revisión; no se rehízo el Lote 6.4.
+
+## 8. Qué cambió en 6.4B
+
+### 8.1 A — Afirmaciones comerciales indirectas e importes
+
+**Principio reforzado:** el resultado comercial de una estadía concreta se construye con datos verificados y plantillas del servidor; el modelo ya no redacta los resultados *negativos* ni los resultados con *total de personas desconocido*.
+
+| Situación | Antes (6.4) | Ahora (6.4B) |
+|---|---|---|
+| `VERIFICAR` y la unidad está **ocupada** | el modelo redactaba (y se auditaba) | **plantilla del servidor**, sin segunda llamada |
+| `VERIFICAR` libre **sin total de personas** | el modelo redactaba | plantilla `libreSinGrupo`: «disponible» + pregunta de cuántos son, sin segunda llamada |
+| `COTIZAR` sin total de personas | plantilla pedía el nombre para reservar | plantilla con valor verificado + **pregunta de personas** (no pide el nombre), sin segunda llamada |
+| `LISTAR_PRECIOS` sin total de personas | el modelo redactaba | lista determinística (unidades libres, capacidad y valor reales) + pregunta de personas, sin segunda llamada |
+| Resultado positivo con grupo conocido | modelo + auditoría | modelo + auditoría **más estricta** (abajo); ante cualquier hallazgo, plantilla |
+
+Auditoría reforzada (`verificacion-comercial.ts`), siempre contra datos verificados:
+- **Importes:** además de `$50.000`, ahora `50 mil`, `50k`, `50 lucas`, `1,5 millones`, `50 thousand`, `50 tausend`, y los escritos con palabras (`cincuenta mil`, `fifty thousand`, `fünfzigtausend`, `cinquenta mil`: nunca coinciden con un importe verificado). Un importe verificado escrito como «100 mil» sí se acepta.
+- **Afirmaciones indirectas** (sin decir «disponible»): «puedes quedarte esas noches», «hay espacio», «te la dejo», «you can stay», «we have room», «Sie können … bleiben», «es klappt», «pode ficar», «temos vaga»… y sus negaciones («no hay espacio», «we're fully booked», «keinen Platz», «lotado»).
+- **Referencias a respuestas anteriores** («como te dije», «as I said», «wie gesagt», «como disse») y **deícticos** («esas noches», «those dates», «diese Nächte», «essas datas»): sin consulta del turno se tratan como afirmación sobre una estadía concreta.
+- **Predicados de estado** sin unidad ni fechas («está disponible», «is free», «ist verfügbar», «hay disponibilidad»): una promesa de verificar («te confirmo disponibilidad») **no** se marca.
+- **Períodos sin día** («en enero», «todo el mes», «that weekend»): no se afirman ni se niegan sin consulta; con consulta, un mes distinto del consultado se rechaza.
+- **Contradicción genérica** con el resultado verificado aunque no se nombre la unidad (verificado libre → «esas noches están ocupadas» se rechaza; verificado ocupado → «puedes quedarte» se rechaza).
+- **Cantidades:** «N noches» distinto de las noches consultadas y «N personas» distinto del grupo declarado o de la capacidad de la unidad nombrada se rechazan (cifras y palabras 1–12, cuatro idiomas).
+- «Sí, …» sólo cuenta con tilde; «Si me dices las fechas…» (condicional) no se marca.
+
+Qué sigue sin poder cerrarse completamente (documentado en §10): una paráfrasis fuera de los léxicos y sin importe, unidad, fecha ni predicado de estado reconocibles puede pasar en una respuesta *sin marcador* (la defensa principal es que el prompt exige el marcador y que cualquier consulta concreta se re-verifica con datos); la detección en estas rutas es un complemento, no una garantía.
+
+### 8.2 B — Capacidad y cantidad de huéspedes
+- `totalPersonas` es estricto: negativos, fraccionarios, texto, 0, > 99, adultos + niños ≠ `personas`, niños sin adulto y `adultos` o `ninos` inválidos devuelven `inconsistente`. Un `personas` suelto inválido ya **no** se trata como «no se sabe»: se pide aclarar.
+- Nueva plantilla `aclararPersonas` (4 idiomas): se pide **sólo** el total, sin consultar disponibilidad ni tarifas ni cotizar.
+- Sin total confiable: se puede verificar que la unidad está libre (y su valor), pero **no se afirma que sirva** ni se avanza hacia la reserva (no se pide el nombre); `##RESERVA_LISTA##` sigue validando `personas ≤ capacidad` en el servidor.
+- Cambios de cantidad en la conversación: cada marcador trae el total vigente y se re-verifica (prueba B4: 3 personas → Cabaña 2 sirve; luego 5 → ya no).
+- **Separación documentada:** el filtro de capacidad **no depende** de `ALTERNATIVAS_ENABLED`. El interruptor sólo gobierna la *búsqueda de otras unidades o fechas* (alternativas); la verificación de que el grupo cabe está siempre activa (prueba B5, con el interruptor en `false` y `true`).
+- No se implementó memoria conversacional: el servidor sólo conoce los campos del marcador del turno.
+
+### 8.3 C — Fechas flexibles
+- Sin buscador mensual ni recomendaciones de calendario. Prompt 5c reescrito: ante un mes completo, un rango amplio o «soy flexible», el modelo **no afirma ni niega disponibilidad**, **no exige fechas exactas** como única salida y ayuda a definirlas (noches aproximadas, cuántas personas, principios/mediados/fines de mes), y puede seguir informando en general (tipos, capacidades, precios «desde»).
+- La nota del reintento correctivo (`NOTA_VERIFICACION_OBLIGATORIA`) incluye el mismo criterio (c).
+- Una respuesta útil que no afirma disponibilidad pasa **intacta** y sin llamadas extra (prueba C1); si el modelo afirma disponibilidad del mes, se corrige (C2).
+- **Mejora posterior (fuera de alcance):** búsqueda estructurada de disponibilidad para períodos flexibles (ventanas de N noches dentro de un mes, con datos reales).
+
+### 8.4 D — Reintento acotado de lecturas transitorias
+- **Qué se reintenta:** sólo las lecturas de disponibilidad (`checkUnitAvailability`, `getOccupiedUnitIds`) y de tarifas (`calculateReservationPrice`), **una sola vez**.
+- **Qué es transitorio** (`esErrorTransitorio`): sin respuesta o excepción de red/timeout, HTTP 408/429/5xx, clases Postgres 08, 53, 57 y 40, `PGRST000–003`. Son **permanentes** (no se reintentan): 4xx, permisos (`42501`), datos/consulta inválidos (`22…`, `XX000`…).
+- **Condiciones del reintento:** turno aún vigente, `restanteClaudeMs ≥ 4 s`, lock no vencido y `puedoActuar` (propiedad del lock, estado no `human`/`closed`). Si el turno quedó obsoleto no se hace nada más (ni respuesta ni notificación).
+- **Si no hay presupuesto o la segunda lectura falla:** respaldo localizado (`noVerificable` / `disponibleSinPrecio`) y la derivación existente.
+- **Sin duplicados:** `derivarAHumanoDeterministico` deriva y notifica a Karina **una sola vez por turno** (`derivacionTurnoHecha`); un segundo intento en el mismo turno registra «derivación omitida».
+- **Nunca se reintentan** escrituras, creación de reservas, pagos, mensajes ni notificaciones (prueba D7).
+- **Logs sin datos personales:** sólo `punto`, `intento`/`resultado`, `restante_ms` y `conversation_id`.
+- **Medición:** camino sin fallas = **0** lecturas y **0** llamadas extra (prueba D8: 1 lectura de disponibilidad + 1 de tarifas + 2 llamadas al modelo en una cotización). Con una falla transitoria: **+1 lectura** (la que falló) y la latencia de una consulta puntual a Supabase (decenas de ms; la primera falla por timeout puede sumar hasta el tiempo de espera del cliente, acotado por el presupuesto restante ≥ 4 s). Sin llamadas adicionales al modelo.
+
+## 9. Pruebas de 6.4B
+- `npm test`: **463/463** (435 previas + 27 nuevas en `whatsapp-bot-lote6-4b-cierre.test.mjs` + 1 nueva en `listar-vacio`).
+- `deno check` (config temporal fuera del repo): `index.ts` y los cinco módulos auxiliares, sin errores.
+- **Contrapruebas contra `50b523e`** (código anterior de `index.ts` y `verificacion-comercial.ts`): **18 de 27** pruebas nuevas fallan. Las 9 que pasan son controles positivos o comportamientos que 6.4 ya cumplía: A3 (conversación normal), B4 (1 adulto + 2 niños), B5 (capacidad con el interruptor apagado), C1 (respuesta útil sobre un mes), D5 (lock ajeno), D7 (escrituras), D8 (camino normal), D9 (logs) y `totalPersonas` puros.
+- Pruebas por requisito: A1–A9 (afirmaciones indirectas, períodos, importes, referencias previas, negaciones, cantidades, corrección/derivación, plantilla ante texto inválido, nada de reserva/pago ante respuesta inválida), B1–B5, C1–C3, D1–D9.
+- `ALTERNATIVAS_ENABLED=false` sigue sin ofrecer alternativas (B5, 18, 18b de 6.4, r2/r3).
+- **Cambios de expectativas en pruebas anteriores (justificados):**
+  - Los marcadores de `claude-calls`, `lote6-presupuesto-concurrencia`, `respuesta-invalida` y `search-log` ahora declaran `personas: 2`: esas pruebas verifican otra cosa (cuerpo de las llamadas, presupuesto, locks, guardas) y suponían una segunda redacción del modelo que, sin total de personas, ya no existe por diseño.
+  - `alternativas`, `alternativas-r2`, `alternativas-r3` y `listar-vacio` (casos «sin personas»): ahora esperan la respuesta determinística del servidor + pregunta de personas en lugar de una segunda llamada; el caso con personas y el filtro de capacidad se conservan en una prueba nueva.
+  - `listar-vacio`/Guard 12b: el escenario con las tres unidades ocupadas no puede llegar a una segunda llamada (un resultado negativo ya no se redacta con el modelo); se reescribió con una unidad libre, conservando lo que prueba (reprocesar un `LISTAR_PRECIOS` vacío filtrado).
+  - `respuesta-invalida`: el texto de recuperación «Tenemos libre esas fechas» (que es justo una afirmación sin verificar) se reemplazó por una respuesta neutra; el interruptor ahora produce 2 llamadas con `false` o `true` (el negativo lo redacta el servidor).
+  - 6.4 (propias): el helper por defecto declara 2 personas; las pruebas 2, 3, 11b, 14c y 18 se ajustaron a los resultados negativos determinísticos y al `inconsistente` de cantidades inválidas.
+- Correcciones colaterales detectadas al probar: el encabezado de `T.listado` repetía la preposición («Para del 6…», «For from…»); ahora «Del 6 de enero… tenemos disponible:», «From January 6…», «Vom 6. Januar…», «De 6 de janeiro…».
+- Playwright: omitido (sin cambios de frontend).
+
+## 10. Limitaciones y riesgos residuales (actualizados)
+- **Vías no cerradas por completo** (A): una respuesta *sin marcador* con una paráfrasis fuera de los léxicos (cuatro idiomas), sin importe/unidad/fecha/predicado de estado reconocibles, puede pasar. Los resultados con marcador no dependen de esto (plantillas o auditoría de datos). Un falso positivo sólo cambia la respuesta por una plantilla verificada o un reintento.
+- Importes en palabras: se rechazan siempre (incluso si coincidieran con el verificado); el resultado es la plantilla con cifras. Números escritos con palabras para noches/personas sólo se reconocen del 1 al 12.
+- **Niños omitidos** (B): si el modelo envía `adultos` sin `ninos`, el servidor toma sólo los adultos informados; no puede deducir niños del texto del huésped. `adultos` + `personas` con total distinto sí se detecta.
+- Sin total de personas se ve disponibilidad y valor, pero la capacidad no se verifica hasta que el huésped lo indique (decisión B).
+- **No es atómico**: entre «disponible» y la reserva puede entrar otra; no hay sincronización instantánea con Booking/Airbnb.
+- El reintento (D) mitiga fallas breves, no una caída sostenida (en ese caso: respaldo + derivación).
+- Cambios comerciales a validar con Karina: respuestas determinísticas con pregunta de personas en `COTIZAR`/`LISTAR`/`VERIFICAR`, ayuda para definir fechas en consultas mensuales y textos nuevos en en/de/pt.
+- Quedan fuera (6.5/6.6/7): memoria estructurada, resumen de traspaso a humano y buscador de períodos flexibles.

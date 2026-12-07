@@ -109,7 +109,9 @@ test('2) sin "personas" no se aplica el filtro de capacidad: se mantiene el cami
     ocupar(bot, 'u1')
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })), claudeOk('Precios.'))
     await bot.send('¿qué tienen?')
-    assert.equal(bot.claude.calls.length, 2)
+    // Lote 6.4B: sin «personas» no se filtra por capacidad, pero tampoco se afirma que alguna unidad sirva: lista del servidor + se pregunta cuántos son.
+    assert.equal(bot.claude.calls.length, 1)
+    assert.match(bot.guestMessages()[0], /cuántas personas son en total/)
     bot.restore()
 })
 

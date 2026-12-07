@@ -54,7 +54,7 @@ test('llamada 2 (guardián de promesa sin marcador): cuerpo idéntico, sin stop_
 })
 
 test('llamada 3 (COTIZAR, segunda llamada): stop_sequences y signal conservados', async () => {
-    const bot = await scenario(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT }), [claudeOk('Son $150.000 en total.')])
+    const bot = await scenario(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 }), [claudeOk('Son $150.000 en total.')])
     const c = bot.claude.calls[1]
     assert.deepEqual(c.body, expectedFor(c, { stop: true }))
     assert.ok(c.signal)
@@ -62,7 +62,7 @@ test('llamada 3 (COTIZAR, segunda llamada): stop_sequences y signal conservados'
 })
 
 test('llamada 4 (LISTAR_PRECIOS, segunda llamada)', async () => {
-    const bot = await scenario(marker('LISTAR_PRECIOS', { check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'] }), [claudeOk('Tenemos dos opciones.')])
+    const bot = await scenario(marker('LISTAR_PRECIOS', { check_in: IN, check_out: OUT, unit_codes: ['CAB1', 'CAB2'], personas: 2 }), [claudeOk('Tenemos dos opciones.')])
     const c = bot.claude.calls[1]
     assert.deepEqual(c.body, expectedFor(c, { stop: true }))
     assert.ok(c.signal)
@@ -70,7 +70,7 @@ test('llamada 4 (LISTAR_PRECIOS, segunda llamada)', async () => {
 })
 
 test('llamada 5 (VERIFICAR_DISPONIBILIDAD, segunda llamada)', async () => {
-    const bot = await scenario(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT }), [claudeOk('Sí, está disponible.')])
+    const bot = await scenario(marker('VERIFICAR_DISPONIBILIDAD', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 }), [claudeOk('Sí, está disponible.')])
     const c = bot.claude.calls[1]
     assert.deepEqual(c.body, expectedFor(c, { stop: true }))
     assert.ok(c.signal)

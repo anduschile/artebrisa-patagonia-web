@@ -79,9 +79,9 @@ test('respuestas vacías o corruptas se tratan igual', async () => {
 
 test('respuesta truncada por max_tokens se reintenta', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(conTruncado('Tenemos disponibilidad y el precio es'), claudeOk('Tenemos libre esas fechas 😊'))
+    bot.claude.queue.push(conTruncado('Tenemos disponibilidad y el precio es'), claudeOk('Claro, cuéntame qué fechas te interesan 😊'))
     await bot.send('Hola')
-    assert.deepEqual(bot.guestMessages(), ['Tenemos libre esas fechas 😊'])
+    assert.deepEqual(bot.guestMessages(), ['Claro, cuéntame qué fechas te interesan 😊']) // Lote 6.4B: «Tenemos libre esas fechas» sería una afirmación sin verificar y ya no pasa
     bot.restore()
 })
 
@@ -117,7 +117,7 @@ test('idiomas válidos (es/en/de/pt) y alfabetos no latinos coherentes con el hu
 
 test('marcador válido antes del procesamiento: se ejecuta normal, sin reintento', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })), claudeOk('Son $150.000 en total 😊'))
+    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Son $150.000 en total 😊'))
     await bot.send('Cuánto cuesta la cabaña 1')
     assert.deepEqual(bot.guestMessages(), ['Son $150.000 en total 😊'])
     assert.equal(bot.claude.calls.length, 2)
@@ -126,7 +126,7 @@ test('marcador válido antes del procesamiento: se ejecuta normal, sin reintento
 
 test('marcador prohibido después: un marcador sin JSON en la segunda llamada nunca llega al huésped (Guard 12b + derivación única)', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })), claudeOk('Son $150.000 ##COTIZAR##'))
+    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Son $150.000 ##COTIZAR##'))
     await bot.send('Cuánto cuesta la cabaña 1')
     const msgs = bot.guestMessages()
     assert.equal(msgs.length, 1)
@@ -138,7 +138,7 @@ test('marcador prohibido después: un marcador sin JSON en la segunda llamada nu
 
 test('segunda llamada degenerada («ΒΏ») → respuesta determinística, sin reintento al modelo', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })), claudeOk(GRIEGO))
+    bot.claude.queue.push(claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk(GRIEGO))
     await bot.send('Cuánto cuesta la cabaña 1')
     assert.equal(bot.guestMessages().length, 1)
     assert.doesNotMatch(bot.guestMessages()[0], /ΒΏ/)
@@ -248,7 +248,7 @@ test('mensajes sucesivos con recuperación: cada turno recupera por separado, si
 
 test('el reintento ocurre antes de cualquier acción: un marcador del reintento se ejecuta una sola vez', async () => {
     const bot = await loadBot()
-    bot.claude.queue.push(claudeOk(GRIEGO), claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT })), claudeOk('Son $150.000 en total 😊'))
+    bot.claude.queue.push(claudeOk(GRIEGO), claudeOk(marker('COTIZAR', { unit_code: 'CAB1', check_in: IN, check_out: OUT, personas: 2 })), claudeOk('Son $150.000 en total 😊'))
     await bot.send('Cuánto cuesta')
     assert.equal(bot.claude.calls.length, 3)
     assert.deepEqual(bot.guestMessages(), ['Son $150.000 en total 😊'])
@@ -282,7 +282,7 @@ for (const interruptor of ['false', 'true', undefined]) {
         assert.equal(bot.conv().status, 'bot')
         assert.equal(bot.karinaNotices().length, 0)
         // Con el interruptor encendido (o ausente) hay alternativas determinísticas (sin 3.ª llamada); apagado, la 2.ª llamada redacta.
-        assert.equal(bot.claude.calls.length, interruptor === 'false' ? 3 : 2)
+        assert.equal(bot.claude.calls.length, 2) // Lote 6.4B: el resultado negativo lo redacta siempre el servidor (con el interruptor apagado, sin alternativas)
         bot.restore()
     })
 }
