@@ -18,6 +18,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { createHmac } from 'node:crypto'
 import { calcularAlternativasBot, mensajeAlternativas, idiomaDelMarcador, preguntaPersonas, textoGrupoGrande, NOTA_PEDIR_PERSONAS, type AlternativasBot, type Idioma, type Situacion } from './alternativas.ts'
+import { validarRespuesta, detectarIdiomaHuesped, textoRespaldo, NOTA_REINTENTO, type CodigoRespuesta } from './response-validator.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -27,6 +28,10 @@ const SENDER_EMAIL    = 'Arte Brisa Patagonia <reservas@artebrisapatagonia.com>'
 const CLAUDE_MODEL    = Deno.env.get('CLAUDE_MODEL') ?? 'claude-sonnet-5-5'
 const CLAUDE_API_URL  = 'https://api.anthropic.com/v1/messages'
 const CLAUDE_RETRY_TIMEOUT_MS = 15000
+// Lote 6.1: presupuesto de tiempo acumulado del turno (desde que se toma el lock de 45 s) y mínimo para intentar el reintento
+// de recuperación de una respuesta inválida: así el turno nunca sobrepasa el lock ni se encadenan esperas.
+const TURN_BUDGET_MS = 40000
+const RECOVERY_MIN_REMAINING_MS = 8000
 const TWILIO_WEBHOOK_URL = 'https://khryuvmashcqwsuhhsdd.supabase.co/functions/v1/whatsapp-bot'
 // Lock pesimista por conversación (ver migración 20261027_chat_conversation_lock.sql):
 // evita que mensajes casi simultáneos del mismo huésped disparen invocaciones paralelas
@@ -364,7 +369,7 @@ const CLAUDE_CREDITS_ERROR_REGEX = /credit balance|insufficient (credit|fund)|ou
 async function callClaude(
     body: Record<string, unknown>,
     signal?: AbortSignal
-): Promise<{ text: string; content: unknown }> {
+): Promise<{ text: string; content: unknown; stopReason: string | null }> {
     const resp = await fetch(CLAUDE_API_URL, {
         method: 'POST',
         headers: {
@@ -395,7 +400,7 @@ async function callClaude(
             .map((b: any) => b.text)
             .join('')
         : ''
-    return { text, content }
+    return { text, content, stopReason: typeof data?.stop_reason === 'string' ? data.stop_reason : null }
 }
 
 /**
@@ -422,9 +427,10 @@ function detectaPromesaDeEquipo(text: string): boolean {
     return (hayEquipo && (promesaDirigida || traspaso)) || (promesaPlural && urgenciaVaga)
 }
 
-function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'timeout' | 'error' {
+function fallbackReasonFromError(e: unknown): 'segunda_llamada_vacia' | 'segunda_llamada_invalida' | 'timeout' | 'error' {
     if ((e as Error)?.name === 'AbortError') return 'timeout'
     if ((e as Error)?.message === 'respuesta vacía') return 'segunda_llamada_vacia'
+    if ((e as Error)?.message === 'respuesta_invalida') return 'segunda_llamada_invalida'
     return 'error'
 }
 
@@ -2026,6 +2032,9 @@ Deno.serve(async (req: Request) => {
             .eq('id', conversation.id)
     }
 
+    // Lote 6.1: inicio del presupuesto de tiempo del turno (el lock de conversación dura 45 s).
+    const turnStartedAt = Date.now()
+
     const statusAfterLock = await leerEstadoConversacion()
     if (statusAfterLock === 'human' || statusAfterLock === 'closed') {
         console.log(`[whatsapp-bot] Conversación pasó a '${statusAfterLock}' mientras esperaba el lock: no se responde — phone=${phone} conversation_id=${conversation.id}`)
@@ -2165,15 +2174,34 @@ Deno.serve(async (req: Request) => {
         return twimlEmpty()
     }
 
+    // Alfabeto del huésped para el validador (últimos mensajes del turno, incluido el actual).
+    const textosHuesped = [...sanitizedMessages.filter(m => m.role === 'user').slice(-5).map(m => m.content), body]
+
+    // Registro estructurado de una respuesta inválida: solo códigos y etapa, nunca texto ni datos personales.
+    function logRespuestaInvalida(etapa: string, codigos: CodigoRespuesta[], extra = ''): void {
+        console.error(`[whatsapp-bot] respuesta_invalida etapa=${etapa} codigos=${codigos.join(',')}${extra ? ` ${extra}` : ''} conversation_id=${conversation.id}`)
+    }
+
+    // Segundas llamadas y guardián de promesa: una respuesta inválida lanza para entrar en el respaldo determinístico que
+    // ya existe en cada una (sin llamadas adicionales al modelo). Se valida como 'raw' (un marcador conocido filtrado se tolera
+    // aquí porque el Guard 12b lo reprocesa); la etapa 'final' (12c-ter) prohíbe cualquier marcador residual.
+    function exigirRespuestaValida(origen: string, texto: string, stopReason: string | null): void {
+        const v = validarRespuesta(texto, { etapa: 'raw', textosHuesped, stopReason })
+        if (v.ok) return
+        logRespuestaInvalida(origen, v.codigos)
+        throw new Error('respuesta_invalida')
+    }
+
+    const firstCallBody = {
+        model: CLAUDE_MODEL,
+        max_tokens: 1024,
+        system: systemPrompt,
+        messages: sanitizedMessages,
+    }
+    let primerStopReason: string | null = null
     let assistantText: string
     try {
-        const firstCallBody = {
-            model: CLAUDE_MODEL,
-            max_tokens: 1024,
-            system: systemPrompt,
-            messages: sanitizedMessages,
-        }
-        let claudeResult: { text: string; content: unknown }
+        let claudeResult: { text: string; content: unknown; stopReason: string | null }
         try {
             claudeResult = await callClaude(firstCallBody)
         } catch (firstErr) {
@@ -2187,8 +2215,60 @@ Deno.serve(async (req: Request) => {
         }
         console.log('Claude response:', JSON.stringify(claudeResult.content))
         assistantText = claudeResult.text
+        primerStopReason = claudeResult.stopReason
     } catch (claudeErr) {
         return await manejarFallaApiClaude(claudeErr)
+    }
+
+    // ── 8a. Validación de la respuesta inicial del modelo (Lote 6.1) ─────────────────
+    // Caso real 6/dic/2026: Claude devolvió solo «ΒΏ» y se envió al huésped. Antes de CUALQUIER procesamiento
+    // (marcadores, fotos, reservas, notificaciones) se comprueba la integridad del texto. Si es inválido se permite UN solo
+    // reintento con el mismo contexto, dentro del presupuesto del turno; como aún no se ejecutó ninguna acción, el reintento
+    // no puede duplicar efectos. Si falla, mensaje localizado + la derivación humana existente (##DERIVAR## → paso 11, una sola vez).
+    {
+        const inicial = validarRespuesta(assistantText, { etapa: 'raw', textosHuesped, stopReason: primerStopReason })
+        if (!inicial.ok) {
+            logRespuestaInvalida('inicial', inicial.codigos)
+
+            // Si un operador tomó o cerró la conversación mientras tanto, no se reintenta, no se responde y no se notifica.
+            const estadoAntes = await leerEstadoConversacion()
+            if (estadoAntes === 'human' || estadoAntes === 'closed') {
+                console.log(`[whatsapp-bot] respuesta_invalida: conversación en '${estadoAntes}', se omite recuperación y respuesta — conversation_id=${conversation.id}`)
+                return twimlEmpty()
+            }
+
+            let recuperada = false
+            let resultado = ''
+            const restante = TURN_BUDGET_MS - (Date.now() - turnStartedAt)
+            if (restante < RECOVERY_MIN_REMAINING_MS) {
+                resultado = 'PRESUPUESTO_AGOTADO'
+            } else {
+                const recoveryController = new AbortController()
+                const recoveryTimeoutId = setTimeout(() => recoveryController.abort(), Math.min(CLAUDE_RETRY_TIMEOUT_MS, restante - 2000))
+                try {
+                    const retry = await callClaude({ ...firstCallBody, system: `${systemPrompt}\n\n${NOTA_REINTENTO}` }, recoveryController.signal)
+                    const v = validarRespuesta(retry.text, { etapa: 'raw', textosHuesped, stopReason: retry.stopReason })
+                    if (v.ok) {
+                        assistantText = retry.text
+                        recuperada = true
+                        resultado = 'RECUPERADA'
+                    } else {
+                        resultado = `REINTENTO_INVALIDO:${v.codigos.join('+')}`
+                    }
+                } catch (e) {
+                    resultado = (e as Error)?.name === 'AbortError' ? 'REINTENTO_TIMEOUT' : 'REINTENTO_ERROR'
+                } finally {
+                    clearTimeout(recoveryTimeoutId)
+                }
+            }
+            console.log(`[whatsapp-bot] respuesta_invalida: recuperación=${resultado} elapsed_turno_ms=${Date.now() - turnStartedAt} conversation_id=${conversation.id}`)
+
+            if (!recuperada) {
+                const resumen = `Respuesta automática inválida del bot (códigos: ${inicial.codigos.join('+')}; recuperación: ${resultado}). Último mensaje del huésped: "${body.replace(/\s+/g, ' ').slice(0, 250)}"`
+                assistantText = `${textoRespaldo(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen })}`
+                enviarAlertaTecnicaAJose('Fallo: respuesta inválida del modelo sin recuperación', `${inicial.codigos.join('+')} / ${resultado}`, phone, conversation.id)
+            }
+        }
     }
 
     // ── 8b. Guardián de "promesa sin marcador" (ver instrucción 5f del prompt) ───────
@@ -2211,7 +2291,7 @@ Deno.serve(async (req: Request) => {
         const promiseTimeoutId = setTimeout(() => promiseController.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const { text: promiseCorrectedText } = await callClaude({
+            const { text: promiseCorrectedText, stopReason: promiseStop } = await callClaude({
                 model: CLAUDE_MODEL,
                 max_tokens: 1024,
                 system: `${systemPrompt}\n\n${promiseNote}`,
@@ -2221,6 +2301,7 @@ Deno.serve(async (req: Request) => {
             if (!promiseCorrectedText.trim()) {
                 throw new Error('respuesta_vacia')
             }
+            exigirRespuestaValida('guardian_promesa', promiseCorrectedText, promiseStop)
 
             if (KNOWN_MARKERS_REGEX.test(promiseCorrectedText)) {
                 assistantText = promiseCorrectedText
@@ -2427,7 +2508,7 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
             const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
             try {
-                const { text: secondText } = await callClaude({
+                const { text: secondText, stopReason: secondStop } = await callClaude({
                     model: CLAUDE_MODEL,
                     max_tokens: 1024,
                     // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
@@ -2440,9 +2521,7 @@ ${preguntaPersonas(idiomaDelMarcador(data.idioma))}` : baseCot, usedFallback: fa
                     messages: sanitizedMessages,
                 }, controller.signal)
 
-                if (!secondText.trim()) {
-                    throw new Error('respuesta vacía')
-                }
+                exigirRespuestaValida('segunda_llamada', secondText, secondStop)
 
                 return { text: secondText, usedFallback: false }
             } finally {
@@ -2655,7 +2734,7 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const { text: secondText } = await callClaude({
+            const { text: secondText, stopReason: secondStop } = await callClaude({
                 model: CLAUDE_MODEL,
                 max_tokens: 1024,
                 // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
@@ -2668,9 +2747,7 @@ Estas unidades están libres pero NO admiten al grupo, no las cotices ni las ofr
                 messages: sanitizedMessages,
             }, controller.signal)
 
-            if (!secondText.trim()) {
-                throw new Error('respuesta vacía')
-            }
+            exigirRespuestaValida('segunda_llamada', secondText, secondStop)
 
             return { text: secondText, usedFallback: false }
         } catch (e) {
@@ -2917,7 +2994,7 @@ ${NOTA_PEDIR_PERSONAS}` : '')
         const timeoutId = setTimeout(() => controller.abort(), CLAUDE_RETRY_TIMEOUT_MS)
 
         try {
-            const { text: secondText } = await callClaude({
+            const { text: secondText, stopReason: secondStop } = await callClaude({
                 model: CLAUDE_MODEL,
                 max_tokens: 1024,
                 // Esta "segunda llamada limpia" tiene prohibido devolver cualquier
@@ -2930,9 +3007,7 @@ ${NOTA_PEDIR_PERSONAS}` : '')
                 messages: sanitizedMessages,
             }, controller.signal)
 
-            if (!secondText.trim()) {
-                throw new Error('respuesta vacía')
-            }
+            exigirRespuestaValida('segunda_llamada', secondText, secondStop)
 
             console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## segunda_respuesta: ${secondText.slice(0, 600).replace(/\s+/g, ' ')}`)
             return { text: secondText, usedFallback: false }
@@ -3331,6 +3406,24 @@ ${NOTA_PEDIR_PERSONAS}` : '')
     if (!shouldDerive && !humanSetByThisTurn && detectaPromesaDeEquipo(assistantText)) {
         console.log(`[whatsapp-bot] Guardián de promesa de equipo sin ##DERIVAR## activado — phone=${phone} conversation_id=${conversation.id} texto="${assistantText.slice(0, 300).replace(/\s+/g, ' ')}"`)
         await derivarAHumanoDeterministico('PROMESA_EQUIPO', 'promesa_equipo_sin_derivar')
+    }
+
+    // ── 12c-ter. Validación final del texto que se enviará (Lote 6.1) ────────────────
+    // Última comprobación de integridad sobre lo que realmente verá el huésped (incluye respuestas de segunda llamada,
+    // plantillas y restos de procesar marcadores, p. ej. «¿##DERIVAR##» que deja «¿»). Aquí NO hay reintento: el turno ya pudo
+    // ejecutar efectos (fotos, reserva, notificaciones). Se usa el mensaje localizado y la derivación existente, una sola vez:
+    // si el turno ya derivó (##DERIVAR## o derivación propia) no se vuelve a notificar a Karina.
+    {
+        const final = validarRespuesta(assistantText, { etapa: 'final', textosHuesped, stopReason: null })
+        if (!final.ok) {
+            logRespuestaInvalida('final', final.codigos)
+            assistantText = textoRespaldo(detectarIdiomaHuesped(body))
+            if (!shouldDerive && !humanSetByThisTurn) {
+                await derivarAHumanoDeterministico('RESPUESTA_INVALIDA', `final_${final.codigos.join('+')}`)
+            }
+            mediaAlreadySent = false // las fotos (si salieron) no se reenvían: solo se envía el texto de respaldo
+            enviarAlertaTecnicaAJose('Fallo: respuesta final inválida', final.codigos.join('+'), phone, conversation.id)
+        }
     }
 
     // ── 12d. Relectura del estado justo antes de guardar y enviar ──────────
