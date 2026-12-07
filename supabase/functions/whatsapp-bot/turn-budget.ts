@@ -19,6 +19,12 @@ export type PresupuestoTurno = {
     plazoParaLlamada(maxMs: number, minMs: number): number | null
     /** true si el lock (de `lockMs`) ya pudo expirar por tiempo. */
     lockPudoExpirar(): boolean
+    /**
+     * true si queda menos de `margenMs` para que el lock expire (o ya expiró). El reloj arranca ANTES de pedir el lock, así que
+     * el lock real (que nace después) vence siempre más tarde que este cálculo: la estimación es conservadora y no depende
+     * del reloj de la base de datos.
+     */
+    lockVencido(margenMs: number): boolean
     registrar(etiqueta: string, ms: number, resultado: string): void
     llamadas(): RegistroLlamada[]
 }
@@ -27,9 +33,11 @@ export function crearPresupuestoTurno(opts: {
     lockMs: number
     reservaFinalMs: number
     ahora?: () => number
+    /** Instante (según `ahora`) en que se SOLICITÓ el lock; por defecto, el de creación del presupuesto. */
+    inicioMs?: number
 }): PresupuestoTurno {
     const ahora = opts.ahora ?? (() => Date.now())
-    const inicio = ahora()
+    const inicio = opts.inicioMs ?? ahora()
     const limiteClaude = opts.lockMs - opts.reservaFinalMs
     const registro: RegistroLlamada[] = []
     const transcurridoMs = () => ahora() - inicio
@@ -43,6 +51,7 @@ export function crearPresupuestoTurno(opts: {
             return Math.min(maxMs, restante)
         },
         lockPudoExpirar: () => transcurridoMs() >= opts.lockMs,
+        lockVencido: (margenMs) => transcurridoMs() >= opts.lockMs - margenMs,
         registrar(etiqueta, ms, resultado) { registro.push({ etiqueta, ms, resultado }) },
         llamadas: () => registro.slice(),
     }

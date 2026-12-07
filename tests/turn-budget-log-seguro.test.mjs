@@ -47,8 +47,8 @@ test('log seguro: resumen de bloques sin texto', () => {
     assert.equal(resumenBloquesClaude(null, null), 'bloques=0')
 })
 
-test('log seguro: error técnico recorta teléfonos y tokens', () => {
-    const r = errorTecnico(new Error('fallo con +56 9 1111 1111 y token ' + 'A'.repeat(40)))
-    assert.doesNotMatch(r, /1111|AAAA/)
-    assert.match(r, /^Error: /)
+test('log seguro: error técnico NO incluye texto libre de la excepción', () => {
+    const r = errorTecnico(new Error('fallo con +56 9 1111 1111, maria@test.invalid y token ' + 'A'.repeat(40)))
+    assert.equal(r, 'tipo=Error')
+    assert.doesNotMatch(r, /1111|AAAA|maria|fallo/)
 })

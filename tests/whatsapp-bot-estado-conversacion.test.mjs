@@ -31,7 +31,8 @@ for (const nuevo of ['human', 'closed']) {
         assert.deepEqual(bot.guestMessages(), [])
         assert.equal(assistantMessages(bot).length, 0)
         assert.equal(bot.conv().processing_lock_until, null)
-        assert.ok(bot.logs.some(l => l.includes(`pasó a '${nuevo}' durante el turno`) && l.includes('chars_descartados=')))
+        // Lote 6.2b: la comprobación única de vigencia detecta el estado y deja el motivo (sin texto de la respuesta)
+        assert.ok(bot.logs.some(l => l.includes('turno_obsoleto punto=antes_de_enviar') && l.includes(`motivo=estado_${nuevo}`)))
         // Lote 6.3: el texto de la respuesta descartada ya no se registra
         assert.ok(!bot.logs.some(l => l.includes('Respuesta tardía del bot')))
         bot.restore()

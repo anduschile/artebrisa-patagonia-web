@@ -212,15 +212,19 @@ test('turno que pierde el lock durante la 2.ª llamada: se descarta', async () =
     bot.restore()
 })
 
-test('lock expirado por tiempo pero SIN que nadie lo tomara: el turno sigue siendo el dueño y responde', async () => {
+test('lock vencido por tiempo SIN que nadie lo tomara: ya NO autoriza acciones (no guarda ni envía), pero libera el suyo', async () => {
+    // Lote 6.2b: antes (6.2) el turno «seguía siendo dueño» porque el valor del lock no había cambiado y respondía pasado el
+    // vencimiento: el lock vencido ya no excluye a otra invocación, así que ninguna acción es segura.
     const bot = await loadBot()
     const reloj = relojSimulado()
     try {
         bot.claude.queue.push(async () => { reloj.offset += 50000; return claudeOk('¡Hola! ¿En qué te ayudo?') })
         await bot.send('Hola')
     } finally { reloj.restore() }
-    assert.deepEqual(bot.guestMessages(), ['¡Hola! ¿En qué te ayudo?'])
-    assert.equal(bot.conv().processing_lock_until, null, 'libera su propio lock')
+    assert.deepEqual(bot.guestMessages(), [])
+    assert.equal(assistantMessages(bot).length, 0)
+    assert.ok(bot.logs.some(l => /turno_obsoleto punto=\w+ motivo=lock_vencido/.test(l)))
+    assert.equal(bot.conv().processing_lock_until, null, 'el valor sigue siendo el nuestro: la liberación condicionada sí procede')
     bot.restore()
 })
 

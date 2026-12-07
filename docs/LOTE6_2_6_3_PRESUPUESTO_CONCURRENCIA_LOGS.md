@@ -1,5 +1,7 @@
 # Cierre Lotes 6.2 y 6.3 — Presupuesto de tiempo, concurrencia e higiene de logs
 
+> **Superado en parte por `LOTE6_2B_CORRECCIONES_REVISION.md`** (revisión independiente del commit `4db746a`): el comportamiento «fail-open» y «un lock expirado sin competidor no invalida el turno» de las secciones 2.2–2.3 ya **no** rige; ahora la propiedad y la vigencia del lock son fail-closed y se comprueban antes de cada efecto. La sección 3 (logs) se completó allí.
+
 Rama local `fix/lote6-confiabilidad-chatbot` (continúa desde `b23cc4e` y `c2de852`). Sin push, sin despliegue, sin migraciones, sin cambios de variables de entorno. Complementa `LOTE6_CONFIABILIDAD_CHATBOT.md` (cuya sección D queda **superada** por la sección 3 de este documento).
 
 ## 1. Presupuesto de tiempo compartido

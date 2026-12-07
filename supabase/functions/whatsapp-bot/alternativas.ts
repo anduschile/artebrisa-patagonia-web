@@ -5,6 +5,7 @@
 // (jamás se interpreta como disponibilidad) y las tarifas NO caen en silencio a base_price × noches (a diferencia de
 // calculateReservationPrice, que conserva su comportamiento para el resto del bot): una noche sin ningún precio válido deja la
 // alternativa sin cotizar y se descarta.
+import { errorSeguro } from './log-seguro.ts'
 import {
     buscarAlternativas, rangosAConsultar, nochesEntre, ventanaEfectiva, formatoClp, sumarDiasIso,
     type Alternativa, type ResultadoAlternativas,
@@ -99,7 +100,7 @@ export async function calcularAlternativasBot(supabase: any, p: {
             alternativas: r.alternativas.map(a => ({ ...a, name: porId.get(a.unitId)!.name, unit_type: porId.get(a.unitId)!.unit_type })),
         }
     } catch (e) {
-        console.error('[whatsapp-bot] alternativas: no se pudieron verificar:', e)
+        console.error(`[whatsapp-bot] alternativas: no se pudieron verificar: ${errorSeguro(e)}`)
         return { estado: 'error' }
     }
 }
