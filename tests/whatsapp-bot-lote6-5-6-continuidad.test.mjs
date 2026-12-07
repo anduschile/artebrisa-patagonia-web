@@ -399,3 +399,92 @@ test('17. las guardias previas siguen activas: respuesta inválida deriva con un
     assert.match(resumenes(bot)[0].content, /no pudo generar una respuesta confiable/)
     bot.restore()
 })
+
+// ───────────────────────── Correcciones de revisión independiente ─────────────────────────
+
+test('R1. «mañana» del historial se interpreta con la fecha comercial en que se escribió (created_at), también al cruzar la medianoche', () => {
+    // 2026-07-09 23:30 hora de Chile (invierno, UTC-4) = 2026-07-10T03:30Z; el turno actual ocurre ya el día 10
+    const cruza = [
+        { role: 'user', content: 'Hola, quiero llegar mañana, somos 2 adultos', created_at: '2026-07-10T03:30:00Z' },
+        { role: 'assistant', content: '¿Cuántas noches?', created_at: '2026-07-10T03:31:00Z' },
+        { role: 'user', content: '2 noches', created_at: '2026-07-10T04:20:00Z' }, // ya es 00:20 del día 10
+    ]
+    const f = extraerFicha(cruza, '2026-07-10', U)
+    assert.equal(f.checkIn, '2026-07-10', 'mañana respecto del 9, no del 10')
+    assert.equal(f.checkOut, '2026-07-12')
+    // «pasado mañana» escrito el 9 a las 23:30 → 11
+    assert.equal(extraerFicha([{ role: 'user', content: 'pasado mañana por 1 noche', created_at: '2026-07-10T03:30:00Z' }], '2026-07-10', U).checkIn, '2026-07-11')
+    // mensaje escrito después de medianoche: se calcula con el día 10
+    assert.equal(extraerFicha([{ role: 'user', content: 'llegamos mañana', created_at: '2026-07-10T04:30:00Z' }], '2026-07-10', U).checkIn, '2026-07-11')
+    // sin created_at (o inválido) cae a la fecha del turno, como antes
+    assert.equal(extraerFicha([{ role: 'user', content: 'llegamos mañana' }, ], '2026-07-10', U).checkIn, '2026-07-11')
+    assert.equal(extraerFicha([{ role: 'user', content: 'llegamos mañana', created_at: 'no-es-fecha' }], '2026-07-10', U).checkIn, '2026-07-11')
+})
+
+test('R1b. integración: el bot pasa created_at; una conversación que cruza la medianoche conserva el día correcto', async () => {
+    const bot = await loadBot()
+    const RealDate = Date
+    let ahora = RealDate.parse('2026-07-10T04:30:00Z') // 00:30 del 10 de julio en Chile
+    globalThis.Date = class extends RealDate {
+        constructor(...x) { if (x.length === 0) super(ahora); else super(...x) }
+        static now() { return ahora }
+    }
+    try {
+        bot.db.messages.push(
+            { id: 'h1', conversation_id: 'conv1', role: 'user', content: 'Hola, quiero llegar mañana, somos 2 adultos', created_at: '2026-07-10T03:30:00.000Z' },
+            { id: 'h2', conversation_id: 'conv1', role: 'assistant', content: '¡Hola! ¿Cuántas noches?', created_at: '2026-07-10T03:31:00.000Z' },
+        )
+        bot.claude.queue.push(claudeOk('Perfecto, ¿a nombre de quién?'))
+        await bot.send('Serían 2 noches')
+        const p = prompt(bot)
+        assert.match(p, /entrada 2026-07-10, salida 2026-07-12 \(2 noches\)/)
+        assert.doesNotMatch(p, /2026-07-11, salida|entrada 2026-07-11/)
+    } finally { globalThis.Date = RealDate }
+    bot.restore()
+})
+
+const esLecturaLockR = q => q.table === 'core_chat_conversations' && q.action === 'select' && q.cols?.includes('processing_lock_until')
+const esUpdateHumanoR = q => q.table === 'core_chat_conversations' && q.action === 'update' && q.payload?.status === 'human'
+const esInsertResumen = q => q.table === 'core_chat_messages' && q.action === 'insert' && q.payload?.role === 'system'
+
+test('R2a. 6.2B: si el turno deja de ser vigente tras marcar humano, no se guarda el resumen ni se avisa a Karina', async () => {
+    const bot = await loadBot()
+    let marcado = false
+    bot.db.hooks.onQuery = q => {
+        if (esUpdateHumanoR(q)) marcado = true
+        else if (marcado && esLecturaLockR(q)) { bot.conv().processing_lock_until = 'lock-otro-turno'; marcado = false }
+        return undefined
+    }
+    bot.claude.queue.push(claudeOk('Te paso con el equipo. ##DERIVAR##{"resumen":"x"}'))
+    await bot.send('Necesito hablar con una persona')
+    assert.equal(resumenes(bot).length, 0, 'sin nota interna')
+    assert.equal(bot.karinaNotices().length, 0, 'sin WhatsApp a Karina')
+    assert.equal(emailsKarina(bot).length, 0, 'sin correo a Karina')
+    bot.restore()
+})
+
+test('R2b. 6.2B: si el turno deja de ser vigente entre la nota interna y el aviso, no se notifica a Karina', async () => {
+    const bot = await loadBot()
+    let insertado = false
+    bot.db.hooks.onQuery = q => {
+        if (esInsertResumen(q)) insertado = true
+        else if (insertado && esLecturaLockR(q)) { bot.conv().processing_lock_until = 'lock-otro-turno'; insertado = false }
+        return undefined
+    }
+    bot.claude.queue.push(claudeOk('Te paso con el equipo. ##DERIVAR##{"resumen":"x"}'))
+    await bot.send('Necesito hablar con una persona')
+    assert.equal(resumenes(bot).length, 1)
+    assert.equal(bot.karinaNotices().length, 0)
+    assert.equal(emailsKarina(bot).length, 0)
+    bot.restore()
+})
+
+test('R2c. turno vigente: una derivación sigue guardando el resumen y avisando una sola vez', async () => {
+    const bot = await loadBot()
+    bot.claude.queue.push(claudeOk('Te paso con el equipo. ##DERIVAR##{"resumen":"x"}'))
+    await bot.send('Necesito hablar con una persona')
+    assert.equal(resumenes(bot).length, 1)
+    assert.equal(bot.karinaNotices().length, 1)
+    assert.equal(emailsKarina(bot).length, 1)
+    bot.restore()
+})

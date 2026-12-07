@@ -2213,6 +2213,11 @@ Deno.serve(async (req: Request) => {
         }
         if (resumen) {
             // Panel administrativo: estructura existente (core_chat_messages admite role 'system'); mejor esfuerzo.
+            // Lote 6.2B: cada efecto nuevo verifica antes la vigencia del turno (lock propio y conversación no tomada por otra vía).
+            if (!(await puedoActuar('resumen_panel'))) {
+                console.warn(`[whatsapp-bot] turno obsoleto: resumen no guardado ni notificado conversation_id=${conversation.id}`)
+                return
+            }
             try {
                 const { error: panelErr } = await supabase.from('core_chat_messages').insert({ conversation_id: conversation.id, role: 'system', content: resumen.texto })
                 if (panelErr) console.error(`[whatsapp-bot] resumen_panel_fallo: ${errorSeguro(panelErr)} conversation_id=${conversation.id}`)
@@ -2220,6 +2225,10 @@ Deno.serve(async (req: Request) => {
                 console.error(`[whatsapp-bot] resumen_panel_excepcion: ${errorSeguro(e)} conversation_id=${conversation.id}`)
             }
             console.log(`[whatsapp-bot] resumen_derivacion motivo=${motivo.tipo} chars=${resumen.texto.length} chars_corto=${resumen.corto.length} conversation_id=${conversation.id}`)
+        }
+        if (!(await puedoActuar('aviso_karina'))) {
+            console.warn(`[whatsapp-bot] turno obsoleto: aviso a Karina descartado conversation_id=${conversation.id}`)
+            return
         }
         await notificarDerivacionAKarina(profileName || phone, phone, conversation.id, resumen ? resumen.corto : texto, sendEmail, resumen ? { texto: resumen.texto, html: resumen.html } : undefined)
     }
@@ -2306,7 +2315,7 @@ Deno.serve(async (req: Request) => {
     // para que no se vuelva a pedir. Mejor esfuerzo: un error de extracción nunca interrumpe el turno. El log no lleva valores.
     try {
         fichaTurno = extraerFicha(
-            sessionMessages.map(m => ({ role: m.role as string, content: String(m.content ?? '') })),
+            sessionMessages.map(m => ({ role: m.role as string, content: String(m.content ?? ''), created_at: String(m.created_at ?? '') })),
             getTodayInChile(),
             activeUnits.map(u => ({ code: u.code, name: u.name, unit_type: u.unit_type, base_price: u.base_price })),
         )

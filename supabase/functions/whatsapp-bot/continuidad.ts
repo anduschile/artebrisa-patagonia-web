@@ -37,7 +37,17 @@ export interface Ficha {
     cambios: { fechas: boolean; personas: boolean; unidad: boolean }
 }
 
-export interface MensajeHistorial { role: 'user' | 'assistant' | string; content: string }
+export interface MensajeHistorial { role: 'user' | 'assistant' | string; content: string; created_at?: string }
+
+/** Fecha comercial (AAAA-MM-DD) de un instante, en la misma zona que usa el bot para «hoy» (getTodayInChile). undefined si no es válido. */
+export function fechaComercialDe(iso: unknown, zona = 'America/Santiago'): string | undefined {
+    if (typeof iso !== 'string' && !(iso instanceof Date)) return undefined
+    const d = new Date(iso as string)
+    if (isNaN(d.getTime())) return undefined
+    const partes = new Intl.DateTimeFormat('en-CA', { timeZone: zona, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(d)
+    const g = (t: string) => partes.find(x => x.type === t)?.value
+    return `${g('year')}-${g('month')}-${g('day')}`
+}
 
 const norm = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
 
@@ -261,7 +271,9 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
             if (nombre) ficha.nombre = nombre
 
             // fechas
-            const f = fechasDelMensaje(texto, hoy)
+            // «mañana» se interpreta respecto del día comercial en que se ESCRIBIÓ el mensaje (created_at), no del turno actual
+            const hoyMensaje = fechaComercialDe(m.created_at) ?? hoy
+            const f = fechasDelMensaje(texto, hoyMensaje)
             if (f) {
                 if (f.ambiguas) {
                     ficha.fechasAmbiguas = true

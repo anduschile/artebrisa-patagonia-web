@@ -107,3 +107,7 @@ Archivo: `tests/whatsapp-bot-lote6-5-6-continuidad.test.mjs` (27 pruebas).
 4. **Mensaje `role='system'` y otros lectores**: `send-whatsapp-template` sólo lee `role='user'`; el panel quedó adaptado. Cualquier herramienta externa que liste todos los mensajes verá la nota interna.
 5. **Sin prueba E2E del panel** (Playwright cubre sólo el sitio público); el cambio de UI es una rama de renderizado y se validó con build.
 6. El resumen de WhatsApp (variable 3 de la plantilla) se trunca a 700 caracteres: el detalle completo está en el correo y el panel.
+
+## 8. Correcciones de la revisión independiente
+1. **Fechas relativas del historial**: «mañana», «pasado mañana», «hoy» se interpretan con la fecha comercial en que se *escribió* cada mensaje (`created_at`, misma zona que `getTodayInChile`, `America/Santiago`), no la del turno actual. Sin `created_at` válido se usa la fecha del turno (comportamiento anterior). Pruebas R1 y R1b (conversación que cruza la medianoche).
+2. **Concurrencia (Lote 6.2B)**: `notificarKarina` verifica la vigencia del turno (`puedoActuar`) antes de guardar la nota interna y de nuevo antes de enviar el aviso; si el turno ya no es vigente, omite ese efecto y los siguientes. Pruebas R2a–R2c.
