@@ -33,6 +33,7 @@
 // ──────────────────────────────────────────────────────────────────────────
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { esConflictoDeReserva, esViolacionUnica } from '../_shared/reservas-pago.ts'
 
 const MP_API_ENDPOINT = 'https://api.mercadopago.com/v1/payments'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -445,6 +446,13 @@ async function handleWebhook(req: Request, supabase: any, mpAccessToken: string)
       paymentStatus = 'unknown'
     }
 
+    // Lote 7: una reserva con un pago APROBADO en revisión (paid_conflict) no se pisa con avisos de otros intentos de pago.
+    const { data: actualNoAprobado } = await supabase.from('core_reservations').select('payment_status').eq('id', externalRef).maybeSingle()
+    if (actualNoAprobado?.payment_status === 'paid_conflict') {
+      console.log(`[CONFIRM-PAYMENT] Reserva ${externalRef} con pago aprobado en revisión; aviso ${mpStatus} ignorado`)
+      return jsonOk()
+    }
+
     console.log(`[CONFIRM-PAYMENT] Webhook update: ref=${externalRef}, db_status=inquiry, payment_status=${paymentStatus}`)
 
     // Guard atómico: solo toca reservas que siguen en 'inquiry'. Una reserva 'confirmed' (pago ya
@@ -528,6 +536,12 @@ async function handleApprovedPayment(supabase: any, paymentData: any, externalRe
     return jsonOk()
   }
 
+  // Lote 7: pago aprobado ya identificado para resolución manual (conflicto de fechas): reintento o aviso duplicado, no se repite nada.
+  if (reservation.status === 'inquiry' && reservation.payment_status === 'paid_conflict') {
+    console.log(`[CONFIRM-PAYMENT] Reserva ${externalRef} ya en revisión (paid_conflict); aviso ignorado`)
+    return jsonOk()
+  }
+
   // Solo una reserva en 'inquiry' puede confirmarse o retenerse automáticamente.
   if (reservation.status !== 'inquiry') {
     await alertJose(
@@ -549,10 +563,36 @@ async function handleApprovedPayment(supabase: any, paymentData: any, externalRe
         payment_url: null,
         payment_method: 'mercadopago',
         paid_amount: paidRounded,
+        payment_id: String(paymentData.id),
       })
       .eq('id', externalRef)
       .eq('status', 'inquiry')
       .select('id')
+
+    // Lote 7: la base rechaza confirmar una ocupación que ya tomó otra reserva (p. ej. pago tardío sobre una consulta vencida)
+    // o aplicar la misma operación de pago a dos reservas. En ambos casos el pago queda IDENTIFICADO para resolución manual,
+    // sin segunda reserva, y se responde 200 (reintentar no cambiaría nada).
+    if (updateErr && (esConflictoDeReserva(updateErr) || esViolacionUnica(updateErr))) {
+      const motivo = esConflictoDeReserva(updateErr) ? 'conflicto_de_fechas' : 'pago_ya_aplicado_a_otra_reserva'
+      console.error(`[CONFIRM-PAYMENT] PAGO APROBADO EN REVISIÓN (${motivo}): reservation_id=${externalRef}, payment_id=${paymentData.id}`)
+      let marcado = false
+      if (motivo === 'conflicto_de_fechas') {
+        const { data: r2 } = await supabase.from('core_reservations')
+          .update({ payment_status: 'paid_conflict', payment_url: null, payment_method: 'mercadopago', paid_amount: paidRounded, payment_id: String(paymentData.id) })
+          .eq('id', externalRef).eq('status', 'inquiry').select('id')
+        marcado = (r2?.length ?? 0) > 0
+      }
+      if (motivo !== 'conflicto_de_fechas' || marcado) {
+        const detalle = `Reserva: ${externalRef}
+Pago Mercado Pago: ${paymentData.id}
+Monto pagado: ${paidAmount} ${paidCurrency}
+Motivo: ${motivo}
+` +
+          'La reserva NO se confirmó automáticamente ni ocupa la unidad una segunda vez. Resolver a mano: reembolsar o reubicar al huésped.'
+        await Promise.allSettled([alertJose('Pago aprobado que requiere resolución manual', detalle), alertKarina(detalle)])
+      }
+      return jsonOk()
+    }
 
     if (updateErr) {
       // Pago aprobado que no se pudo registrar: 500 para que MP reintente (el guard hace el reintento seguro).

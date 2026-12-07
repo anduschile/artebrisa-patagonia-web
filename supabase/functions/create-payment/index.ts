@@ -4,7 +4,8 @@
 // POST /functions/v1/create-payment
 //
 // Inicia una transacción de pago en Mercado Pago.
-// Recibe: { reservation_id, amount }
+// Recibe: { reservation_id, amount? }. Lote 7: el importe de cobro lo calcula SIEMPRE el servidor con las tarifas de la base;
+// `amount` (si viene) solo se contrasta: si difiere del total verificado se rechaza (409 price_changed), nunca se cobra.
 // Responde: { token, url, buy_order } o error
 //
 // Variables de entorno requeridas (supabase secrets set ...):
@@ -15,6 +16,7 @@
 // ──────────────────────────────────────────────────────────────────────────
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { consultaVencida, totalVerificado, mismoImporte } from '../_shared/reservas-pago.ts'
 
 const MP_API_ENDPOINT = 'https://api.mercadopago.com/checkout/preferences'
 
@@ -50,15 +52,15 @@ Deno.serve(async (req: Request) => {
 
   // ── Parse request body ─────────────────────────────────────────────────
   let reservation_id: string
-  let amount: number
+  let amountCliente: number | null = null
 
   try {
     const body = await req.json()
     reservation_id = body.reservation_id?.trim()
-    amount = parseInt(body.amount, 10)
+    if (body.amount !== undefined && body.amount !== null) amountCliente = parseInt(body.amount, 10)
 
-    if (!reservation_id || !amount || amount <= 0) {
-      return jsonError('Invalid request: reservation_id and amount (positive integer) required', 400)
+    if (!reservation_id || (amountCliente !== null && !(amountCliente > 0))) {
+      return jsonError('Invalid request: reservation_id required (amount, if sent, must be a positive integer)', 400)
     }
   } catch (e) {
     return jsonError('Invalid JSON', 400)
@@ -74,7 +76,7 @@ Deno.serve(async (req: Request) => {
   // ── 1. Fetch reservation and verify status ──────────────────────────────
   const { data: reservation, error: fetchErr } = await supabase
     .from('core_reservations')
-    .select('id, status, guest_id')
+    .select('id, status, guest_id, unit_id, check_in, check_out, quoted_total, payment_status, payment_id, payment_url, payment_created_at, created_at, notes')
     .eq('id', reservation_id)
     .single()
 
@@ -88,6 +90,32 @@ Deno.serve(async (req: Request) => {
       `Cannot create payment for reservation in status '${reservation.status}'. Must be 'inquiry'.`,
       409,
     )
+  }
+
+  // ── 1b. Lote 7: estado de pago, vigencia e importe verificado en el servidor ──────────────────
+  if (reservation.payment_status === 'paid' || reservation.payment_status === 'paid_conflict') {
+    return jsonError('Reservation already paid', 409)
+  }
+  if (consultaVencida(reservation.created_at, reservation.notes)) {
+    return jsonError('Reservation expired: create a new one', 410)
+  }
+  const verificado = await totalVerificado(supabase, reservation)
+  if (!verificado.ok) {
+    console.error(`[CREATE-PAYMENT] Importe no verificable (${verificado.motivo}): reservation_id=${reservation_id}`)
+    return jsonError('Amount could not be verified', 422)
+  }
+  const amount = verificado.total
+  if (!mismoImporte(reservation.quoted_total, amount) || (amountCliente !== null && !mismoImporte(amountCliente, amount))) {
+    return new Response(JSON.stringify({ error: 'Price changed', code: 'price_changed', current_total: amount }), {
+      status: 409, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    })
+  }
+
+  // Reintento: si ya existe un enlace reciente para esta reserva, se devuelve el mismo (no se crean preferencias nuevas).
+  const creadoMs = reservation.payment_created_at ? new Date(reservation.payment_created_at).getTime() : NaN
+  if (reservation.payment_url && Number.isFinite(creadoMs) && Date.now() - creadoMs < 30 * 60 * 1000) {
+    console.log(`[CREATE-PAYMENT] Reutilizando enlace vigente: reservation_id=${reservation_id}`)
+    return jsonOk({ token: reservation.payment_id ?? null, url: reservation.payment_url, buy_order: reservation.payment_id ?? null, reused: true })
   }
 
   // ── 2. Prepare Mercado Pago preference ──────────────────────────────────

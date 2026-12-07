@@ -16,6 +16,7 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { registrarIntento, sanearCampoCliente, normalizarPais } from './attempt-log.ts'
+import { consultaVencida, totalVerificado, mismoImporte, esConflictoDeReserva, esViolacionUnica, alertarOperacion, huellaCorta } from '../_shared/reservas-pago.ts'
 
 const MP_API_ENDPOINT = 'https://api.mercadopago.com/v1/payments'
 
@@ -278,7 +279,7 @@ Deno.serve(async (req: Request) => {
   // ── 1. Fetch reservation and verify status ──────────────────────────────
   const { data: reservation, error: fetchErr } = await supabase
     .from('core_reservations')
-    .select('id, status, unit_id, check_in, check_out, quoted_total, core_units ( code )')
+    .select('id, status, unit_id, check_in, check_out, quoted_total, payment_status, payment_id, paid_amount, created_at, notes, core_units ( code )')
     .eq('id', reservation_id)
     .single()
 
@@ -286,6 +287,13 @@ Deno.serve(async (req: Request) => {
     console.error('Reservation not found:', reservation_id, fetchErr)
     await intento({ error_code: 'reservation_not_found' })
     return jsonError('Reservation not found', 404)
+  }
+
+  // Lote 7: un reintento o doble envío sobre una reserva YA pagada devuelve el resultado vigente, sin volver a cobrar,
+  // sin otro correo ni otro aviso a Karina.
+  if (reservation.status === 'confirmed' && reservation.payment_status === 'paid') {
+    await intento({ error_code: 'already_paid', error_message: 'Reintento sobre una reserva ya pagada' })
+    return jsonOk({ status: 'approved', payment_id: reservation.payment_id, amount: reservation.paid_amount ?? reservation.quoted_total, duplicate: true })
   }
 
   if (reservation.status !== 'inquiry') {
@@ -296,52 +304,37 @@ Deno.serve(async (req: Request) => {
     )
   }
 
-  // ── 2. Get authoritative payment amount (total de la reserva) ──────────
-  let quotedTotal: number = reservation.quoted_total || 0
+  // Un pago en curso (pendiente de acreditación) o ya aprobado pero en revisión no admite otro intento: evita doble cobro.
+  if (reservation.payment_status === 'pending' || reservation.payment_status === 'paid_conflict') {
+    await intento({ error_code: 'payment_in_progress', error_message: `payment_status=${reservation.payment_status}` })
+    return new Response(JSON.stringify({ error: 'A payment for this reservation is already in progress', code: 'payment_in_progress' }), {
+      status: 409, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    })
+  }
 
-  if (quotedTotal <= 0) {
-    console.warn('[PROCESS-PAYMENT] quoted_total null, usando precio primera noche como fallback para reservation:', reservation_id)
+  // Una consulta vencida ya no retiene las fechas: no se cobra sobre ella (el cliente debe iniciar una reserva nueva).
+  if (consultaVencida(reservation.created_at, reservation.notes)) {
+    await intento({ error_code: 'reservation_expired' })
+    return new Response(JSON.stringify({ error: 'Reservation expired: please start a new reservation', code: 'reservation_expired' }), {
+      status: 410, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    })
+  }
 
-    try {
-      // Try to fetch daily rate override for check_in date
-      const { data: dailyRate, error: rateErr } = await supabase
-        .from('core_unit_daily_rates')
-        .select('price')
-        .eq('unit_id', reservation.unit_id)
-        .eq('date', reservation.check_in)
-        .maybeSingle()
-
-      if (rateErr) {
-        console.warn('Error fetching daily rate:', rateErr)
-        quotedTotal = 0
-      } else if (dailyRate?.price) {
-        quotedTotal = dailyRate.price
-      } else {
-        // Fallback to base_price from unit
-        const { data: unit, error: unitErr } = await supabase
-          .from('core_units')
-          .select('base_price')
-          .eq('id', reservation.unit_id)
-          .single()
-
-        if (unitErr || !unit) {
-          console.error('Unit not found:', reservation.unit_id, unitErr)
-          await intento({ error_code: 'amount_unavailable', error_message: 'Unit not found' })
-          return jsonError('Unit not found', 404)
-        }
-
-        quotedTotal = unit.base_price || 0
-      }
-
-      if (quotedTotal <= 0) {
-        await intento({ error_code: 'amount_unavailable', error_message: 'Unable to determine payment amount' })
-        return jsonError('Unable to determine payment amount', 400)
-      }
-    } catch (e) {
-      console.error('Error fetching price:', e)
-      await intento({ error_code: 'amount_unavailable', error_message: 'Error calculating payment amount' })
-      return jsonError('Error calculating payment amount', 500)
-    }
+  // ── 2. Importe autorizado: SIEMPRE el que verifica el servidor con las tarifas de la base ──────
+  // Sin tarifa verificable no se cobra (antes se usaba el precio de la primera noche como respaldo). Si la tarifa cambió
+  // desde que se cotizó, no se cobra: se informa el total vigente para que el cliente lo acepte con una reserva nueva.
+  const verificado = await totalVerificado(supabase, reservation)
+  if (!verificado.ok) {
+    console.error(`[PROCESS-PAYMENT] Importe no verificable (${verificado.motivo}): reservation_id=${reservation_id}`)
+    await intento({ error_code: 'amount_unavailable', error_message: `No verificable: ${verificado.motivo}` })
+    return jsonError('Amount could not be verified', 422)
+  }
+  const quotedTotal: number = verificado.total
+  if (!mismoImporte(reservation.quoted_total, quotedTotal)) {
+    await intento({ error_code: 'price_changed', amount: quotedTotal })
+    return new Response(JSON.stringify({ error: 'Price changed', code: 'price_changed', current_total: quotedTotal }), {
+      status: 409, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    })
   }
 
   const unitCode = Array.isArray(reservation.core_units)
@@ -403,7 +396,7 @@ Deno.serve(async (req: Request) => {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${mpAccessToken}`,
-        'X-Idempotency-Key': reservation_id,
+        'X-Idempotency-Key': `${reservation_id}:${await huellaCorta(token)}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(paymentPayload),
@@ -491,28 +484,56 @@ Deno.serve(async (req: Request) => {
     updatePayload.paid_amount = quotedTotal
   }
 
-  // Guard atómico: solo actualiza si la reserva NO está ya 'confirmed'. Evita
-  // pisar/duplicar una confirmación que ya llegó por el webhook IPN de MP
-  // (confirm-payment) para este mismo pago — ver notifyKarinaConfirmed más abajo.
-  const { data: updatedRows, error: updateErr } = await supabase
+  // Guard atómico: solo se modifica una reserva que sigue en 'inquiry'. Una 'confirmed' (p. ej. ya confirmada por el webhook),
+  // 'blocked' o 'cancelled' nunca se pisa. Además el trigger de la base rechaza (23P01) confirmar una ocupación que ya tomó otra reserva.
+  let { data: updatedRows, error: updateErr } = await supabase
     .from('core_reservations')
     .update(updatePayload)
     .eq('id', reservation_id)
-    .neq('status', 'confirmed')
+    .eq('status', 'inquiry')
     .select('id')
 
-  const justConfirmed = dbStatus === 'confirmed' && (updatedRows?.length ?? 0) > 0
+  let enRevision: 'conflicto' | 'pago_duplicado' | 'estado_inesperado' | null = null
+  if (mpStatus === 'approved' && updateErr && esConflictoDeReserva(updateErr)) {
+    // Pago aprobado que NO puede confirmar la reserva porque las fechas ya las ocupa otra: queda identificado para resolución
+    // manual (reembolso o reubicación) y SIN ocupar la unidad por segunda vez.
+    enRevision = 'conflicto'
+    const r2 = await supabase.from('core_reservations')
+      .update({ status: 'inquiry', payment_status: 'paid_conflict', payment_method: 'mercadopago', payment_id: paymentId, paid_amount: Math.round(Number(paidAmount) || quotedTotal), payment_url: null })
+      .eq('id', reservation_id).eq('status', 'inquiry').select('id')
+    updateErr = r2.error
+    updatedRows = r2.data
+  } else if (mpStatus === 'approved' && updateErr && esViolacionUnica(updateErr)) {
+    enRevision = 'pago_duplicado'
+  } else if (mpStatus === 'approved' && !updateErr && (updatedRows?.length ?? 0) === 0) {
+    // Nadie modificó la reserva: ya estaba confirmada por el webhook (normal) o cambió de estado (cancelada, retenida…).
+    const { data: actual } = await supabase.from('core_reservations').select('status, payment_status').eq('id', reservation_id).maybeSingle()
+    if (!(actual?.status === 'confirmed' && actual?.payment_status === 'paid')) enRevision = 'estado_inesperado'
+  }
 
-  // ── 8. Send guest confirmation email (fire-and-forget) ────────────────────
-  if (mpStatus === 'approved') {
-    // Non-blocking email send; errors are logged but don't affect payment response
+  if (enRevision) {
+    console.error(`[PROCESS-PAYMENT] PAGO APROBADO EN REVISIÓN (${enRevision}): reservation_id=${reservation_id}, payment_id=${paymentId}`)
+    await alertarOperacion(
+      'Pago aprobado que requiere resolución manual',
+      `Reserva: ${reservation_id}
+Pago Mercado Pago: ${paymentId}
+Monto: ${paidAmount} CLP
+Motivo: ${enRevision}
+` +
+      'La reserva NO se confirmó automáticamente y no ocupa la unidad una segunda vez. Resolver a mano: reembolsar o reubicar al huésped.',
+    )
+  }
+
+  const justConfirmed = dbStatus === 'confirmed' && !enRevision && (updatedRows?.length ?? 0) > 0
+
+  // ── 8. Correo de confirmación al huésped (fire-and-forget) ─────────────────────────────────
+  // Solo con el pago realmente aplicado: ya sea por esta invocación o porque el webhook lo confirmó un instante antes.
+  if (mpStatus === 'approved' && !enRevision) {
     sendGuestConfirmationEmail(supabase, reservation_id, payer_email, paidAmount)
       .catch(err => console.error('[GUEST-EMAIL] Unhandled error:', err))
   }
 
-  // ── 8b. Notify Karina by WhatsApp (fire-and-forget) — solo la primera vez
-  // que esta reserva pasa a 'confirmed'/'paid', para no duplicar el mensaje
-  // si el webhook IPN de confirm-payment ya la confirmó antes.
+  // ── 8b. Aviso a Karina — solo la primera vez que la reserva pasa a 'confirmed'/'paid' (no si el webhook ya la confirmó) ──
   if (justConfirmed) {
     notifyKarinaConfirmed(
       Deno.env.get('SUPABASE_URL')!,
@@ -521,7 +542,7 @@ Deno.serve(async (req: Request) => {
     ).catch(err => console.error('[PROCESS-PAYMENT] Unhandled notify error:', err))
   }
 
-  if (updateErr) {
+  if (updateErr && !enRevision) {
     console.error('Failed to update reservation:', reservation_id, updateErr)
     // Still return success to client because the payment was processed
     console.warn('Returning payment result to client despite DB error — may need manual reconciliation')
@@ -540,7 +561,7 @@ Deno.serve(async (req: Request) => {
   })
 
   return jsonOk({
-    status: mpStatus === 'approved' ? 'approved' : mpStatus === 'in_process' || mpStatus === 'pending' ? 'pending' : mpStatus === 'rejected' ? 'rejected' : 'unknown',
+    status: enRevision ? 'pending' : mpStatus === 'approved' ? 'approved' : mpStatus === 'in_process' || mpStatus === 'pending' ? 'pending' : mpStatus === 'rejected' ? 'rejected' : 'unknown',
     payment_id: paymentId,
     amount: quotedTotal,
   })

@@ -12,6 +12,9 @@ export default function NewReservationModal({ isOpen, onClose, initialData, onSu
     const [phone, setPhone] = useState('')
     const [channelId, setChannelId] = useState('')
     const [notes, setNotes] = useState('')
+    // Lote 7: pago recibido fuera de la web (p. ej. enlace SumUp enviado por WhatsApp). Solo registra; no simula Mercado Pago.
+    const [pagoExterno, setPagoExterno] = useState('')
+    const [montoExterno, setMontoExterno] = useState('')
     const [saving, setSaving] = useState(false)
 
     useEffect(() => {
@@ -24,6 +27,8 @@ export default function NewReservationModal({ isOpen, onClose, initialData, onSu
         setPhone('')
         setChannelId('')
         setNotes('')
+        setPagoExterno('')
+        setMontoExterno('')
     }, [isOpen]) // eslint-disable-line
 
     useEffect(() => {
@@ -48,6 +53,9 @@ export default function NewReservationModal({ isOpen, onClose, initialData, onSu
         if (!checkOut) { toast.error('Seleccioná check-out'); return }
         if (checkOut <= checkIn) { toast.error('Check-out debe ser posterior al check-in'); return }
         if (type === 'direct' && !firstName.trim()) { toast.error('El nombre del huésped es obligatorio'); return }
+
+        const montoPagado = Number(String(montoExterno).replace(/[^\d]/g, ''))
+        if (type === 'direct' && pagoExterno && !(montoPagado > 0)) { toast.error('Ingresá el monto pagado en CLP'); return }
 
         setSaving(true)
         try {
@@ -79,8 +87,14 @@ export default function NewReservationModal({ isOpen, onClose, initialData, onSu
                 adults: 0,
                 children: 0,
                 notes: type === 'block' ? (notes.trim() || 'Bloqueo manual') : (notes.trim() || null),
+                // Pago externo: método propio (nunca 'mercadopago') y monto realmente recibido; sin payment_id de pasarela.
+                ...(type === 'direct' && pagoExterno ? { payment_status: 'paid', payment_method: `externo_${pagoExterno}`, paid_amount: montoPagado } : {}),
             })
-            if (error) throw new Error(error.message)
+            if (error) {
+                // Lote 7: la base rechaza una ocupación incompatible (23P01) con otra reserva o bloqueo.
+                if (error.code === '23P01' || /RESERVA_CONFLICTO/.test(error.message || '')) throw new Error('Esas fechas ya están ocupadas en esa unidad (reserva, consulta vigente o bloqueo). Revisá el calendario.')
+                throw new Error(error.message)
+            }
 
             toast.success(type === 'direct' ? 'Reserva creada' : 'Bloqueo creado')
             onClose()
@@ -169,6 +183,28 @@ export default function NewReservationModal({ isOpen, onClose, initialData, onSu
                                 <div>
                                     <label className={labelCls}>Teléfono</label>
                                     <input type="tel" value={phone} onChange={e => setPhone(e.target.value)} className={inputCls} placeholder="+56 9 ..." />
+                                </div>
+                                <div className="grid grid-cols-2 gap-3">
+                                    <div>
+                                        <label className={labelCls}>Pago recibido fuera de la web</label>
+                                        <select value={pagoExterno} onChange={e => setPagoExterno(e.target.value)} className={inputCls}>
+                                            <option value="">— Sin pago registrado —</option>
+                                            <option value="sumup">SumUp</option>
+                                            <option value="transferencia">Transferencia</option>
+                                            <option value="efectivo">Efectivo</option>
+                                            <option value="otro">Otro</option>
+                                        </select>
+                                    </div>
+                                    {pagoExterno && (
+                                        <div>
+                                            <label className={labelCls}>Monto pagado (CLP) *</label>
+                                            <input type="text" inputMode="numeric" value={montoExterno} onChange={e => setMontoExterno(e.target.value)} className={inputCls} placeholder="420000" />
+                                        </div>
+                                    )}
+                                </div>
+                                <div>
+                                    <label className={labelCls}>Notas</label>
+                                    <input type="text" value={notes} onChange={e => setNotes(e.target.value)} className={inputCls} placeholder="Ej.: cerrada por WhatsApp, enlace SumUp" />
                                 </div>
                                 {directChannels.length > 0 && (
                                     <div>

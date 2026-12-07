@@ -862,6 +862,11 @@ async function processReservaLista(
                 .single()
 
             if (insertErr || !newReservation) {
+                // Lote 7: la base rechaza (23P01) una ocupación incompatible: otra reserva tomó la unidad entre la verificación y el insert.
+                if (insertErr?.code === '23P01' || /RESERVA_CONFLICTO/.test(String(insertErr?.message ?? ''))) {
+                    console.warn(`[whatsapp-bot] processReservaLista: fechas ocupadas por otra reserva (conflicto atómico)`)
+                    return { success: false, reason: 'fechas_ocupadas' }
+                }
                 console.error(`[whatsapp-bot] processReservaLista: insert reservation error: ${errorSeguro(insertErr)}`)
                 return { success: false, reason: 'error_creando_reserva' }
             }
@@ -3410,6 +3415,12 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
                 )
                 assistantText += `\n\nComo tu llegada es muy pronto, esta reserva queda sujeta a la confirmación final de nuestro equipo. Si tienes alguna duda o prefieres confirmar directamente antes, puedes escribirle a Karina al ${karinasPhoneDisplay}. 😊`
             }
+        } else if (paymentResult.reason === 'fechas_ocupadas') {
+            // Lote 7: no se crea reserva ni enlace de pago; se informa y se ofrece revisar otras fechas (sin derivar: no es una falla).
+            console.warn(`[whatsapp-bot] ##RESERVA_LISTA## rechazada por fechas ocupadas conversation_id=${conversation.id}`)
+            assistantText += `
+
+Lo siento: esas fechas acaban de ser tomadas por otra reserva y no alcanzamos a registrar la tuya. ¿Quieres que revise otras fechas u otro alojamiento disponible?`
         } else if (paymentResult.reason === 'check_in_fecha_muy_lejana') {
             // ⚠️ Posible año mal inferido: pedir aclaración sin derivar a humano
             console.error(`[whatsapp-bot] Fecha muy lejana en ##RESERVA_LISTA## (posible año mal inferido) conversation_id=${conversation.id}`)

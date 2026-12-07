@@ -198,6 +198,12 @@ function CardPaymentForm({
                                 resultadoReportado = true
                                 trackPaymentResult({ result: 'http_error', http_status: res.status })
                                 const errData = await res.json()
+                                // Lote 7: la tarifa cambió desde la cotización → no se cobró nada; se informa el total vigente.
+                                if (errData.code === 'price_changed' && errData.current_total) {
+                                    onError(t('booking.errors.priceChanged', { amount: formatCLP(errData.current_total, lang) }))
+                                    setProcessing(false)
+                                    return
+                                }
                                 onError(t('booking.errors.paymentServer', { message: errData.error || t('booking.errors.paymentUnknown') }))
                                 setProcessing(false)
                                 return
@@ -736,7 +742,13 @@ export default function ReservationWidget({ unit }) {
             setPriceFirstNight(priceFirstNight)
             setStep(3)
         } catch (e) {
-            setError(t('booking.errors.createReservation', { message: e.message }))
+            // Lote 7: la base rechaza (23P01) una ocupación incompatible si otra reserva se adelantó entre la verificación y el insert.
+            if (/RESERVA_CONFLICTO/.test(e.message || '') || /23P01/.test(e.code || '')) {
+                setConflictMsg(t('booking.errors.justTaken'))
+                setStep(1)
+            } else {
+                setError(t('booking.errors.createReservation', { message: e.message }))
+            }
         } finally {
             enviandoRef.current = false
             setLoading(false)

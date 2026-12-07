@@ -378,6 +378,7 @@
             "noAmount": "The amount could not be determined. Contact us on WhatsApp.",
             "createReservation": "Error creating the reservation: {{message}}",
             "mpUnavailable": "Mercado Pago configuration is not available",
+            "priceChanged": "The rate for this stay changed to {{amount}}. You were not charged. Please select your dates again to accept the new price.",
             "paymentServer": "Error: {{message}}",
             "paymentUnknown": "unknown error",
             "paymentProcess": "Error processing the payment: {{message}}",
