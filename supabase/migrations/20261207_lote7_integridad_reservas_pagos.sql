@@ -1,4 +1,4 @@
--- ─── Lote 7 — Integridad de reservas y pagos ─────────────────────────────────
+-- ─── Lote 7 / 7B — Integridad de reservas y pagos ─────────────────────────────────
 -- PREPARADA, NO APLICADA. Probada contra PostgreSQL local (tests/lote7-integridad-sql.test.mjs).
 -- Aditiva y reversible (rollback: supabase/ops/lote7_rollback.sql). No cambia tarifas, políticas ni datos existentes.
 --
@@ -71,6 +71,11 @@ begin
         if v_total is null then
             raise exception 'TARIFA_NO_VERIFICABLE: no se puede verificar la tarifa de la estadía' using errcode = 'P0001';
         end if;
+        -- Lote 7B: si el navegador informa el total que el huésped aceptó y difiere del vigente, NO se crea la consulta: el huésped
+        -- debe aceptar el nuevo valor (nunca se cobra un importe distinto del aceptado).
+        if NEW.quoted_total is not null and abs(NEW.quoted_total - v_total) >= 0.5 then
+            raise exception 'PRECIO_CAMBIADO:%', v_total::bigint using errcode = 'P0001';
+        end if;
         NEW.quoted_total := v_total;
         NEW.quoted_currency := 'CLP';
         NEW.quoted_nights := NEW.check_out - NEW.check_in;
@@ -86,6 +91,11 @@ begin
         NEW.external_uid := null;
         NEW.external_calendar_id := null;
         NEW.external_provider := null;
+        -- Lote 7B: la vigencia de la consulta la fija el servidor; el navegador no puede adelantar/atrasar created_at ni
+        -- acortar la ventana con la marca interna de último momento.
+        NEW.created_at := now();
+        NEW.updated_at := now();
+        if NEW.notes is not null then NEW.notes := replace(NEW.notes, '[ULTIMO_MOMENTO]', ''); end if;
     end if;
 
     -- (a) Antisolapamiento. Importaciones iCal y estados que no ocupan la unidad quedan exentos.
@@ -105,6 +115,7 @@ begin
        and o.check_in < NEW.check_out
        and o.check_out > NEW.check_in
        and (o.status in ('confirmed', 'blocked')
+            or (o.status = 'inquiry' and o.payment_status = 'paid_conflict') -- pago aprobado en revisión: retiene hasta resolverse
             or (o.status = 'inquiry'
                 and o.created_at > now() - case when coalesce(o.notes, '') like '%[ULTIMO_MOMENTO]%' then interval '2 hours' else interval '4 hours' end))
      limit 1;
@@ -122,3 +133,156 @@ create trigger core_reservations_guard
 
 create unique index if not exists core_reservations_payment_id_unique
     on public.core_reservations (payment_id) where payment_id is not null;
+
+-- ─── Lote 7B — Derecho atómico a iniciar un cobro e incidencias de pago ──────────────────────────────────────────
+-- Una fila por reserva en core_payment_locks. Solo la manejan funciones SECURITY DEFINER ejecutables por service_role: sin
+-- acceso para anon/authenticated. Estados: en_curso (cobro con tarjeta en vuelo o enlace creándose), incierto (timeout/respuesta
+-- dudosa: hay que verificar en Mercado Pago antes de otro cobro), pendiente (MP aceptó y está por acreditar), enlace (preferencia
+-- emitida, vigente hasta expira_at), aprobado (pago aprobado: nunca otro cobro), liberado (rechazo definitivo/enlace vencido).
+create table if not exists public.core_payment_locks (
+    reservation_id uuid primary key references public.core_reservations(id) on delete cascade,
+    tipo text not null check (tipo in ('tarjeta', 'enlace')),
+    estado text not null check (estado in ('en_curso', 'incierto', 'pendiente', 'enlace', 'aprobado', 'liberado')),
+    payment_ref text,
+    expira_at timestamptz,
+    updated_at timestamptz not null default now()
+);
+alter table public.core_payment_locks enable row level security;
+revoke all on public.core_payment_locks from public, anon, authenticated;
+grant all on public.core_payment_locks to service_role;
+
+-- Incidencias de pago a conciliar a mano. SIN datos personales (solo identificadores, importes y motivo). RLS activa y sin
+-- política para anon/authenticated; el panel (is_admin) la lee si esa función existe.
+create table if not exists public.core_payment_incidents (
+    id uuid primary key default gen_random_uuid(),
+    created_at timestamptz not null default now(),
+    reservation_id uuid,
+    payment_id text not null,
+    motivo text not null,
+    monto numeric,
+    moneda text,
+    origen text,
+    detalle text,
+    resuelta_at timestamptz,
+    resolucion text,
+    unique (payment_id, motivo)
+);
+alter table public.core_payment_incidents enable row level security;
+revoke all on public.core_payment_incidents from public, anon, authenticated;
+grant all on public.core_payment_incidents to service_role;
+do $$ begin
+    if exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname = 'is_admin') then
+        execute 'grant select, update on public.core_payment_incidents to authenticated';
+        execute 'drop policy if exists rls_admin_incidents on public.core_payment_incidents';
+        execute 'create policy rls_admin_incidents on public.core_payment_incidents for all to authenticated using (public.is_admin()) with check (public.is_admin())';
+    end if;
+end $$;
+
+create or replace function public.core_pago_adquirir(p_res uuid, p_tipo text, p_ttl_segundos integer default 120)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    r record;
+    l record;
+    v_ahora timestamptz := clock_timestamp();
+    v_hold timestamptz;
+begin
+    if p_tipo not in ('tarjeta', 'enlace') then raise exception 'tipo de cobro invalido'; end if;
+    -- La fila de la reserva se bloquea: serializa a todos los que quieren cobrar la MISMA reserva (tarjeta o enlace).
+    select id, status, payment_status, created_at, notes into r from core_reservations where id = p_res for update;
+    if not found then return jsonb_build_object('ok', false, 'motivo', 'sin_reserva'); end if;
+    if r.status <> 'inquiry' then return jsonb_build_object('ok', false, 'motivo', 'estado_reserva', 'estado', r.status); end if;
+    if r.payment_status in ('paid', 'paid_conflict') then return jsonb_build_object('ok', false, 'motivo', 'ya_pagada'); end if;
+    v_hold := r.created_at + case when coalesce(r.notes, '') like '%[ULTIMO_MOMENTO]%' then interval '2 hours' else interval '4 hours' end;
+    if v_ahora >= v_hold then return jsonb_build_object('ok', false, 'motivo', 'vencida'); end if;
+
+    select * into l from core_payment_locks where reservation_id = p_res for update;
+    if not found then
+        insert into core_payment_locks (reservation_id, tipo, estado, expira_at, updated_at)
+        values (p_res, p_tipo, 'en_curso', v_ahora + make_interval(secs => p_ttl_segundos), v_ahora);
+        return jsonb_build_object('ok', true, 'hold_hasta', v_hold);
+    end if;
+
+    -- Un cobro «en curso» cuyo plazo venció sin resolverse es de resultado INCIERTO: no se asume que fracasó.
+    if l.estado = 'en_curso' and l.expira_at <= v_ahora then
+        update core_payment_locks set estado = 'incierto', updated_at = v_ahora where reservation_id = p_res;
+        l.estado := 'incierto'; l.updated_at := v_ahora;
+    end if;
+    if l.estado = 'enlace' and l.expira_at <= v_ahora then
+        update core_payment_locks set estado = 'liberado', updated_at = v_ahora where reservation_id = p_res;
+        l.estado := 'liberado';
+    end if;
+
+    if l.estado = 'liberado' then
+        update core_payment_locks set tipo = p_tipo, estado = 'en_curso', payment_ref = null,
+               expira_at = v_ahora + make_interval(secs => p_ttl_segundos), updated_at = v_ahora where reservation_id = p_res;
+        return jsonb_build_object('ok', true, 'hold_hasta', v_hold);
+    end if;
+    return jsonb_build_object('ok', false, 'motivo',
+        case l.estado when 'aprobado' then 'ya_pagada' when 'enlace' then 'enlace_vigente' else l.estado end,
+        'tipo', l.tipo, 'edad_s', extract(epoch from (v_ahora - l.updated_at))::int, 'ref', l.payment_ref);
+end;
+$$;
+
+-- p_modo 'reclamar': transición atómica incierto → en_curso tras comprobar en Mercado Pago que no hubo pago.
+-- p_modo 'propio': quien adquirió el derecho fija el resultado. 'webhook': avisos de Mercado Pago, que pueden llegar
+-- tarde o desordenados: nunca degradan un pago aprobado ni pisan un cobro en vuelo u otro pago distinto.
+create or replace function public.core_pago_marcar(p_res uuid, p_estado text, p_ref text default null, p_expira timestamptz default null, p_modo text default 'propio')
+returns text
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+    l record;
+    v_ahora timestamptz := clock_timestamp();
+begin
+    if p_estado not in ('en_curso', 'incierto', 'pendiente', 'enlace', 'aprobado', 'liberado') then raise exception 'estado invalido'; end if;
+    perform 1 from core_reservations where id = p_res for update;
+    select * into l from core_payment_locks where reservation_id = p_res for update;
+    if not found then return 'sin_lock'; end if;
+
+    if p_modo = 'reclamar' then
+        -- Un cobro de resultado incierto, ya aclarado como «sin pago», lo reclama UN solo solicitante (los demás ven en_curso).
+        if l.estado <> 'incierto' then return 'obsoleto'; end if;
+    elsif p_modo = 'webhook' then
+        if p_estado = 'aprobado' then
+            if l.estado = 'aprobado' and l.payment_ref is distinct from p_ref then return 'otro_pago'; end if;
+        else
+            if l.estado in ('en_curso', 'aprobado') then return 'obsoleto'; end if;
+            if l.payment_ref is not null and l.payment_ref <> p_ref then return 'obsoleto'; end if;
+            if l.estado = 'liberado' then return 'obsoleto'; end if;
+            if l.estado = 'enlace' and p_estado = 'liberado' then return 'enlace_conservado'; end if;
+        end if;
+    end if;
+    update core_payment_locks set estado = p_estado, payment_ref = coalesce(p_ref, payment_ref),
+           expira_at = coalesce(p_expira, expira_at), updated_at = v_ahora where reservation_id = p_res;
+    return 'ok';
+end;
+$$;
+
+create or replace function public.core_incidente_registrar(p_res uuid, p_payment_id text, p_motivo text, p_monto numeric default null,
+                                                           p_moneda text default null, p_origen text default null, p_detalle text default null)
+returns boolean
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare v_id uuid;
+begin
+    insert into core_payment_incidents (reservation_id, payment_id, motivo, monto, moneda, origen, detalle)
+    values (p_res, p_payment_id, p_motivo, p_monto, p_moneda, p_origen, left(p_detalle, 500))
+    on conflict (payment_id, motivo) do nothing returning id into v_id;
+    return v_id is not null; -- true solo la primera vez: las alertas no se repiten
+end;
+$$;
+
+revoke all on function public.core_pago_adquirir(uuid, text, integer) from public, anon, authenticated;
+revoke all on function public.core_pago_marcar(uuid, text, text, timestamptz, text) from public, anon, authenticated;
+revoke all on function public.core_incidente_registrar(uuid, text, text, numeric, text, text, text) from public, anon, authenticated;
+grant execute on function public.core_pago_adquirir(uuid, text, integer) to service_role;
+grant execute on function public.core_pago_marcar(uuid, text, text, timestamptz, text) to service_role;
+grant execute on function public.core_incidente_registrar(uuid, text, text, numeric, text, text, text) to service_role;

@@ -13,16 +13,21 @@ pg.types.setTypeParser(1700, v => Number(v))
 pg.types.setTypeParser(1184, v => new Date(v).toISOString())
 
 register('./bot-loader.mjs', import.meta.url)
-const FN = n => path.resolve(import.meta.dirname, `../../supabase/functions/${n}/index.ts`)
+// LOTE7B_FUNCIONES: carpeta con OTRA versión de supabase/functions (contrapruebas: demuestra que las pruebas detectan los defectos).
+const BASE_FN = process.env.LOTE7B_FUNCIONES || path.resolve(import.meta.dirname, '../../supabase/functions')
+const FN = n => path.resolve(BASE_FN, `${n}/index.ts`)
 
 const RELACIONES = { core_units: { fk: 'unit_id', tabla: 'core_units' }, core_guests: { fk: 'guest_id', tabla: 'core_guests' } }
 
 /** Cliente mínimo con la forma de supabase-js sobre una conexión pg. */
-export function clientePg(pgHarness) {
+export function clientePg(pgHarness, falla = null) {
     return {
         from(tabla) {
             const q = { tabla, accion: 'select', cols: '*', filtros: [], payload: null, orden: null, limite: null, uno: false, retorna: false }
             const run = async () => {
+                // inyección de fallos de la base (p. ej. «Supabase cae al actualizar la reserva»): falla(tabla, accion, payload) → error | undefined
+                const fallo = falla?.(q.tabla, q.accion, q.payload)
+                if (fallo) return { data: null, error: fallo }
                 const vals = []
                 const p = v => { vals.push(v); return '$' + vals.length }
                 const where = q.filtros.map(([op, c, v]) => {
@@ -86,14 +91,14 @@ let cargas = 0
 /**
  * Carga una Edge Function real. `mp` define cómo responde Mercado Pago: mp.crearPago(body, headers) / mp.consultarPago(id) / mp.crearPreferencia(body).
  */
-export async function cargarFuncion(nombre, pgHarness, { env = {}, mp = {} } = {}) {
+export async function cargarFuncion(nombre, pgHarness, { env = {}, mp = {}, falla = null } = {}) {
     const e = {
         SUPABASE_URL: 'http://db.local', SUPABASE_SERVICE_ROLE_KEY: 'service-test', MP_ACCESS_TOKEN: 'TEST-NO-REAL',
         MP_WEBHOOK_URL: 'http://hook.local', MP_RETURN_URL: 'http://web.local', RESEND_API_KEY: 're_test', JOSE_ALERT_EMAIL: 'jose@test.invalid', ...env,
     }
     let handler
     globalThis.Deno = { env: { get: k => e[k] }, serve: h => { handler = h } }
-    globalThis.__createClient = () => clientePg(pgHarness)
+    globalThis.__createClient = () => clientePg(pgHarness, falla)
     const real = globalThis.fetch
     const salidas = { mp: [], resend: [], twilio: [], notify: [], otros: [] }
     globalThis.fetch = async (url, init = {}) => {
@@ -101,6 +106,7 @@ export async function cargarFuncion(nombre, pgHarness, { env = {}, mp = {} } = {
         const body = init.body ? (() => { try { return JSON.parse(init.body) } catch { return init.body } })() : null
         const j = (o, status = 200) => new Response(JSON.stringify(o), { status })
         if (u === 'https://api.mercadopago.com/v1/payments' && init.method === 'POST') { salidas.mp.push({ tipo: 'crear_pago', body, headers: init.headers }); return mp.crearPago ? mp.crearPago(body, init.headers) : j({ id: 111, status: 'approved', transaction_amount: body.transaction_amount }) }
+        if (u.startsWith('https://api.mercadopago.com/v1/payments/search')) { salidas.mp.push({ tipo: 'buscar_pagos', url: u }); return mp.buscarPagos ? mp.buscarPagos(u) : j({ results: [] }) }
         if (u.startsWith('https://api.mercadopago.com/v1/payments/')) { const id = u.split('/').pop(); salidas.mp.push({ tipo: 'consultar_pago', id }); return mp.consultarPago(id) }
         if (u === 'https://api.mercadopago.com/checkout/preferences') { salidas.mp.push({ tipo: 'preferencia', body }); return mp.crearPreferencia ? mp.crearPreferencia(body) : j({ id: `pref-${salidas.mp.length}`, init_point: `https://mp.test/pay/${salidas.mp.length}` }, 201) }
         if (u.includes('api.resend.com')) { salidas.resend.push(body); return j({ id: 'em1' }) }

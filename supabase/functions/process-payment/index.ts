@@ -16,7 +16,10 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { registrarIntento, sanearCampoCliente, normalizarPais } from './attempt-log.ts'
-import { consultaVencida, totalVerificado, mismoImporte, esConflictoDeReserva, esViolacionUnica, alertarOperacion, huellaCorta } from '../_shared/reservas-pago.ts'
+import {
+  consultaVencida, totalVerificado, mismoImporte, esConflictoDeReserva, esViolacionUnica, alertarOperacion, huellaCorta,
+  adquirirCobro, marcarCobro, registrarIncidencia, buscarPagosMP, respuestaCobroNegado,
+} from '../_shared/reservas-pago.ts'
 
 const MP_API_ENDPOINT = 'https://api.mercadopago.com/v1/payments'
 
@@ -305,6 +308,7 @@ Deno.serve(async (req: Request) => {
   }
 
   // Un pago en curso (pendiente de acreditación) o ya aprobado pero en revisión no admite otro intento: evita doble cobro.
+  // (La protección atómica es el derecho de cobro de más abajo; esta lectura solo evita trabajo inútil.)
   if (reservation.payment_status === 'pending' || reservation.payment_status === 'paid_conflict') {
     await intento({ error_code: 'payment_in_progress', error_message: `payment_status=${reservation.payment_status}` })
     return new Response(JSON.stringify({ error: 'A payment for this reservation is already in progress', code: 'payment_in_progress' }), {
@@ -337,9 +341,9 @@ Deno.serve(async (req: Request) => {
     })
   }
 
-  const unitCode = Array.isArray(reservation.core_units)
-    ? reservation.core_units[0]?.code
-    : reservation.core_units?.code
+  // Tipado de la relación embebida (puede llegar como objeto o como arreglo): sin cambio funcional.
+  const unidadRel = reservation.core_units as { code?: string } | { code?: string }[] | null
+  const unitCode = Array.isArray(unidadRel) ? unidadRel[0]?.code : unidadRel?.code
 
   // ── 3. Prepare Mercado Pago payment payload ────────────────────────────
   const mpAccessToken = Deno.env.get('MP_ACCESS_TOKEN')
@@ -348,6 +352,147 @@ Deno.serve(async (req: Request) => {
   if (!mpAccessToken || !mpWebhookUrl) {
     console.error('Missing Mercado Pago configuration secrets')
     return jsonError('Server misconfiguration', 500)
+  }
+
+  // ── 3b. Lote 7B: derecho atómico a iniciar el cobro (persistente, en la base) ──────────────────
+  // Serializa a TODOS los que quieren cobrar esta reserva (otra tarjeta, otra pestaña, el enlace de pago). Si la base no
+  // responde, NO se cobra (falla cerrado).
+  const estadoCobro = { aclarado: null as null | { id: string; amount: number; currency: string; externalRef: string } }
+  const acq = await adquirirCobro(supabase, reservation_id, 'tarjeta', 120)
+  if (!acq.ok) {
+    if (acq.motivo !== 'incierto') {
+      await intento({ error_code: `payment_${acq.motivo}`, error_message: 'Cobro no autorizado por el bloqueo de pago' })
+      return respuestaCobroNegado(acq, corsHeaders)
+    }
+    // Un cobro anterior quedó de resultado incierto (timeout, corte): primero se averigua en Mercado Pago qué pasó.
+    const busqueda = await buscarPagosMP(mpAccessToken, reservation_id)
+    if (!busqueda.ok) {
+      await intento({ error_code: 'payment_uncertain', error_message: 'No se pudo verificar el cobro anterior' })
+      return respuestaCobroNegado({ motivo: 'incierto' }, corsHeaders)
+    }
+    const aprobado = busqueda.pagos.find(p => p.status === 'approved')
+    const enCurso = busqueda.pagos.find(p => ['pending', 'in_process', 'authorized'].includes(p.status))
+    if (aprobado) {
+      estadoCobro.aclarado = aprobado
+    } else if (enCurso) {
+      await marcarCobro(supabase, reservation_id, 'pendiente', { ref: enCurso.id })
+      await intento({ error_code: 'payment_in_progress', error_message: 'Cobro anterior pendiente en Mercado Pago' })
+      return jsonOk({ status: 'pending', payment_id: enCurso.id, amount: quotedTotal })
+    } else if ((acq.edadS ?? 0) < 60) {
+      await intento({ error_code: 'payment_uncertain', error_message: 'Cobro anterior reciente sin resultado' })
+      return respuestaCobroNegado({ motivo: 'incierto' }, corsHeaders)
+    } else {
+      // Sin pago en Mercado Pago (o solo rechazados/cancelados) y con margen de tiempo: un solo solicitante reclama el derecho.
+      const reclamo = await marcarCobro(supabase, reservation_id, 'en_curso', { expira: new Date(Date.now() + 120_000).toISOString(), modo: 'reclamar' })
+      if (reclamo !== 'ok') return respuestaCobroNegado({ motivo: 'en_curso' }, corsHeaders)
+    }
+  }
+
+  /**
+   * Resultado del cobro (de esta invocación o aclarado en Mercado Pago). Un pago aprobado NO equivale a una reserva confirmada:
+   * solo se informa «approved» y se envía el correo cuando se comprueba que ESE pago quedó asociado a la reserva confirmada.
+   */
+  const resolver = async (p: { paymentId: string; mpStatus: string; paidAmount: unknown; currency: unknown; extRef: unknown; statusCode: number; detail?: unknown; tipo?: unknown }): Promise<Response> => {
+    const { paymentId, mpStatus, paidAmount } = p
+    const registrar = () => intento({
+      mp_http_status: p.statusCode, mp_status: mpStatus, mp_status_detail: p.detail, mp_payment_id: paymentId, payment_type_id: p.tipo, amount: quotedTotal,
+    })
+
+    // ── Estados no aprobados ─────────────────────────────────────────
+    if (mpStatus !== 'approved') {
+      const paymentStatus = mpStatus === 'in_process' || mpStatus === 'pending' ? 'pending' : mpStatus === 'rejected' ? 'failed' : 'unknown'
+      const { error: e1 } = await supabase.from('core_reservations')
+        .update({ status: 'inquiry', payment_status: paymentStatus, payment_method: 'mercadopago', payment_id: paymentId })
+        .eq('id', reservation_id).eq('status', 'inquiry')
+      if (e1) console.error('Failed to update reservation:', reservation_id, e1)
+      // rechazo definitivo → se puede reintentar; pendiente → bloquea otro cobro; estado desconocido → incierto (se verifica primero)
+      await marcarCobro(supabase, reservation_id, paymentStatus === 'failed' ? 'liberado' : paymentStatus === 'pending' ? 'pendiente' : 'incierto', { ref: paymentId })
+      console.log(`[PROCESS-PAYMENT] Pago procesado: reservation_id=${reservation_id}, payment_id=${paymentId}, status=${mpStatus}`)
+      await registrar()
+      return jsonOk({ status: paymentStatus === 'pending' ? 'pending' : mpStatus === 'rejected' ? 'rejected' : 'unknown', payment_id: paymentId, amount: quotedTotal })
+    }
+
+    // ── Aprobado: coherencia importe / moneda / referencia / identificador ──────────────────
+    const paidRounded = Number.isFinite(Number(paidAmount)) ? Math.round(Number(paidAmount)) : null
+    const coherente = mismoImporte(paidAmount, quotedTotal)
+      && String(p.currency ?? '').toUpperCase() === 'CLP'
+      && String(p.extRef ?? '') === reservation_id
+      && String(paymentId).length > 0
+
+    let enRevision: 'datos_incoherentes' | 'conflicto_de_fechas' | 'pago_duplicado' | 'segundo_pago_aprobado' | 'error_bd' | 'estado_inesperado' | 'no_verificado' | null = null
+    let justConfirmed = false
+
+    // Deja el pago aprobado identificado para resolución manual (reserva en 'inquiry' con payment_status 'paid_conflict').
+    const pasarARevision = async (conPaymentId: boolean) => {
+      const { data, error } = await supabase.from('core_reservations')
+        .update({ status: 'inquiry', payment_status: 'paid_conflict', payment_method: 'mercadopago', paid_amount: paidRounded, payment_url: null, ...(conPaymentId ? { payment_id: String(paymentId) } : {}) })
+        .eq('id', reservation_id).eq('status', 'inquiry').select('id')
+      if (error) console.error('[PROCESS-PAYMENT] No se pudo marcar paid_conflict:', error?.message)
+      return !error && (data?.length ?? 0) > 0
+    }
+
+    if (!coherente) {
+      enRevision = 'datos_incoherentes'
+      await pasarARevision(true)
+    } else {
+      const { data: filas, error: updateErr } = await supabase.from('core_reservations')
+        .update({ status: 'confirmed', payment_status: 'paid', payment_method: 'mercadopago', payment_id: String(paymentId), paid_amount: quotedTotal })
+        // Guard atómico: solo una reserva en 'inquiry' se modifica; el trigger rechaza (23P01) confirmar una ocupación ya tomada.
+        .eq('id', reservation_id).eq('status', 'inquiry').select('id')
+
+      if (updateErr && esConflictoDeReserva(updateErr)) { enRevision = 'conflicto_de_fechas'; await pasarARevision(true) }
+      else if (updateErr && esViolacionUnica(updateErr)) { enRevision = 'pago_duplicado' }
+      else if (updateErr) { enRevision = 'error_bd'; await pasarARevision(true) } // mejor esfuerzo: si la base falla, la incidencia/alerta lo cubre
+      else {
+        // Verificación explícita: se lee la reserva y se comprueba que ESTE pago quedó asociado a la reserva confirmada.
+        const { data: v, error: vErr } = await supabase.from('core_reservations').select('status, payment_status, payment_id').eq('id', reservation_id).maybeSingle()
+        const confirmada = !vErr && v?.status === 'confirmed' && v?.payment_status === 'paid' && String(v?.payment_id) === String(paymentId)
+        if (confirmada) justConfirmed = (filas?.length ?? 0) > 0
+        else if (!vErr && v?.status === 'confirmed' && v?.payment_id && String(v.payment_id) !== String(paymentId)) enRevision = 'segundo_pago_aprobado'
+        else if (vErr) enRevision = 'no_verificado'
+        else enRevision = 'estado_inesperado'
+      }
+    }
+
+    // El dinero ya se cobró: pase lo que pase NO se autoriza otro cobro sobre esta reserva.
+    await marcarCobro(supabase, reservation_id, 'aprobado', { ref: String(paymentId) })
+
+    if (enRevision) {
+      console.error(`[PROCESS-PAYMENT] PAGO APROBADO EN REVISIÓN (${enRevision}): reservation_id=${reservation_id}, payment_id=${paymentId}`)
+      // Evidencia persistente en la base (no depende del correo); la alerta sale solo la primera vez que se registra.
+      const nueva = await registrarIncidencia(supabase, {
+        reservationId: reservation_id, paymentId: String(paymentId), motivo: enRevision, monto: paidRounded, moneda: String(p.currency ?? ''), origen: 'process-payment',
+        detalle: `Pago aprobado por Mercado Pago no confirmado automáticamente (${enRevision}). Importe cotizado ${quotedTotal} CLP.`,
+      })
+      if (nueva !== false) {
+        await alertarOperacion(
+          'Pago aprobado que requiere resolución manual',
+          `Reserva: ${reservation_id}\nPago Mercado Pago: ${paymentId}\nMonto: ${paidAmount} ${String(p.currency ?? '')}\nMotivo: ${enRevision}\n` +
+          (nueva === null ? 'ATENCIÓN: no se pudo registrar la incidencia en la base; este aviso es la única constancia aparte de Mercado Pago (external_reference = id de la reserva).\n' : 'Evidencia registrada en core_payment_incidents.\n') +
+          'La reserva NO se confirmó automáticamente y no ocupa la unidad una segunda vez. Resolver a mano: reembolsar o reubicar al huésped.',
+        )
+      }
+      await registrar()
+      // Al cliente: el pago está en revisión (no «confirmada») y no debe pagar de nuevo.
+      return jsonOk({ status: 'pending', in_review: true, payment_id: paymentId, amount: quotedTotal })
+    }
+
+    // ── Pago realmente aplicado: correo al huésped y aviso a Karina ─────────────────────────────
+    sendGuestConfirmationEmail(supabase, reservation_id, payer_email, Number(paidAmount))
+      .catch(err => console.error('[GUEST-EMAIL] Unhandled error:', err))
+    if (justConfirmed) {
+      notifyKarinaConfirmed(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!, reservation_id)
+        .catch(err => console.error('[PROCESS-PAYMENT] Unhandled notify error:', err))
+    }
+    console.log(`[PROCESS-PAYMENT] Pago procesado: reservation_id=${reservation_id}, payment_id=${paymentId}, status=${mpStatus}`)
+    await registrar()
+    return jsonOk({ status: 'approved', payment_id: paymentId, amount: quotedTotal })
+  }
+
+  // Cobro ya aprobado en Mercado Pago, aclarado tras un resultado incierto: no se vuelve a cobrar.
+  if (estadoCobro.aclarado) {
+    const a = estadoCobro.aclarado
+    return await resolver({ paymentId: a.id, mpStatus: 'approved', paidAmount: a.amount, currency: a.currency, extRef: a.externalRef, statusCode: 200 })
   }
 
   const paymentPayload: any = {
@@ -376,8 +521,6 @@ Deno.serve(async (req: Request) => {
     paymentPayload.issuer_id = issuer_id
   }
 
-  console.log(`[PROCESS-PAYMENT] Iniciando pago: reservation_id=${reservation_id}, amount=${quotedTotal}`)
-
   // Log mínimo del intento: NUNCA se loguea el token de tarjeta, el correo ni la
   // identificación del pagador (el payload completo ya no se imprime).
   console.log('[PROCESS-PAYMENT] Intento de pago:', JSON.stringify({
@@ -389,8 +532,19 @@ Deno.serve(async (req: Request) => {
     has_identification: Boolean(paymentPayload.payer?.identification),
   }))
 
+  // Resultado incierto (timeout, corte, respuesta ilegible o 5xx): el cobro pudo haberse realizado. NO se libera el derecho de cobro:
+  // el siguiente intento verifica primero en Mercado Pago.
+  const incierto = async (error_code: string, extra: Record<string, unknown> = {}) => {
+    await marcarCobro(supabase, reservation_id, 'incierto')
+    await intento({ error_code, amount: quotedTotal, ...extra })
+    return new Response(JSON.stringify({ error: 'Payment status uncertain: do not retry yet', code: 'payment_uncertain' }), {
+      status: 502, headers: { 'Content-Type': 'application/json', ...corsHeaders },
+    })
+  }
+
   // ── 4. Call Mercado Pago API ───────────────────────────────────────────
   let mpResponse: Response
+  let rawBodyText: string
   try {
     mpResponse = await fetch(MP_API_ENDPOINT, {
       method: 'POST',
@@ -400,30 +554,31 @@ Deno.serve(async (req: Request) => {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(paymentPayload),
+      signal: AbortSignal.timeout(25_000),
     })
+    // Se lee el body como texto crudo; ni el body ni los headers se imprimen (traen correo, identificación y datos de tarjeta).
+    rawBodyText = await mpResponse.text()
   } catch (e) {
-    console.error('Network error calling Mercado Pago:', e)
-    await intento({ error_code: 'mp_network', amount: quotedTotal })
-    return jsonError('Failed to connect to payment provider', 502)
+    console.error('Network error / timeout calling Mercado Pago:', (e as Error)?.name)
+    return await incierto('mp_network')
   }
 
   // ── 5. Handle Mercado Pago response ────────────────────────────────────
   const statusCode = mpResponse.status
-
-  // Leemos el body como texto crudo ANTES de intentar parsearlo. Solo se loguea
-  // el http_status real que devolvió Mercado Pago: ni el body ni los headers se
-  // imprimen (traen correo, identificación y datos parciales de la tarjeta).
-  const rawBodyText = await mpResponse.text()
   console.log(`[PROCESS-PAYMENT][DIAG] MP http_status real=${statusCode}`)
 
   let responseData: any
-
   try {
     responseData = JSON.parse(rawBodyText)
   } catch (e) {
-    console.error('Mercado Pago response parse error (status=' + statusCode + '):', e)
-    await intento({ error_code: 'mp_parse', mp_http_status: statusCode, amount: quotedTotal })
-    return jsonError('Invalid response from payment provider', 502)
+    console.error('Mercado Pago response parse error (status=' + statusCode + ')')
+    // Un 4xx ilegible no cobró; un 2xx/5xx ilegible puede haber cobrado.
+    if (statusCode >= 400 && statusCode < 500) {
+      await marcarCobro(supabase, reservation_id, 'liberado')
+      await intento({ error_code: 'mp_parse', mp_http_status: statusCode, amount: quotedTotal })
+      return jsonError('Invalid response from payment provider', 502)
+    }
+    return await incierto('mp_parse', { mp_http_status: statusCode })
   }
 
   if (!mpResponse.ok) {
@@ -433,12 +588,15 @@ Deno.serve(async (req: Request) => {
       cause: Array.isArray(responseData?.cause) ? responseData.cause.map((c: any) => ({ code: c?.code, description: c?.description })) : undefined,
     }))
     const primeraCausa = Array.isArray(responseData?.cause) ? responseData.cause[0] : null
-    await intento({
+    const errInfo = {
       mp_http_status: statusCode,
-      amount: quotedTotal,
       error_code: primeraCausa?.code != null ? String(primeraCausa.code) : null,
       error_message: primeraCausa?.description || responseData?.message || null,
-    })
+    }
+    if (statusCode >= 500) return await incierto(errInfo.error_code ?? 'mp_5xx', errInfo)
+    // Rechazo definitivo de la solicitud (4xx): no hubo cobro, se puede reintentar.
+    await marcarCobro(supabase, reservation_id, 'liberado')
+    await intento({ ...errInfo, amount: quotedTotal })
     const detail = responseData?.message || responseData?.cause?.[0]?.description || 'Unknown error'
     return jsonError(`Payment provider error: ${detail}`, 502)
   }
@@ -448,121 +606,11 @@ Deno.serve(async (req: Request) => {
 
   if (!paymentId || !mpStatus) {
     console.error('Mercado Pago response missing id or status; campos recibidos:', Object.keys(responseData ?? {}).join(','))
-    await intento({ error_code: 'mp_missing_fields', mp_http_status: statusCode, amount: quotedTotal })
-    return jsonError('Invalid payment provider response', 502)
+    return await incierto('mp_missing_fields', { mp_http_status: statusCode })
   }
 
-  const paidAmount = responseData.transaction_amount
-
-  // ── 6. Map Mercado Pago status to our database schema ──────────────────
-  let dbStatus: string
-  let paymentStatus: string
-
-  if (mpStatus === 'approved') {
-    dbStatus = 'confirmed'
-    paymentStatus = 'paid'
-  } else if (mpStatus === 'in_process' || mpStatus === 'pending') {
-    dbStatus = 'inquiry'
-    paymentStatus = 'pending'
-  } else if (mpStatus === 'rejected') {
-    dbStatus = 'inquiry'
-    paymentStatus = 'failed'
-  } else {
-    dbStatus = 'inquiry'
-    paymentStatus = 'unknown'
-  }
-
-  // ── 7. Update reservation with payment info ────────────────────────────
-  const updatePayload: any = {
-    status: dbStatus,
-    payment_status: paymentStatus,
-    payment_method: 'mercadopago',
-    payment_id: paymentId,
-  }
-
-  if (paymentStatus === 'paid') {
-    updatePayload.paid_amount = quotedTotal
-  }
-
-  // Guard atómico: solo se modifica una reserva que sigue en 'inquiry'. Una 'confirmed' (p. ej. ya confirmada por el webhook),
-  // 'blocked' o 'cancelled' nunca se pisa. Además el trigger de la base rechaza (23P01) confirmar una ocupación que ya tomó otra reserva.
-  let { data: updatedRows, error: updateErr } = await supabase
-    .from('core_reservations')
-    .update(updatePayload)
-    .eq('id', reservation_id)
-    .eq('status', 'inquiry')
-    .select('id')
-
-  let enRevision: 'conflicto' | 'pago_duplicado' | 'estado_inesperado' | null = null
-  if (mpStatus === 'approved' && updateErr && esConflictoDeReserva(updateErr)) {
-    // Pago aprobado que NO puede confirmar la reserva porque las fechas ya las ocupa otra: queda identificado para resolución
-    // manual (reembolso o reubicación) y SIN ocupar la unidad por segunda vez.
-    enRevision = 'conflicto'
-    const r2 = await supabase.from('core_reservations')
-      .update({ status: 'inquiry', payment_status: 'paid_conflict', payment_method: 'mercadopago', payment_id: paymentId, paid_amount: Math.round(Number(paidAmount) || quotedTotal), payment_url: null })
-      .eq('id', reservation_id).eq('status', 'inquiry').select('id')
-    updateErr = r2.error
-    updatedRows = r2.data
-  } else if (mpStatus === 'approved' && updateErr && esViolacionUnica(updateErr)) {
-    enRevision = 'pago_duplicado'
-  } else if (mpStatus === 'approved' && !updateErr && (updatedRows?.length ?? 0) === 0) {
-    // Nadie modificó la reserva: ya estaba confirmada por el webhook (normal) o cambió de estado (cancelada, retenida…).
-    const { data: actual } = await supabase.from('core_reservations').select('status, payment_status').eq('id', reservation_id).maybeSingle()
-    if (!(actual?.status === 'confirmed' && actual?.payment_status === 'paid')) enRevision = 'estado_inesperado'
-  }
-
-  if (enRevision) {
-    console.error(`[PROCESS-PAYMENT] PAGO APROBADO EN REVISIÓN (${enRevision}): reservation_id=${reservation_id}, payment_id=${paymentId}`)
-    await alertarOperacion(
-      'Pago aprobado que requiere resolución manual',
-      `Reserva: ${reservation_id}
-Pago Mercado Pago: ${paymentId}
-Monto: ${paidAmount} CLP
-Motivo: ${enRevision}
-` +
-      'La reserva NO se confirmó automáticamente y no ocupa la unidad una segunda vez. Resolver a mano: reembolsar o reubicar al huésped.',
-    )
-  }
-
-  const justConfirmed = dbStatus === 'confirmed' && !enRevision && (updatedRows?.length ?? 0) > 0
-
-  // ── 8. Correo de confirmación al huésped (fire-and-forget) ─────────────────────────────────
-  // Solo con el pago realmente aplicado: ya sea por esta invocación o porque el webhook lo confirmó un instante antes.
-  if (mpStatus === 'approved' && !enRevision) {
-    sendGuestConfirmationEmail(supabase, reservation_id, payer_email, paidAmount)
-      .catch(err => console.error('[GUEST-EMAIL] Unhandled error:', err))
-  }
-
-  // ── 8b. Aviso a Karina — solo la primera vez que la reserva pasa a 'confirmed'/'paid' (no si el webhook ya la confirmó) ──
-  if (justConfirmed) {
-    notifyKarinaConfirmed(
-      Deno.env.get('SUPABASE_URL')!,
-      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
-      reservation_id,
-    ).catch(err => console.error('[PROCESS-PAYMENT] Unhandled notify error:', err))
-  }
-
-  if (updateErr && !enRevision) {
-    console.error('Failed to update reservation:', reservation_id, updateErr)
-    // Still return success to client because the payment was processed
-    console.warn('Returning payment result to client despite DB error — may need manual reconciliation')
-  }
-
-  console.log(`[PROCESS-PAYMENT] Pago procesado: reservation_id=${reservation_id}, payment_id=${paymentId}, status=${mpStatus}`)
-
-  // Registro del intento al final: nunca antes de confirmar la reserva en la base.
-  await intento({
-    mp_http_status: statusCode,
-    mp_status: mpStatus,
-    mp_status_detail: responseData.status_detail,
-    mp_payment_id: paymentId,
-    payment_type_id: responseData.payment_type_id,
-    amount: quotedTotal,
-  })
-
-  return jsonOk({
-    status: enRevision ? 'pending' : mpStatus === 'approved' ? 'approved' : mpStatus === 'in_process' || mpStatus === 'pending' ? 'pending' : mpStatus === 'rejected' ? 'rejected' : 'unknown',
-    payment_id: paymentId,
-    amount: quotedTotal,
+  return await resolver({
+    paymentId: String(paymentId), mpStatus, paidAmount: responseData.transaction_amount, currency: responseData.currency_id,
+    extRef: responseData.external_reference, statusCode, detail: responseData.status_detail, tipo: responseData.payment_type_id,
   })
 })

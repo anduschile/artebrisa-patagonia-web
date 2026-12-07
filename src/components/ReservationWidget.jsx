@@ -743,8 +743,13 @@ export default function ReservationWidget({ unit }) {
             setStep(3)
         } catch (e) {
             // Lote 7: la base rechaza (23P01) una ocupación incompatible si otra reserva se adelantó entre la verificación y el insert.
+            const precioNuevo = /PRECIO_CAMBIADO:(\d+)/.exec(e.message || '')
             if (/RESERVA_CONFLICTO/.test(e.message || '') || /23P01/.test(e.code || '')) {
                 setConflictMsg(t('booking.errors.justTaken'))
+                setStep(1)
+            } else if (precioNuevo) {
+                // Lote 7B: la tarifa vigente difiere del total que el huésped aceptó: no se creó la reserva ni se cobró nada.
+                setError(t('booking.errors.priceChanged', { amount: formatCLP(Number(precioNuevo[1]), lang) }))
                 setStep(1)
             } else {
                 setError(t('booking.errors.createReservation', { message: e.message }))

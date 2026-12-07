@@ -22,7 +22,7 @@ before(async () => {
 }, { timeout: 120000 })
 after(async () => { await pg?.detener() })
 
-const limpiar = () => pg.root.query('truncate core_reservations, core_unit_daily_rates')
+const limpiar = () => pg.root.query('truncate core_reservations, core_unit_daily_rates cascade')
 const ins = (unit, a, b, { status = 'inquiry', extra = {}, role = 'service_role' } = {}) => {
     const cols = { unit_id: unit, guest_id: G, status, check_in: dia(a), check_out: dia(b), ...extra }
     const k = Object.keys(cols)
@@ -80,7 +80,9 @@ test('estados que ocupan: confirmed, blocked (manual) y inquiry vigente; no ocup
 test('4. el rol anónimo no puede fijar importe, pago ni origen: el servidor los reemplaza', async () => {
     await limpiar()
     await pg.root.query('insert into core_unit_daily_rates (unit_id,date,price) values ($1,$2,150000)', [U1, dia(10)])
-    const r = await ins(U1, 10, 12, { role: 'anon', extra: { quoted_total: 1, quoted_nights: 99, payment_status: 'paid', paid_amount: 999999, payment_id: 'FAKE', payment_method: 'mercadopago', external_source: 'ical', external_uid: 'x' } })
+    const manip = await ins(U1, 10, 12, { role: 'anon', extra: { quoted_total: 1 } })
+    assert.match(String(manip.error), /PRECIO_CAMBIADO:250000/, 'un total aceptado distinto del vigente no crea la consulta')
+    const r = await ins(U1, 10, 12, { role: 'anon', extra: { quoted_total: 250000, quoted_nights: 99, payment_status: 'paid', paid_amount: 999999, payment_id: 'FAKE', payment_method: 'mercadopago', external_source: 'ical', external_uid: 'x' } })
     assert.ok(r.ok, r.error)
     const f = (await pg.consulta('select * from core_reservations where id = $1', [r.rows[0].id], { role: 'service_role' })).rows[0]
     assert.equal(Number(f.quoted_total), 150000 + 100000, 'tarifa especial + base')

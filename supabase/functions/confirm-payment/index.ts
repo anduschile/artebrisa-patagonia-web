@@ -33,7 +33,7 @@
 // ──────────────────────────────────────────────────────────────────────────
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { esConflictoDeReserva, esViolacionUnica } from '../_shared/reservas-pago.ts'
+import { esConflictoDeReserva, esViolacionUnica, consultaVencida, marcarCobro, registrarIncidencia } from '../_shared/reservas-pago.ts'
 
 const MP_API_ENDPOINT = 'https://api.mercadopago.com/v1/payments'
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -453,6 +453,18 @@ async function handleWebhook(req: Request, supabase: any, mpAccessToken: string)
       return jsonOk()
     }
 
+    // Lote 7B: aviso antiguo, fuera de orden o de OTRO intento de pago: no se aplica. El derecho de cobro de la base decide:
+    // un cobro en vuelo, un pago aprobado o un pago distinto del vigente nunca se pisan con avisos viejos.
+    let conservarEnlace = false
+    if (paymentStatus === 'pending' || paymentStatus === 'failed' || paymentStatus === 'cancelled_by_user') {
+      const m = await marcarCobro(supabase, externalRef, paymentStatus === 'pending' ? 'pendiente' : 'liberado', { ref: String(paymentId), modo: 'webhook' })
+      if (m === 'obsoleto' || m === 'otro_pago') {
+        console.log(`[CONFIRM-PAYMENT] Aviso ${mpStatus} del pago ${paymentId} ignorado (obsoleto o de otro intento): ref=${externalRef}`)
+        return jsonOk()
+      }
+      conservarEnlace = m === 'enlace_conservado'
+    }
+
     console.log(`[CONFIRM-PAYMENT] Webhook update: ref=${externalRef}, db_status=inquiry, payment_status=${paymentStatus}`)
 
     // Guard atómico: solo toca reservas que siguen en 'inquiry'. Una reserva 'confirmed' (pago ya
@@ -464,7 +476,7 @@ async function handleWebhook(req: Request, supabase: any, mpAccessToken: string)
       .update({
         status: 'inquiry',
         payment_status: paymentStatus,
-        payment_url: null,
+        ...(conservarEnlace ? {} : { payment_url: null }), // un rechazo en un enlace vigente no lo invalida: el huésped puede reintentar con él
         payment_method: 'mercadopago',
       })
       .eq('id', externalRef)
@@ -495,10 +507,12 @@ async function handleWebhook(req: Request, supabase: any, mpAccessToken: string)
 async function handleApprovedPayment(supabase: any, paymentData: any, externalRef: string): Promise<Response> {
   const paidAmount = paymentData.transaction_amount
   const paidCurrency = paymentData.currency_id
+  const pid = String(paymentData.id)
+  const paidRounded = Number.isFinite(Number(paidAmount)) ? Math.round(Number(paidAmount)) : null
 
   const { data: reservation, error: reservationErr } = await supabase
     .from('core_reservations')
-    .select('id, status, payment_status, quoted_total, quoted_currency')
+    .select('id, status, payment_status, payment_id, quoted_total, quoted_currency, created_at, notes')
     .eq('id', externalRef)
     .maybeSingle()
 
@@ -508,50 +522,64 @@ async function handleApprovedPayment(supabase: any, paymentData: any, externalRe
     return new Response(JSON.stringify({ ok: false }), { status: 500, headers: { 'Content-Type': 'application/json' } })
   }
 
+  // Lote 7B: toda incidencia se guarda en la base (evidencia persistente, sin datos personales) y se alerta UNA sola vez
+  // (el aviso repetido del mismo pago y motivo no vuelve a alertar). No hay reembolsos automáticos.
+  const incidencia = async (motivo: string, asunto: string, explicacion: string, reservationId: string | null = externalRef) => {
+    const nueva = await registrarIncidencia(supabase, {
+      reservationId, paymentId: pid, motivo, monto: paidRounded, moneda: String(paidCurrency ?? ''), origen: 'confirm-payment', detalle: explicacion,
+    })
+    console.error(`[CONFIRM-PAYMENT] INCIDENCIA DE PAGO (${motivo}): reservation_id=${externalRef}, payment_id=${pid}, nueva=${nueva}`)
+    if (nueva === false) return
+    const detalle = `Reserva: ${externalRef}\nPago Mercado Pago: ${pid}\nMonto pagado: ${paidAmount} ${paidCurrency}\nMotivo: ${motivo}\n` +
+      `${explicacion}\n` + (nueva === null ? 'ATENCIÓN: no se pudo registrar la incidencia en la base; este aviso y Mercado Pago son la única constancia.\n' : 'Evidencia registrada en core_payment_incidents.\n') +
+      'No se hicieron reembolsos ni cambios de ocupación automáticos.'
+    await Promise.allSettled([alertJose(asunto, detalle), alertKarina(detalle)])
+  }
+
   if (!reservation) {
-    console.error(`[CONFIRM-PAYMENT] Pago aprobado sin reserva: ref=${externalRef}`)
-    await alertJose(
-      'Pago aprobado sin reserva asociada',
-      `Mercado Pago aprobó el pago ${paymentData.id} (${paidAmount} ${paidCurrency}) con external_reference ${externalRef}, pero esa reserva no existe. Revisar en Mercado Pago.`,
-    )
+    await incidencia('sin_reserva', 'Pago aprobado sin reserva asociada', `external_reference ${externalRef} no corresponde a ninguna reserva. Revisar en Mercado Pago.`, null)
     return jsonOk()
   }
 
   const verdict = classifyApprovedPayment(paymentData, reservation)
+  const mismoPago = reservation.payment_id != null && String(reservation.payment_id) === pid
 
-  // Reserva ya confirmada: nunca se modifica (guard). Un reintento del mismo pago es silencioso.
+  // Reserva ya confirmada: nunca se modifica (guard). El MISMO pago repetido es silencioso (idempotente); un pago aprobado
+  // DISTINTO (aunque el importe sea idéntico) es una incidencia: el huésped pagó dos veces.
   if (reservation.status === 'confirmed') {
-    if (verdict.kind !== 'ok') {
-      await alertJose(
-        'Pago aprobado con monto distinto sobre una reserva ya confirmada',
-        `Reserva ${externalRef} (confirmada, no se modificó). Pago ${paymentData.id}: ${verdict.reason}. Pagado: ${paidAmount} ${paidCurrency}. Esperado: ${reservation.quoted_total} ${reservation.quoted_currency}.`,
-      )
+    if (mismoPago) {
+      if (verdict.kind !== 'ok') {
+        await alertJose(
+          'Pago aprobado con monto distinto sobre una reserva ya confirmada',
+          `Reserva ${externalRef} (confirmada, no se modificó). Pago ${paymentData.id}: ${verdict.reason}. Pagado: ${paidAmount} ${paidCurrency}. Esperado: ${reservation.quoted_total} ${reservation.quoted_currency}.`,
+        )
+      }
+      return jsonOk()
     }
+    await incidencia('segundo_pago_aprobado', 'Segundo pago aprobado sobre una reserva ya confirmada',
+      `La reserva ya estaba confirmada con otro pago (${reservation.payment_id ?? 'sin id'}). Probable pago doble: reembolsar uno de los dos.`)
     return jsonOk()
   }
 
-  // Reserva ya retenida por un pago bajo revisión: reintento o aviso duplicado, no se repite nada.
-  if (reservation.status === HOLD_STATUS && HOLD_PAYMENT_STATUSES.includes(reservation.payment_status)) {
-    console.log(`[CONFIRM-PAYMENT] Reserva ${externalRef} ya retenida (${reservation.payment_status}); aviso ignorado`)
+  // Reserva ya retenida por un pago bajo revisión, o con un pago aprobado en revisión (paid_conflict).
+  const enRevision = (reservation.status === HOLD_STATUS && HOLD_PAYMENT_STATUSES.includes(reservation.payment_status))
+    || (reservation.status === 'inquiry' && reservation.payment_status === 'paid_conflict')
+  if (enRevision) {
+    if (mismoPago || reservation.payment_id == null) {
+      console.log(`[CONFIRM-PAYMENT] Reserva ${externalRef} ya en revisión (${reservation.payment_status}); aviso del mismo pago ignorado`)
+      return jsonOk()
+    }
+    await incidencia('segundo_pago_aprobado', 'Segundo pago aprobado sobre una reserva con un pago en revisión',
+      `La reserva ya tiene el pago ${reservation.payment_id} en revisión (${reservation.payment_status}). Conciliar ambos pagos a mano.`)
     return jsonOk()
   }
 
-  // Lote 7: pago aprobado ya identificado para resolución manual (conflicto de fechas): reintento o aviso duplicado, no se repite nada.
-  if (reservation.status === 'inquiry' && reservation.payment_status === 'paid_conflict') {
-    console.log(`[CONFIRM-PAYMENT] Reserva ${externalRef} ya en revisión (paid_conflict); aviso ignorado`)
-    return jsonOk()
-  }
-
-  // Solo una reserva en 'inquiry' puede confirmarse o retenerse automáticamente.
+  // Cancelada, bloqueada u otro estado: el pago no genera ninguna ocupación; queda la evidencia y la alerta.
   if (reservation.status !== 'inquiry') {
-    await alertJose(
-      'Pago aprobado sobre una reserva que no está en consulta',
-      `Reserva ${externalRef} está en estado '${reservation.status}' y no se modificó. Pago ${paymentData.id}: ${paidAmount} ${paidCurrency}. Esperado: ${reservation.quoted_total} ${reservation.quoted_currency}. Revisar a mano.`,
-    )
+    await incidencia(`pago_sobre_reserva_${reservation.status}`, 'Pago aprobado sobre una reserva que no está en consulta',
+      `La reserva está en estado '${reservation.status}' y no se modificó. Esperado: ${reservation.quoted_total} ${reservation.quoted_currency}. Reembolsar o reubicar.`)
     return jsonOk()
   }
-
-  const paidRounded = Number.isFinite(Number(paidAmount)) ? Math.round(Number(paidAmount)) : null
 
   if (verdict.kind === 'ok') {
     console.log(`[CONFIRM-PAYMENT] Webhook update: ref=${externalRef}, db_status=confirmed, payment_status=paid`)
@@ -563,33 +591,27 @@ async function handleApprovedPayment(supabase: any, paymentData: any, externalRe
         payment_url: null,
         payment_method: 'mercadopago',
         paid_amount: paidRounded,
-        payment_id: String(paymentData.id),
+        payment_id: pid,
       })
       .eq('id', externalRef)
       .eq('status', 'inquiry')
       .select('id')
 
-    // Lote 7: la base rechaza confirmar una ocupación que ya tomó otra reserva (p. ej. pago tardío sobre una consulta vencida)
-    // o aplicar la misma operación de pago a dos reservas. En ambos casos el pago queda IDENTIFICADO para resolución manual,
-    // sin segunda reserva, y se responde 200 (reintentar no cambiaría nada).
+    // La base rechaza confirmar una ocupación que ya tomó otra reserva (p. ej. pago tardío sobre una consulta vencida) o
+    // aplicar la misma operación de pago a dos reservas. El pago queda IDENTIFICADO, sin segunda reserva; se responde 200.
     if (updateErr && (esConflictoDeReserva(updateErr) || esViolacionUnica(updateErr))) {
       const motivo = esConflictoDeReserva(updateErr) ? 'conflicto_de_fechas' : 'pago_ya_aplicado_a_otra_reserva'
-      console.error(`[CONFIRM-PAYMENT] PAGO APROBADO EN REVISIÓN (${motivo}): reservation_id=${externalRef}, payment_id=${paymentData.id}`)
-      let marcado = false
+      let marcado = true
       if (motivo === 'conflicto_de_fechas') {
         const { data: r2 } = await supabase.from('core_reservations')
-          .update({ payment_status: 'paid_conflict', payment_url: null, payment_method: 'mercadopago', paid_amount: paidRounded, payment_id: String(paymentData.id) })
+          .update({ payment_status: 'paid_conflict', payment_url: null, payment_method: 'mercadopago', paid_amount: paidRounded, payment_id: pid })
           .eq('id', externalRef).eq('status', 'inquiry').select('id')
         marcado = (r2?.length ?? 0) > 0
       }
-      if (motivo !== 'conflicto_de_fechas' || marcado) {
-        const detalle = `Reserva: ${externalRef}
-Pago Mercado Pago: ${paymentData.id}
-Monto pagado: ${paidAmount} ${paidCurrency}
-Motivo: ${motivo}
-` +
-          'La reserva NO se confirmó automáticamente ni ocupa la unidad una segunda vez. Resolver a mano: reembolsar o reubicar al huésped.'
-        await Promise.allSettled([alertJose('Pago aprobado que requiere resolución manual', detalle), alertKarina(detalle)])
+      await marcarCobro(supabase, externalRef, 'aprobado', { ref: pid, modo: 'webhook' })
+      if (marcado) {
+        await incidencia(motivo, 'Pago aprobado que requiere resolución manual',
+          'La reserva NO se confirmó automáticamente ni ocupa la unidad una segunda vez. Resolver a mano: reembolsar o reubicar al huésped.')
       }
       return jsonOk()
     }
@@ -600,13 +622,25 @@ Motivo: ${motivo}
       return new Response(JSON.stringify({ ok: false }), { status: 500, headers: { 'Content-Type': 'application/json' } })
     }
 
+    if ((updatedRows?.length ?? 0) === 0) {
+      // Otro proceso cambió la reserva entre la lectura y la actualización: si ya quedó con ESTE pago, es normal; si no, incidencia.
+      const { data: actual } = await supabase.from('core_reservations').select('status, payment_id').eq('id', externalRef).maybeSingle()
+      if (!(actual?.status === 'confirmed' && String(actual?.payment_id) === pid)) {
+        await incidencia('estado_inesperado', 'Pago aprobado sobre una reserva que cambió de estado', `Estado actual: ${actual?.status ?? 'desconocido'}. Revisar a mano.`)
+      }
+      return jsonOk()
+    }
+
+    await marcarCobro(supabase, externalRef, 'aprobado', { ref: pid, modo: 'webhook' })
     // Aviso a Karina solo la primera vez que la reserva pasa a 'confirmed' (ver guard arriba).
-    if ((updatedRows?.length ?? 0) > 0) {
-      notifyKarinaConfirmed(
-        Deno.env.get('SUPABASE_URL')!,
-        Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
-        externalRef,
-      ).catch(err => console.error('[CONFIRM-PAYMENT] Unhandled notify error:', err))
+    notifyKarinaConfirmed(
+      Deno.env.get('SUPABASE_URL')!,
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!,
+      externalRef,
+    ).catch(err => console.error('[CONFIRM-PAYMENT] Unhandled notify error:', err))
+    // Pago tardío (la consulta ya había vencido pero las fechas seguían libres): se confirma y queda constancia.
+    if (consultaVencida(reservation.created_at, reservation.notes)) {
+      await incidencia('pago_tardio_confirmado', 'Pago tardío confirmado', 'La consulta ya había vencido pero las fechas seguían libres; se confirmó. Solo informativo.')
     }
     console.log(`[CONFIRM-PAYMENT] Webhook processed: reservation_id=${externalRef}, status=confirmed`)
     return jsonOk()
@@ -622,6 +656,7 @@ Motivo: ${motivo}
       payment_url: null,
       payment_method: 'mercadopago',
       paid_amount: paidRounded,
+      payment_id: pid,
     })
     .eq('id', externalRef)
     .eq('status', 'inquiry')
@@ -638,6 +673,10 @@ Motivo: ${motivo}
 
   // Alertas solo si ESTA invocación realizó el cambio (los reintentos concurrentes no duplican).
   if ((heldRows?.length ?? 0) > 0) {
+    await marcarCobro(supabase, externalRef, 'aprobado', { ref: pid, modo: 'webhook' })
+    await registrarIncidencia(supabase, {
+      reservationId: externalRef, paymentId: pid, motivo: verdict.kind, monto: paidRounded, moneda: String(paidCurrency ?? ''), origen: 'confirm-payment', detalle: verdict.reason,
+    })
     const detail =
       `Reserva: ${externalRef}\nPago Mercado Pago: ${paymentData.id}\n` +
       `Monto esperado: ${reservation.quoted_total ?? 'sin cotización'} ${reservation.quoted_currency ?? ''}\n` +

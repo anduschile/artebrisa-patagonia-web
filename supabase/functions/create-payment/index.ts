@@ -16,7 +16,7 @@
 // ──────────────────────────────────────────────────────────────────────────
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { consultaVencida, totalVerificado, mismoImporte } from '../_shared/reservas-pago.ts'
+import { consultaVencida, totalVerificado, mismoImporte, finConsulta, adquirirCobro, marcarCobro, respuestaCobroNegado } from '../_shared/reservas-pago.ts'
 
 const MP_API_ENDPOINT = 'https://api.mercadopago.com/checkout/preferences'
 
@@ -111,11 +111,25 @@ Deno.serve(async (req: Request) => {
     })
   }
 
-  // Reintento: si ya existe un enlace reciente para esta reserva, se devuelve el mismo (no se crean preferencias nuevas).
-  const creadoMs = reservation.payment_created_at ? new Date(reservation.payment_created_at).getTime() : NaN
-  if (reservation.payment_url && Number.isFinite(creadoMs) && Date.now() - creadoMs < 30 * 60 * 1000) {
-    console.log(`[CREATE-PAYMENT] Reutilizando enlace vigente: reservation_id=${reservation_id}`)
-    return jsonOk({ token: reservation.payment_id ?? null, url: reservation.payment_url, buy_order: reservation.payment_id ?? null, reused: true })
+  // ── 1c. Lote 7B: derecho atómico a emitir el enlace (persistente, en la base) ──────────────────
+  // Un solo enlace por reserva: solicitudes simultáneas, un cobro con tarjeta en curso, un pago pendiente o de resultado incierto
+  // lo impiden. Si la base no responde, NO se emite el enlace (falla cerrado).
+  const reutilizar = async (): Promise<Response | null> => {
+    const { data: actual } = await supabase.from('core_reservations').select('payment_url, payment_id').eq('id', reservation_id).maybeSingle()
+    if (!actual?.payment_url) return null
+    return jsonOk({ token: actual.payment_id ?? null, url: actual.payment_url, buy_order: actual.payment_id ?? null, reused: true })
+  }
+  const acq = await adquirirCobro(supabase, reservation_id, 'enlace', 60)
+  if (!acq.ok) {
+    if (acq.tipo === 'enlace' && (acq.motivo === 'enlace_vigente' || acq.motivo === 'en_curso')) {
+      // Enlace ya emitido, o emitiéndose en este instante por otra solicitud: se entrega el mismo (espera breve si aún se crea).
+      for (let i = 0; i < (acq.motivo === 'en_curso' ? 8 : 1); i++) {
+        const r = await reutilizar()
+        if (r) { console.log(`[CREATE-PAYMENT] Reutilizando enlace vigente: reservation_id=${reservation_id}`); return r }
+        await new Promise(res => setTimeout(res, 400))
+      }
+    }
+    return respuestaCobroNegado(acq, corsHeaders)
   }
 
   // ── 2. Prepare Mercado Pago preference ──────────────────────────────────
@@ -125,9 +139,12 @@ Deno.serve(async (req: Request) => {
 
   if (!mpAccessToken || !mpWebhookUrl) {
     console.error('Missing Mercado Pago configuration secrets')
+    await marcarCobro(supabase, reservation_id, 'liberado')
     return jsonError('Server misconfiguration', 500)
   }
 
+  // El enlace vence cuando vence la retención de fechas de la reserva: nunca queda un enlace pagable sobre fechas ya liberadas.
+  const finMs = finConsulta(reservation.created_at, reservation.notes)
   const preferencePayload = {
     items: [
       {
@@ -142,6 +159,7 @@ Deno.serve(async (req: Request) => {
       failure: `${mpReturnUrl}/reserva/confirmar?status=failed`,
       pending: `${mpReturnUrl}/reserva/confirmar?status=pending`,
     },
+    ...(finMs ? { expires: true, expiration_date_from: new Date().toISOString(), expiration_date_to: new Date(finMs).toISOString() } : {}),
     auto_return: 'approved',
     external_reference: reservation_id,
     notification_url: mpWebhookUrl,
@@ -168,6 +186,7 @@ Deno.serve(async (req: Request) => {
     })
   } catch (e) {
     console.error('Network error calling Mercado Pago:', e)
+    await marcarCobro(supabase, reservation_id, 'liberado')
     return jsonError('Failed to connect to payment provider', 502)
   }
 
@@ -179,12 +198,14 @@ Deno.serve(async (req: Request) => {
     responseData = await mpResponse.json()
   } catch (e) {
     console.error('Mercado Pago response parse error (status=' + statusCode + '):', e)
+    await marcarCobro(supabase, reservation_id, 'liberado')
     return jsonError('Invalid response from payment provider', 502)
   }
 
   if (!mpResponse.ok) {
     console.error(`Mercado Pago error (status=${statusCode}):`, JSON.stringify(responseData))
     const detail = responseData?.message || responseData?.cause?.[0]?.description || 'Unknown error'
+    await marcarCobro(supabase, reservation_id, 'liberado')
     return jsonError(`Payment provider error: ${detail}`, 502)
   }
 
@@ -193,6 +214,7 @@ Deno.serve(async (req: Request) => {
 
   if (!preferenceId || !initPoint) {
     console.error('Mercado Pago response missing id or init_point:', JSON.stringify(responseData))
+    await marcarCobro(supabase, reservation_id, 'liberado')
     return jsonError('Invalid payment provider response', 502)
   }
 
@@ -206,6 +228,9 @@ Deno.serve(async (req: Request) => {
       payment_created_at: new Date().toISOString(),
     })
     .eq('id', reservation_id)
+
+  // El enlace queda registrado como vigente hasta el fin de la retención de la reserva (compatible con su plazo de bloqueo).
+  await marcarCobro(supabase, reservation_id, 'enlace', { ref: String(preferenceId), expira: finMs ? new Date(finMs).toISOString() : new Date(Date.now() + 30 * 60_000).toISOString() })
 
   if (updateErr) {
     console.error('Failed to update reservation:', reservation_id, updateErr)

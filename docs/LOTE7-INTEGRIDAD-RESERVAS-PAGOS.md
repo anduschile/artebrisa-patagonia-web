@@ -1,4 +1,4 @@
-# Lote 7 — Integridad de reservas y pagos
+# Lote 7 / 7B — Integridad de reservas y pagos
 
 Rama `feat/lote7-integridad-reservas-pagos` (desde `origin/main` = `093107c`). **Nada de esto está desplegado ni aplicado en producción.**
 La migración está preparada y probada en PostgreSQL local; el esquema remoto se consultó solo en modo lectura.
@@ -54,20 +54,28 @@ No se modificaron tarifas, políticas comerciales, plazos de expiración, GA4/Ad
 | `tests/lote7-integridad-sql.test.mjs` (12, PostgreSQL 17 temporal, conexiones simultáneas reales) | 1 simultáneas misma unidad (8 conexiones × 3 rondas: solo una entra) · 2 unidades distintas · 3 mismo día salida/entrada · estados que ocupan/vencidas · 4 manipulación anónima · 5–6 tarifas especiales/incompletas · 7 reintento · pago repetido · 11 pago tardío · 13 reserva manual externa · 14 iCal (insert/update/cancelación) · operaciones admin |
 | `tests/lote7-pagos-edge.test.mjs` (20, las Edge Functions reales contra PostgreSQL con la migración; MP/Resend/Twilio simulados) | 4 importe manipulado · 5 tarifas especiales · 6 no verificables · 7 doble envío (secuencial y simultáneo) · 8 notificación duplicada y pago en dos reservas · 9 aprobado/rechazado/pendiente · 10 cancelada/vencida · 11 pago tardío (con y sin fechas libres) · 12 fallo al generar el enlace · 13–14 exportación iCal de una reserva manual · 15 medición de intentos conservada |
 
-**Resultados:** `npm test` 569/569 · `npm run build` OK · Playwright 238/238 · `deno check --no-config` OK en `create-payment`, `confirm-payment` y `whatsapp-bot`;
-`process-payment` conserva **1 error de tipos ya existente en `main`** (`core_units?.code`, no introducido por este lote).
+| `tests/lote7b-cierre-pagos.test.mjs` (24, Lote 7B; concurrencia real de hasta 12 conexiones y funciones Edge reales) | ver §7.4 |
+
+**Resultados (tras el 7B):** `npm test` 593/593 · `npm run build` OK · Playwright 238/238 · `deno check --no-config` OK en `create-payment`, `process-payment`, `confirm-payment` y `whatsapp-bot` (el error de tipos previo de `process-payment` quedó corregido solo con tipado).
 
 **Contrapruebas:** con `LOTE7_SIN_MIGRACION=1` las pruebas SQL fallan 11/12 (la única que pasa es «unidades distintas», que no depende de la protección); las de Edge con las 3 funciones originales de `main` y sin migración fallan 16/20; las que pasan son justamente las protecciones que ya existían (webhook rechazado/pendiente, cancelada, monto distinto).
+Contrapruebas del 7B en §7.4.
 
-## 4. Secuencia segura de despliegue (nada de esto se ejecutó)
-1. **Pre-verificación (solo lectura)**: las dos consultas del encabezado de la migración deben dar 0 filas (verificado hoy en remoto: 0 y 0).
-2. **Respaldo**: backup/PITR de Supabase y `create table core_reservations_bak_20261207 as table core_reservations;` antes de aplicar.
-3. **Aplicar la migración** (SQL Editor, una sola transacción). Es compatible hacia atrás: las funciones y el sitio actuales siguen funcionando.
-4. **Desplegar Edge Functions**: `create-payment`, `process-payment`, `confirm-payment`, `whatsapp-bot` (incluye `_shared/reservas-pago.ts`).
-5. **Desplegar el sitio** (Vercel).
-6. **Humo sin pagos reales**: (a) una consulta web de prueba en fechas libres; (b) repetirla ⇒ debe rechazarse por fechas ocupadas; (c) reserva manual de prueba con pago externo en el panel, verificar el `.ics` y luego cancelarla; (d) vigilar logs `PAGO APROBADO EN REVISIÓN` y `RESERVA_CONFLICTO`.
+## 4. Secuencia segura de despliegue (nada de esto se ejecutó) — vigente con el 7B
+1. **Pre-verificación (solo lectura)**: las dos consultas del encabezado de la migración deben dar 0 filas (verificado en remoto el 07-12-2026: 0 y 0). Repetirla justo antes de aplicar.
+2. **Respaldo SIN crear tablas en `public`**: backup/PITR de Supabase **y** un volcado privado de `core_reservations`, `core_guests` y `core_payment_attempts` hecho desde la CLI (`pg_dump -t ... > archivo local`, fuera del repositorio). **No** usar `create table ..._bak as table core_reservations`: una tabla nueva en `public` hereda permisos para `anon` en Supabase y expondría datos personales de huéspedes. Las dos tablas nuevas de la migración llevan RLS activa y `revoke` explícito para `anon`/`authenticated`, y no contienen datos personales.
+3. **Aplicar la migración** (SQL Editor, una sola transacción), en horario de baja demanda. Es aditiva y compatible hacia atrás: las funciones y el sitio actuales siguen funcionando.
+4. **Desplegar inmediatamente después, en este orden y sin pausas**: `process-payment` → `create-payment` → `confirm-payment` → `whatsapp-bot` (todas incluyen `_shared/reservas-pago.ts`).
+5. **Desplegar el sitio** (Vercel) justo después.
+6. **Humo sin pagos reales**: (a) consulta web de prueba en fechas libres; (b) repetirla ⇒ rechazada por fechas ocupadas; (c) reserva manual de prueba con pago externo en el panel, revisar el `.ics` y cancelarla; (d) vigilar logs `PAGO APROBADO EN REVISIÓN`, `INCIDENCIA DE PAGO` y `RESERVA_CONFLICTO`; (e) `select * from core_payment_incidents` debe estar vacía tras las pruebas.
 
-**Rollback**: funciones → versión anterior (historial de Supabase); sitio → deploy previo en Vercel; base → `supabase/ops/lote7_rollback.sql` (quita trigger, funciones e índice; no toca datos). Los datos guardados con `paid_conflict` o `externo_*` siguen siendo válidos sin las defensas.
+**Compatibilidad de la secuencia (análisis del 7B):**
+- *Funciones nuevas antes que la migración* → **fallan cerrado**: `create-payment` y `process-payment` responden 503 (`payment_unavailable`) porque no existe el bloqueo de cobro; no cobran. Por eso el orden obligatorio es migración → funciones.
+- *Migración aplicada y funciones antiguas aún activas* (minutos): se comportan como hoy (sin bloqueo de cobro); no es un retroceso, pero es la única ventana sin las protecciones nuevas. Se minimiza haciendo el paso 4 de corrido, y no hay cobros reales que simular. Durante un despliegue progresivo, una instancia antigua y una nueva podrían coincidir segundos: hacerlo fuera de horas de reserva.
+- *Sitio antiguo con trigger nuevo*: el sitio antiguo envía el total que calculó; si difiere del vigente la base rechaza la consulta (`PRECIO_CAMBIADO`) y se muestra un error genérico, **sin crear reserva ni cobrar**. Con el sitio nuevo el mensaje es claro.
+- Enlaces de pago emitidos **antes** del 7B no tienen vencimiento ni bloqueo asociado: siguen siendo pagables hasta que MP los venza; si se pagan dos veces, el 7B lo detecta como `segundo_pago_aprobado`.
+
+**Rollback**: funciones → versión anterior (historial de Supabase); sitio → deploy previo en Vercel; base → `supabase/ops/lote7_rollback.sql` (quita trigger, funciones, índice y la tabla de bloqueos; **conserva** `core_payment_incidents` hasta exportarla y resolver las incidencias abiertas). Los datos guardados con `paid_conflict` o `externo_*` siguen siendo válidos sin las defensas.
 
 ## 5. Riesgos residuales
 | Gravedad | Riesgo |
@@ -76,10 +84,13 @@ No se modificaron tarifas, políticas comerciales, plazos de expiración, GA4/Ad
 | Media | Firma `x-signature` de MP en modo `off` por defecto (`MP_SIGNATURE_MODE`); el webhook es seguro igualmente porque consulta el pago a MP, pero conviene `enforce`. |
 | Media | Un solape iCal–reserva interna (overbooking de otra plataforma) se registra pero no se rechaza: requiere decisión humana (la alerta existente del sync no cambia). |
 | Baja | Dos envíos exactamente simultáneos con la misma tarjeta pueden producir dos correos al huésped (el cobro, la confirmación y el aviso a Karina sí son únicos). |
-| Baja | Un pago «pendiente» que nunca se resuelve bloquea nuevos intentos de esa reserva (`payment_in_progress`) hasta que el webhook lo actualice o venza la consulta. |
+| Baja | Un pago «pendiente» que nunca se resuelve bloquea nuevos intentos de esa reserva (`payment_in_progress`) hasta que el webhook lo actualice o venza la consulta. Un enlace vigente impide cobrar con tarjeta esa misma reserva hasta que venza (incompatibilidad deliberada). |
+| Baja | Si Supabase está caído al momento de un pago aprobado, no se puede registrar la incidencia en la base: queda el aviso por correo (Resend, independiente) y el pago en Mercado Pago con `external_reference` = id de la reserva; el webhook reintenta (responde 500). |
+| Baja | Si el sitio muestra un total desactualizado, la consulta se rechaza (`PRECIO_CAMBIADO`) hasta que el huésped vuelva a seleccionar las fechas o recargue la página. |
+| Info | El alta anónima masiva de consultas puede retener fechas hasta 4 h (comportamiento previo, no cambia). |
 | Baja | Una reserva creada desde el panel con un precio distinto al de tarifas no puede pagarse con tarjeta (`price_changed`); los pagos externos se registran sin pasar por MP. |
 | Baja | Mensaje de «fechas ocupadas» del bot solo en español (como los demás textos fijos del bot). |
-| Info | `process-payment` conserva 1 error de tipos previo a este lote. Las pruebas de concurrencia usan PostgreSQL 17 local, no el Postgres gestionado de Supabase. |
+| Info | Las pruebas de concurrencia usan PostgreSQL 17 local, no el Postgres gestionado de Supabase. |
 
 ## 6. Instrucciones para Karina — reserva cerrada fuera de la web (ej. enlace SumUp por WhatsApp)
 1. Entra al **panel** → **Reservas** → pestaña **Gantt**, y haz clic en la celda del día de **entrada** de la unidad (se abre «Nueva reserva»).
@@ -89,3 +100,26 @@ No se modificaron tarifas, políticas comerciales, plazos de expiración, GA4/Ad
 5. Si aparece «**Esas fechas ya están ocupadas**», revisa el calendario: hay otra reserva, una consulta vigente o un bloqueo. No se guarda nada.
 6. Para solo **bloquear fechas** sin huésped, usa **Bloqueo manual**.
 7. Si un cliente pagó por la web y la reserva aparece con pago **en revisión** (`paid_conflict`) o recibes el correo «Pago aprobado que requiere resolución manual», **no confirmes ni reembolses a mano sin avisar a José**: las fechas ya estaban tomadas por otra reserva y hay que reubicar o reembolsar.
+
+## 7. Lote 7B — Cierre de integridad de pagos
+
+### 7.1 Qué faltaba tras el Lote 7
+1. **Cobros simultáneos** (crítico): comprobar el estado de la reserva antes de llamar a Mercado Pago no es atómico; dos tarjetas distintas podían cobrarse a la vez (la clave de idempotencia solo protegía la misma tarjeta), igual que tarjeta + enlace o dos enlaces.
+2. **Pago aprobado sin confirmación efectiva** (crítico): ante un error de base `process-payment` aún podía responder `approved` y enviar el correo de confirmación.
+3. **Pagos distintos sobre una misma reserva** (crítico): `confirm-payment` trataba igual el aviso repetido y un segundo pago; las alertas dependían solo del correo.
+
+### 7.2 Qué se hizo (todo en la migración ya preparada, **no aplicada**)
+- **Derecho de cobro persistente y atómico** (`core_payment_locks`, funciones `core_pago_adquirir` / `core_pago_marcar`): una fila por reserva, protegida con el bloqueo de la fila de la reserva. Estados: `en_curso`, `incierto`, `pendiente`, `enlace`, `aprobado`, `liberado`. Lo usan `process-payment` (tarjeta) y `create-payment` (enlace), de modo que tarjeta/enlace/otra tarjeta/otro enlace son mutuamente excluyentes. No depende del token ni del frontend. **Falla cerrado** (503) si la base no responde.
+- **Rechazo definitivo vs. incierto**: 4xx de MP o pago `rejected` → `liberado` (se puede reintentar). Timeout, corte, respuesta ilegible o 5xx → `incierto`: el siguiente intento consulta primero a MP (búsqueda por `external_reference`): si hay pago aprobado lo reconoce **sin cobrar**; si hay uno pendiente lo bloquea; si no hay pago y pasó más de 1 minuto, **un solo** solicitante reclama el reintento (transición atómica).
+- **Enlaces**: la preferencia lleva `expires` con vencimiento = fin de la retención de la reserva (4 h / 2 h último momento); el enlace emitido se reutiliza (una sola preferencia aunque lleguen 6 solicitudes a la vez).
+- **`process-payment`**: «approved» y el correo salen solo si, tras actualizar, se **lee** la reserva y se comprueba `confirmed` + `paid` + el mismo `payment_id`. Ante error de base, conflicto de fechas, pago repetido, estado inesperado, verificación fallida o datos incoherentes (importe, moneda `CLP`, `external_reference`), la reserva queda `paid_conflict`, se responde `pending` + `in_review`, no se envía correo de confirmación ni aviso de «confirmada», no se autoriza otro cobro y se registra la incidencia. Corregido el error de tipos previo (solo tipado).
+- **Evidencia persistente** (`core_payment_incidents`, `core_incidente_registrar`): payment_id, reserva, motivo, monto y moneda; **sin datos personales**; RLS activa y sin acceso para `anon`; única por (pago, motivo) → la alerta sale una sola vez aunque el aviso se repita. No hay reembolsos automáticos.
+- **`confirm-payment`**: mismo `payment_id` → silencioso; **otro** `payment_id` aprobado (aunque el importe sea igual) → incidencia `segundo_pago_aprobado`; pago sobre reserva cancelada/bloqueada → incidencia sin ocupar nada; pago tardío con fechas ocupadas → `paid_conflict` + incidencia; tardío con fechas libres → se confirma y queda constancia informativa. Los avisos antiguos o de otro intento (rechazado/pendiente) ya no degradan un pago aprobado, en revisión ni un cobro en vuelo (decide el estado del bloqueo y el `payment_id`).
+- **Trigger**: si el navegador informa el total que el huésped aceptó y difiere del vigente → se rechaza (`PRECIO_CAMBIADO:<total>`), sin crear reserva ni cobrar; el widget lo informa en 4 idiomas. El anónimo ya no controla `created_at`/`updated_at` ni la marca `[ULTIMO_MOMENTO]` (no puede alargar ni acortar la retención). Una reserva con `paid_conflict` retiene sus fechas hasta resolverse.
+
+### 7.3 Estados de pago (revisados en conjunto)
+`none` → `pending` (MP acreditando) → `paid` (confirmada) | `failed` (rechazo; reintento permitido) · `paid_conflict` (aprobado sin confirmar: conciliar) · `amount_mismatch` / `missing_quote` (retención en `blocked`, existente) · `cancelled_by_user`, `unknown`. Estados del bloqueo: ver 7.2. Un pago aprobado siempre deja el bloqueo en `aprobado`.
+
+### 7.4 Pruebas del 7B (`tests/lote7b-cierre-pagos.test.mjs`, 24)
+1 (2 y 8 cobros simultáneos con tokens distintos) · 2 y 2b (enlaces simultáneos; tarjeta⇄enlace) · 3 pendiente + otro intento · 4 y 4b (timeout → incierto, verificación, reintento único; cobro incierto que sí ocurrió) · 10 rechazo definitivo → nuevo intento · A y A2 y A3 (falla cerrado; sin acceso anónimo; 12 conexiones SQL) · 5, 5b, 5c (fallo de base, verificación fallida, incoherencias) · B2 · 6 webhook duplicado · 7 y 7b (dos pagos distintos) · 8 avisos antiguos · 9 y 9b y C2 (pago tardío con fechas ocupadas; cancelada) · 11 (cambio de tarifa) · 12 (vigencia anónima) · 13 (iCal, mediciones).
+**Contrapruebas:** neutralizando el derecho de cobro fallan 11/24 (`LOTE7B_SIN_BLOQUEO=1`); con las funciones del commit `71b33e9` fallan 17/24 (`LOTE7B_FUNCIONES=<carpeta>`); las que pasan son las que no dependen del defecto.

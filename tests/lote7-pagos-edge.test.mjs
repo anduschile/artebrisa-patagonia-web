@@ -34,7 +34,7 @@ const cuerpoPago = (id, token = 'tok-1') => ({ reservation_id: id, token, paymen
 // Mercado Pago simulado con idempotencia: la misma X-Idempotency-Key devuelve el mismo pago; claves distintas, pagos distintos.
 let seqMp = 9000
 const porClave = new Map()
-const mpAprobado = (st = 'approved') => (body, headers) => { const k = headers?.['X-Idempotency-Key']; if (!porClave.has(k)) porClave.set(k, ++seqMp); return new Response(JSON.stringify({ id: porClave.get(k), status: st, status_detail: 'x', transaction_amount: body.transaction_amount, payment_type_id: 'credit_card' }), { status: 201 }) }
+const mpAprobado = (st = 'approved') => (body, headers) => { const k = headers?.['X-Idempotency-Key']; if (!porClave.has(k)) porClave.set(k, ++seqMp); return new Response(JSON.stringify({ id: porClave.get(k), status: st, status_detail: 'x', transaction_amount: body.transaction_amount, currency_id: 'CLP', external_reference: body.external_reference, payment_type_id: 'credit_card' }), { status: 201 }) }
 const webhook = (id) => ({ type: 'payment', data: { id } })
 const pagoMp = (ref, o = {}) => async () => new Response(JSON.stringify({ id: 777, status: 'approved', external_reference: ref, transaction_amount: 200000, currency_id: 'CLP', ...o }), { status: 200 })
 const alertasJose = f => f.salidas.resend.filter(r => r?.to?.includes?.('jose@test.invalid') || /Pago aprobado|resoluci/i.test(r?.subject ?? ''))
@@ -134,9 +134,9 @@ test('7. doble envío: secuencial devuelve el resultado vigente sin cobrar ni av
     const id2 = await reserva({ a: 10, b: 12 })
     const g = await cargarFuncion('process-payment', pg, { mp: { crearPago: mpAprobado() } })
     const rs = await Promise.all([g.llamar(cuerpoPago(id2, 'tok-x')), g.llamar(cuerpoPago(id2, 'tok-x'))])
-    assert.ok(rs.every(r => r.status === 200))
+    assert.ok(rs.every(r => [200, 409].includes(r.status)))
     assert.equal(g.salidas.notify.length, 1, 'un solo aviso a Karina aunque lleguen dos envíos simultáneos')
-    assert.equal(g.salidas.mp[0].headers['X-Idempotency-Key'], g.salidas.mp[1].headers['X-Idempotency-Key'], 'misma tarjeta → misma clave de idempotencia')
+    assert.equal(g.salidas.mp.filter(x => x.tipo === 'crear_pago').length, 1, 'el derecho de cobro deja pasar UN solo envío a Mercado Pago')
     assert.equal((await fila(id2)).status, 'confirmed')
     g.restaurar()
 })
@@ -265,7 +265,7 @@ test('11. pago tardío: consulta vencida con fechas libres se confirma; con fech
     assert.equal((await fila(libre)).status, 'confirmed', 'fechas libres: se confirma de forma segura')
     f1.restaurar()
 
-    await pg.root.query('truncate core_reservations')
+    await pg.root.query('truncate core_reservations cascade')
     const vencida = await reserva({ horas: 6 })
     const otra = await reserva({ extra: {} }) // otra consulta vigente toma las mismas fechas (la anterior ya venció)
     await pg.root.query("update core_reservations set status='confirmed' where id=$1", [otra])
