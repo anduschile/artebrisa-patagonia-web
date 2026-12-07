@@ -378,6 +378,7 @@
             "noAmount": "Der Betrag konnte nicht ermittelt werden. Kontaktieren Sie uns per WhatsApp.",
             "createReservation": "Fehler beim Erstellen der Reservierung: {{message}}",
             "mpUnavailable": "Die Mercado-Pago-Konfiguration ist nicht verfügbar",
+            "priceChanged": "Der Preis für diesen Aufenthalt hat sich auf {{amount}} geändert. Es wurde nichts abgebucht. Bitte wählen Sie die Daten erneut, um den neuen Preis zu akzeptieren.",
             "paymentServer": "Fehler: {{message}}",
             "paymentUnknown": "unbekannter Fehler",
             "paymentProcess": "Fehler bei der Zahlungsabwicklung: {{message}}",

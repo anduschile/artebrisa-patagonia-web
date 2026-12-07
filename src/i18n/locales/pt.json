@@ -378,6 +378,7 @@
             "noAmount": "Não foi possível determinar o valor. Fale conosco pelo WhatsApp.",
             "createReservation": "Erro ao criar a reserva: {{message}}",
             "mpUnavailable": "A configuração do Mercado Pago não está disponível",
+            "priceChanged": "A tarifa desta estadia mudou para {{amount}}. Nenhuma cobrança foi feita. Selecione as datas novamente para aceitar o novo valor.",
             "paymentServer": "Erro: {{message}}",
             "paymentUnknown": "erro desconhecido",
             "paymentProcess": "Erro ao processar o pagamento: {{message}}",
