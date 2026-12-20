@@ -422,6 +422,13 @@ export default function ReservationWidget({ unit }) {
     const [reservationId, setReservationId] = useState(null)
     const [priceFirstNight, setPriceFirstNight] = useState(null)
     const [paymentResult, setPaymentResult] = useState(null)
+    const errorBannerRef = useRef(null)
+
+    useEffect(() => {
+        if (error || conflictMsg) {
+            errorBannerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+        }
+    }, [error, conflictMsg])
 
     const nights = nightCount(checkIn, checkOut)
 
@@ -781,10 +788,12 @@ export default function ReservationWidget({ unit }) {
             <AnimatePresence>
                 {(error || conflictMsg) && (
                     <motion.div
+                        ref={errorBannerRef}
+                        role="alert"
                         initial={{ opacity: 0, height: 0 }}
                         animate={{ opacity: 1, height: 'auto' }}
                         exit={{ opacity: 0, height: 0 }}
-                        className="mx-6 mb-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm"
+                        className="scroll-mt-24 mx-6 mb-3 px-4 py-2.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-sm"
                     >
                         {error || conflictMsg}
                         {capacityMax !== null && step === 1 && (
