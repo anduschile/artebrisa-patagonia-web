@@ -238,67 +238,126 @@ export function nombreDelMensaje(texto: string, asistantePreguntoNombre: boolean
 const PREGUNTA_NOMBRE = /\b(nombre|a nombre de|como te llamas|como se llama|your name|name for|wie heissen|ihr name|seu nome|teu nome|qual (?:e )?o seu nome)\b/
 const PREGUNTA_PERSONAS = /\b(cuantas personas|cuantos (?:son|seran|viajan|adultos|huespedes)|how many (?:people|guests|persons|adults|of you)|wie viele|quantas pessoas|quantos (?:sao|serao|adultos)|numero de personas|numero de huespedes)\b/
 
-const PREGUNTA_EDADES = /\b(edad|edades|how old|ages?|wie alt|alter|idades?|quantos anos)\b/
+const PREGUNTA_EDADES = /\b(edad|edades|how old|ages?|aged|wie alt|alter|idades?|(?:cuantos|quantos) anos)\b/
 const UNIDAD_EDAD = '(?:anos?|years?|yrs?|jahre?)'
 
-// Regla conservadora (AB-COM-006): una edad sólo vale si es inequívoca. No se buscan números «que parezcan» edades dentro del texto: se retiran
-// los que claramente son otra cosa (fechas, noches, cantidad de personas, alojamiento, precios) y TODOS los que queden deben formar una única lista.
-// Así, rangos («5-6»), alternativas («5 or 6», «5/6»), fracciones o números sueltos la rompen y se pide aclaración.
+// ── Edades: validación positiva estricta (AB-COM-006) ──
+// No se buscan expresiones dudosas para descartarlas: se exige que TODO el mensaje encaje en una forma conocida. Se apartan los números que son
+// otra cosa (fechas, noches, personas, alojamiento, precios) y lo que queda debe ser: una única lista de enteros, pegada a un ancla de edad, sin
+// otro número, signo ni palabra fuera de VOCABULARIO. Cualquier palabra desconocida («at least», «al menos», «mindestens»…) deja las edades
+// pendientes. Al ampliar VOCABULARIO no agregar palabras que limiten, aproximen, nieguen, condicionen o den alternativas.
 const SEP_RANGO = '(?:-|–|—|to|al?|until|till|hasta|bis|ate|and|y|und|e)'
 const DIA = '\\d{1,2}(?:st|nd|rd|th|\\.)?'
 const MESES_RE = `(?:${Object.keys(MES).join('|')})\\b(?!\\s+be\\b)`
-const DUDA = /\b(?:o|or|oder|ou|quizas?|maybe|perhaps|tal vez|vielleicht|talvez|approx\w*|aprox\w*|roughly|mas o menos|more or less|mais ou menos|ungefahr|circa|almost|nearly|casi|quase|half|y medio|e meio|\w*einhalb|y pico|think|believe|guess|(?:not|isn't) sure|unsure|probably|possibly|creo|supongo|no estoy segur\w*|no (?:lo )?se|don'?t know|probablemente|posiblemente|glaube|wahrscheinlich|nicht sicher|weiss (?:es )?nicht|acho|provavelmente|nao (?:sei|tenho certeza))\b/
-const CASI_EDAD = /(?:\b(?:about|around|like|some|under|below|over|above|than|between|from|up to|turning|turns?|will be|unos|entre|desde|hasta|menos de|mas de|menor(?:es)? de|mayor(?:es)? de|alrededor de|cerca de|cumplen?|cumplira\w*|etwa|ca\.?|fast|knapp|unter|uber|zwischen|bis|wird|werden|por volta de|cerca|ate|fara\w*)\s*|[~≈<>±+])\d/
+/** Sólo decide si el mensaje HABLA de edades al responder sin números («not sure»); nunca sirve para aceptar. */
+const DUDA = /\b(?:quizas?|maybe|perhaps|tal vez|vielleicht|talvez|(?:not|isn't) sure|unsure|no estoy segur\w*|no (?:lo )?se|don'?t know|nicht sicher|weiss (?:es )?nicht|nao (?:sei|tenho certeza))\b/
+const COMPARA_EDAD = /\b(?:younger|youngest|older|oldest|menor|mayor|jungere?n?|jungste\w*|altere?n?|alteste\w*|mais (?:novo|velho)s?)\b/
+const SALUDO = '(?:hi|hello|hola|hallo|ola|yes|si|ja|sim|ok|okay|thanks|thank you|gracias|danke|obrigad[oa]|please|por favor|bitte)'
+const NINO = '(?:ninos?|ninas?|chicos?|ninitos?|hij[oa]s?|children|child|kids?|sons?|daughters?|kinder|kind|criancas?|filh[oa]s?)'
+const Y = '(?:y|and|und|e)'
 
-const CORTESIA = /\b(?:hi|hello|hola|hallo|ola|yes|si|ja|sim|ok|thanks|thank you|gracias|danke|obrigad[oa]|please|por favor|bitte)\b/g
+const VOCABULARIO = new Set(`
+hola buenas buenos dias tardes noches gracias muchas favor saludos si ok correccion corrijo perdon disculpa disculpe
+el la los las un una uno mi mis su sus nuestro nuestra nuestros nuestras de del al en con para y e a que es son esta estan somos seremos tiene tienen edad edades ahora
+nosotros ellos ellas nino ninos nina ninas chico chicos ninito ninitos menores hijo hijos hija hijas familia pareja adulto adultos personas grupo
+quiero queremos quisiera quisieramos necesito necesitamos busco buscamos reservar reserva cotizar cotizacion consultar consulta saber viajo viajamos vamos llegamos
+hay disponibilidad disponible tienen precio valor total cuanto cuesta cual noche estadia fecha fechas alojamiento cabana cabanas departamento casa dormitorio dormitorios habitacion habitaciones
+vista lago cocina estacionamiento desayuno cuna wifi tina puerto natales torres paine patagonia
+hi hello good morning afternoon evening thanks thank you many please yes okay sorry correction regards dear
+the an my our their of in on with for and is are am we i you they who it this that these there now actually today me us we're i'm they're
+child children kid kids son sons daughter daughters family couple adult adults people persons guests age ages aged
+want need looking book booking reserve reservation stay staying travel traveling travelling coming arrive arriving know get have has do does can could
+available availability price cost rate much how what which night nights date dates cabin cabins apartment house bedroom bedrooms room rooms accommodation
+view lake kitchen parking breakfast crib
+hallo guten tag morgen abend danke vielen bitte ja entschuldigung korrektur liebe grusse
+der die das den dem ein eine einen mein meine unser unsere unseren ihre von im mit fur und ist sind wir ich sie haben hat jetzt alt alter
+kind kinder kindern sohn tochter familie paar erwachsene erwachsenen personen
+mochte mochten suchen suche brauchen buchen buchung reservieren reservierung reisen kommen gibt es verfugbar verfugbarkeit preis kostet wie viel was nacht nachte datum unterkunft
+ferienhaus wohnung haus zimmer schlafzimmer see kuche parkplatz fruhstuck
+ola bom boa dia tarde noite obrigado obrigada sim desculpe correcao
+o os as um uma meu meus minha minhas nosso nossa nossos nossas seu seus sua suas do da dos das em no na com sao tem temos agora idade idades nos eles elas
+crianca criancas filho filhos filha filhas casal pessoas quero queremos gostaria gostariamos preciso precisamos reserva viajamos disponivel disponibilidade preco quanto custa noites datas hospedagem quarto quartos lago cozinha estacionamento cafe
+${Object.keys(MES).filter(m => m !== 'may').join(' ')}
+`.trim().split(/\s+/))
+// «o» es artículo en portugués y «no» es «en el»; en español son alternativa y negación: ante esa duda no se aceptan.
+for (const w of ['o', 'no']) VOCABULARIO.delete(w)
 
-/** Texto sin los números que no son edades. Los de niños dejan la palabra, que sirve de ancla («3 niños: 5, 4 y 2»). */
+/** Texto normalizado con los números que no son edades reemplazados por «#» («§» si son días o semanas) y los grupos de niños por «kids». */
 function soloPosiblesEdades(texto: string): string {
-    return norm(texto).replace(/[’`´]/g, "'").replace(/\n+/g, ' , ').replace(/[½¼¾]/g, '.5')
-        .replace(/(\d{1,2})[\s-]*(?:years?|yrs?|jahr[a-z]*)\b(?:[\s-]*(?:olds?|alt)\b)?/g, '$1 years')
+    // presentación explícita con nombre propio: el nombre no es vocabulario conocido, pero tampoco califica una edad
+    const sinNombre = texto.replace(/(?<!\p{L})([Mm]e llamo|[Mm]i nombre es|[Ss]oy|[Mm]y name is|[Ii]ch hei(?:ß|ss)e|[Mm]ein [Nn]ame ist|[Mm]eu nome é|[Mm]e chamo|[Ss]ou)((?: \p{Lu}\p{Ll}+){1,4})(?!\p{L})/gu, ' ')
+    return norm(sinNombre).replace(/[’`´]/g, "'").replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0)).replace(/(?:👋|🙏|😊|🙂|😀|😃|👍|❤)\ufe0f?/gu, ' ')
+        .replace(/[^\S\n]+/g, ' ').replace(/(\d ?,?) ?\n[\n ]*(?=\d)/g, '$1, ').replace(/: ?\n[\n ]*/g, ': ').replace(/\n[\n ]*/g, ' ; ').replace(/,(?: ?,)+/g, ',')
+        .replace(/(?: would|'d) like(?: to)?\b|\b(?:want|need) to\b/g, ' want')
         .replace(/[a-z]+/g, w => (NUM_PALABRA[w] ?? 0) >= 2 ? String(NUM_PALABRA[w]) : w)
         .replace(/\b(?:un|one|ein|um) (?=(?:ano|year|jahr)\b)/g, '1 ')
-        .replace(new RegExp(`\\b${DIA}(?:\\s*${SEP_RANGO}\\s*(?:el\\s+|the\\s+)?${DIA})?\\s*(?:de\\s+|of\\s+)?${MESES_RE}`, 'g'), ' # ')
-        .replace(new RegExp(`\\b${MESES_RE}\\s+(?:the\\s+)?${DIA}\\b(?:\\s*${SEP_RANGO}\\s*(?:the\\s+)?${DIA}\\b)?`, 'g'), ' # ')
+        .replace(/(\d{1,2})[ -]?(?:years?|yrs?|jahr[a-z]*)\b(?:[ -]?(?:olds?|alt)\b)?/g, '$1 years')
+        .replace(new RegExp(`\\b${DIA}(?: ?${SEP_RANGO} ?(?:el |the )?${DIA})? ?(?:de |of )?${MESES_RE}`, 'g'), ' # ')
+        .replace(new RegExp(`\\b${MESES_RE} (?:the )?${DIA}\\b(?: ?${SEP_RANGO} ?(?:the )?${DIA}\\b)?`, 'g'), ' # ')
         .replace(/\b\d{1,4}[/.-]\d{1,2}[/.-]\d{2,4}\b/g, ' # ')
         // d/m sólo si no puede ser una alternativa de edades («5/6»): cero inicial o día mayor que 17
         .replace(/\b(?:\d{1,2}[/.-]0\d|0\d[/.-]\d{1,2}|(?:1[89]|2\d|3[01])[/.-]\d{1,2})\b/g, ' # ')
         .replace(/\b(?:\d{1,2} years ago|(?:hace|ha|vor) \d{1,2} (?:anos?|years)|\d{1,2} anos atras)\b/g, ' # ')
-        .replace(/\$?\s?\d{1,3}(?:[.,]\d{3})+\b|\$?\b\d{3,}\b/g, ' # ')
-        .replace(/\b(?:cabanas?|cabins?|departamentos?|depto|dep|cab|tiny|house|unidad|unit|apartment|apartamento)[\s-]*\d{1,2}\b/g, ' # ')
-        .replace(new RegExp(`\\b\\d{1,2}\\s*(?=${KID}\\b)`, 'g'), ' ')
-        .replace(new RegExp(`\\b\\d{1,2}\\s*(?:${ADULT}|${PERS}|noches?|nights?|nachte?|noites?|dias?|days?|tage?n?|semanas?|weeks?|wochen?|dormitorios?|habitaciones|bedrooms?|rooms?|schlafzimmer|zimmer|quartos?|cabanas?|cabins?|camas?|beds?|betten)\\b`, 'g'), ' # ')
-        .replace(/\b(?:somos|seremos|we are|we're|we will be|wir sind|a group of|(?:un )?grupo de)\s+\d{1,2}\b(?!\s*years)/g, ' # ')
+        .replace(/\b\d{1,2}(?::\d{2})? ?(?:am|pm|hrs?|horas?|uhr)\b|\b\d{1,2}:\d{2}\b/g, ' # ')
+        .replace(/\$? ?\d{1,3}(?:[.,]\d{3})+\b|\$?\b\d{3,}\b/g, ' # ')
+        .replace(/\b(?:cabanas?|cabins?|departamentos?|depto|dep|cab|tiny|house|unidad|unit|apartment|apartamento)[ -]?\d{1,2}\b/g, ' # ')
+        .replace(/\b\d{1,2} ?(?=menores\b)/g, ' ') // no es ancla: «3 menores de 5» puede ser un límite
+        .replace(new RegExp(`\\b(?:\\d{1,2}|una?|one|eine?n?|uma?) ?(?!menores)${KID}\\b`, 'g'), ' kids ')
+        .replace(/\b\d{1,2} ?(?:dias?|days?|tage?n?|semanas?|weeks?|wochen?)\b/g, ' § ')
+        .replace(new RegExp(`\\b\\d{1,2} ?(?:${ADULT}|${PERS}|noches?|nights?|nachte?|noites?|dormitorios?|habitaciones|bedrooms?|rooms?|schlafzimmer|zimmer|quartos?|cabanas?|cabins?|camas?|beds?|betten|perros?|gatos?|mascotas?|dogs?|cats?|pets?|hunde?|cachorros?)\\b`, 'g'), ' # ')
+        .replace(/\b(?:somos|seremos|we are|we're|we will be|wir sind|a group of|(?:un )?grupo de|(?:una )?familia de|(?:a )?family of) \d{1,2}\b(?! ?(?:years|anos?))/g, ' # ')
+        .replace(/ +/g, ' ')
+        .replace(/\b(?:del?|desde|from|vom|between|entre|hasta|until|till|bis|ate|to|al?) (?:el |the |zum )?(?=#)/g, '')
+        .replace(/# (?:(?:zum|-|–|—|y|and) )?(?=#)/g, '').trim()
 }
 
+const EDAD = `(?<!\\d)\\d{1,2}(?!\\d)(?: ?${UNIDAD_EDAD}\\b)?`
+const SEP_LISTA = `(?: ?[,;&] ?(?:${Y} )?| ${Y} )`
+const LISTA = `${EDAD}(?:${SEP_LISTA}${EDAD})*`
+const CABEZA = `(?:edad(?:es)?|ages?|aged|idades?|alter|${NINO}|they|they're|who|ellos|ellas|sie|eles|elas|tienen?|tem)`
+const ENLACE = '(?:are|is|now|actually|ahora|jetzt|agora|de|of|son|es|tienen?|tem|sind|ist|sao|haben|aged|ages?|edad(?:es)?)'
+/** Final del texto previo a la lista: «ages », «niños de », «children (», «the kids are now »… */
+const ANCLA = `\\b${CABEZA}(?: ?[:,(])?(?: ${ENLACE}\\b)*(?: ?[:(])? ?$`
+
 /**
- * Edades que expresa el mensaje. null = no habla de edades; [] = habla de ellas pero no de forma inequívoca (hay que preguntar).
+ * Edades que expresa el mensaje. null = no habla de edades; [] = habla de ellas pero no en la forma aceptada (hay que preguntar).
  * Que haya una por niño y que estén entre 0 y 17 lo comprueba extraerFicha, que conoce la composición del grupo.
  */
 export function leerEdades(texto: string, asistentePreguntoEdades: boolean): number[] | null {
-    const t0 = norm(texto)
     const t = soloPosiblesEdades(texto)
-    const EDAD = `\\d{1,2}(?:\\s*${UNIDAD_EDAD}(?:\\s+old)?)?`
-    const LISTA = `${EDAD}(?:\\s*(?:[,;&]\\s*)*(?:[,;&]|\\b(?:y|and|und|e)\\b)\\s*${EDAD})*`
-    const ANCLA = `(?:\\b(?:edad(?:es)?|ages?|aged|idades?|alter|${KID}|they|ellos|ellas|sie|eles|elas|tienen?|tem)\\b(?:'re)?(?:[\\s:,(]|\\b(?:are|is|now|actually|ahora|jetzt|agora|de|of|son|es|tienen?|tem|sind|ist|sao|haben|aged|ages?|edad(?:es)?)\\b)*)`
-    const meses = /\b(?:mes|meses|months?|monate?n?|mese)\b/.test(t0)
-    const conAncla = new RegExp(`${ANCLA}\\d`).test(t)
-    const habla = PREGUNTA_EDADES.test(t0) || conAncla || new RegExp(`\\d\\s*${UNIDAD_EDAD}\\b`).test(t) || (meses && new RegExp(`\\d|\\b${KID}\\b`).test(t0))
-        || /\d\s*(?:y\/?o|anitos?)\b/.test(t) || /^\D{0,5}\d{1,2}(?:\D{1,5}\d{1,2}){2,}\D{0,3}$/.test(t) // sólo números, sin que se hayan preguntado
-    if (!habla && !(asistentePreguntoEdades && (/\d/.test(t) || DUDA.test(t0)))) return null
+    const hayNumero = /\d/.test(t)
+    const habla = PREGUNTA_EDADES.test(t) || new RegExp(`\\d ?${UNIDAD_EDAD}\\b`).test(t) || new RegExp(`${EDAD}${SEP_LISTA}${EDAD}`).test(t)
+        || (hayNumero && (COMPARA_EDAD.test(t) || (t.match(/\d+/g) ?? []).length >= 3 || t.split(/[;!?]|\.(?!\d)/).some(o => /\d/.test(o) && new RegExp(`\\b${CABEZA}\\b`).test(o))))
+        || (/\b(?:mes|meses|months?|monate?n?)\b/.test(t) && (hayNumero || new RegExp(`\\b${KID}\\b`).test(t)))
+        || (asistentePreguntoEdades && (hayNumero || DUDA.test(t)))
+    return habla ? listaInequivoca(t, asistentePreguntoEdades) : null
+}
 
-    if (meses || DUDA.test(t0) || CASI_EDAD.test(t)) return []
-    // «…, not 12, 9 and 7»: la lista que el propio huésped descarta no cuenta como edad vigente.
-    const vigente = t.replace(new RegExp(`(?:\\b(?:not|no|nicht|nao|instead of|rather than|en vez de|en lugar de|statt|em vez de))\\s+${LISTA}`, 'g'), ' # ')
-    const listas = [...vigente.matchAll(new RegExp(LISTA, 'g'))]
-    if (listas.length !== 1) return []
-    const lista = listas[0][0], antes = vigente.slice(0, listas[0].index), despues = vigente.slice(listas[0].index! + lista.length)
-    if (/[\w./+\-–—']$/.test(antes) || /[-–—/]\s*$/.test(antes)) return []
-    if (/^(?:[\w+/%'*?]|[.,]\d|\s*[-–—/?])/.test(despues)) return []
-    if (new RegExp(`^\\s*(?:,|&|\\b(?:y|and|und|e|plus|mas)\\b)+\\s*(?:(?:an?|una?|uno|one|eine?n?|uma?|the|el|la|otr[oa]|another)\\s+)*(?:newborn|recien nacid[oa]|neugeboren\\w*|otr[oa]|another|other|${KID})\\b`).test(despues)) return []
-    if (/^\d{1,2},5(?:\s*[a-z]+)?$/.test(lista)) return [] // «5,5 años»: ¿dos niños o cinco y medio?
-    const anclada = new RegExp(`${UNIDAD_EDAD}\\b`).test(lista) || new RegExp(`${ANCLA}$`).test(antes) || (asistentePreguntoEdades && !/[a-z\d]/.test((antes + despues).replace(CORTESIA, '')))
-    return anclada ? [...lista.matchAll(/\d{1,2}/g)].map(x => Number(x[0])) : []
+/** La única lista de edades del texto si TODO él encaja en la forma aceptada; si no, []. */
+function listaInequivoca(t: string, asistentePreguntoEdades: boolean): number[] {
+    const x = new RegExp(LISTA).exec(t)
+    if (!x) return []
+    const lista = x[0]
+    const antes = t.slice(0, x.index).replace(/^(?:no|nein|nao) ?[,.] ?/, '')
+    // «…, not 12, 9 and 7»: la lista que el propio huésped descarta después de dar la vigente
+    const despues = t.slice(x.index + lista.length).replace(new RegExp(`^ ?[,;] ?(?:not|no|nicht|nao|instead of|en vez de|en lugar de|statt|em vez de) ${LISTA}(?= ?(?:$|[.!;]))`), '')
+    const conUnidad = new RegExp(`${UNIDAD_EDAD}$`).test(lista)
+
+    // 1. Ningún otro número ni signo: sólo letras, puntuación corriente y guiones entre palabras
+    const resto = `${antes} | ${despues}`
+    if (/\d/.test(resto) || !/^[a-zß ,;:.!?¿¡()&#§'|-]*$/.test(resto) || /- ?\||\| ?-|\.\./.test(resto)) return []
+    if (/^\d{1,2},\d{1,2}(?!\d| ?[,;&]| (?:y|and|und|e) )/.test(lista)) return [] // «1,5 años»: ¿dos edades o un decimal?
+    // 2. Todas las palabras son conocidas
+    if (!(resto.replace(/\bpor favor\b/g, ' ').match(/[a-zß]+(?:'[a-z]+)?/g) ?? []).every(w => VOCABULARIO.has(w))) return []
+    // 3. La lista está pegada a un ancla de edad, o abre la frase y lleva unidad o responde a la pregunta
+    const anclada = new RegExp(ANCLA).test(antes)
+    const abre = new RegExp(`(?:^|[,;:.!?(#]|\\b${SALUDO}) ?$`).test(antes)
+    if (!anclada && !(abre && (conUnidad || asistentePreguntoEdades))) return []
+    // 4. Y termina ahí: fin, puntuación, otro dato ya apartado, «kids» o un conector hacia otro dato
+    if (!new RegExp(`^ ?(?:$|[,;:.!)#]|${conUnidad ? '\\?|' : ''}(?:${NINO}|now|ahora|jetzt|agora|${SALUDO})\\b|(?:${Y}|con|with|mit|com|for|para|fur) \\S)`).test(despues)) return []
+    // 5. Sin otro niño ni otra medida de tiempo sumados a la lista
+    if (new RegExp(`^[ ,;&]*(?:${Y} )?§|(?:[,;&]|\\b(?:${Y}|con|with|mit|com)\\b) ?(?:(?:an?|una?|the|el|la|los|mi|my|eine?n?|uma?) )*${NINO}\\b`).test(despues) || new RegExp(`\\ban? ${NINO}\\b`).test(resto)) return []
+    return (lista.match(/\d{1,2}/g) ?? []).map(Number)
 }
 
 /** Edades inequívocas del mensaje; [] si no hay o si son ambiguas. */
