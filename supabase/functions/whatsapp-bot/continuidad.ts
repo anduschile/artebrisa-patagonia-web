@@ -33,6 +33,10 @@ export interface Ficha {
     edadesNinos?: boolean
     /** edades de los niños (sólo si hay exactamente una por niño) */
     edades?: number[]
+    /** el huésped habló de las edades de niños, pero no de forma inequívoca (AB-COM-007) */
+    edadesAmbiguas?: boolean
+    /** el bot ya pidió las edades después del último mensaje que las volvió necesarias (no se insiste en cada turno) */
+    edadesSolicitadas?: boolean
     /** personas y edades vienen de una sesión anterior de la misma conversación (AB-COM-006) */
     personasPrevias?: boolean
     unidad?: { code: string; name: string }
@@ -65,7 +69,7 @@ const MES: Record<string, number> = {
     janeiro: 1, fevereiro: 2, junho: 6, julho: 7, setembro: 9, outubro: 10, novembro: 11, dezembro: 12,
 }
 const MES_RE = Object.keys(MES).sort((a, b) => b.length - a.length).join('|')
-const SEP = '(?:al|a|to|until|through|bis|ate|hasta|au|-|–|—)'
+const SEP = '(?:al|a|to|until|till|through|thru|bis|ate|hasta|au|-|–|—)'
 const DE = '(?:de\\s+|of\\s+|do\\s+|d[ae]\\s+)?'
 
 const NUM_PALABRA: Record<string, number> = {
@@ -104,9 +108,34 @@ function proximaFecha(d: number, m: number, desde: string): string | null {
 
 type FechasMensaje = { checkIn?: string; checkOut?: string; noches?: number; origen: Origen; ambiguas: boolean } | null
 
+const MES_EN = 'january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sept|sep|oct|nov|dec'
+const DIA_EN = '\\d{1,2}(?:st|nd|rd|th)?'
+
+/**
+ * AB-COM-007: variantes habituales del inglés llevadas a la forma que ya se reconocía. «between February 7th and (the) 13th» → «… to …»;
+ * «to the 13th» → «to 13th»; «February 7th, 2027» → «february 7th». El año sólo se retira si es el que le corresponde a esa fecha; si es otro
+ * (ya pasó, o es más lejano que la próxima ocurrencia) no se adivina: las fechas quedan ambiguas y se pregunta.
+ */
+function normalizarFechasIngles(t0: string, hoy: string): { t: string; anioIncoherente: boolean } {
+    let anioIncoherente = false
+    const anio = (entero: string, sinAnio: string, d: string, mes: string, y: string) => {
+        if (proximaFecha(Number(d), MES[mes], hoy)?.slice(0, 4) !== y) { anioIncoherente = true; return entero }
+        return sinAnio
+    }
+    const F = `(?:the )?(?:(?:${MES_EN})\\.? ${DIA_EN}|${DIA_EN}(?: (?:of )?(?:${MES_EN}))?)`
+    const t = t0
+        .replace(new RegExp(`\\b((${MES_EN})\\.? (?:the )?(\\d{1,2})(?:st|nd|rd|th)?),? (20\\d{2})\\b`, 'g'), (e, s, mes, d, y) => anio(e, s, d, mes, y))
+        .replace(new RegExp(`\\b((\\d{1,2})(?:st|nd|rd|th) (?:of )?(${MES_EN})),? (20\\d{2})\\b`, 'g'), (e, s, d, mes, y) => anio(e, s, d, mes, y))
+        .replace(new RegExp(`\\bbetween (${F}) and (?=${F}(?![a-z0-9]))`, 'g'), '$1 to ')
+        .replace(new RegExp(`(?<=(?:\\d(?:st|nd|rd|th)?|\\b(?:${MES_EN}))\\.? ?(?:to|until|till|through|thru|-|–|—) ?)the (?=\\d)`, 'g'), '')
+        .replace(new RegExp(`\\b(${MES_EN})\\.? the (?=\\d{1,2}(?:st|nd|rd|th)\\b)`, 'g'), '$1 ')
+    return { t, anioIncoherente }
+}
+
 /** Fechas que un único mensaje del huésped expresa. `ambiguas`: más de un rango distinto (no se elige ninguno). */
 export function fechasDelMensaje(texto: string, hoy: string): FechasMensaje {
-    const t = norm(texto)
+    const { t, anioIncoherente } = normalizarFechasIngles(norm(texto), hoy)
+    if (anioIncoherente) return { origen: 'explicito', ambiguas: true }
     const rangos = new Set<string>()
     let origen: Origen = 'explicito'
 
@@ -122,7 +151,7 @@ export function fechasDelMensaje(texto: string, hoy: string): FechasMensaje {
     const r1 = new RegExp(`(\\d{1,2})(?:\\.|st|nd|rd|th|o|º)?\\s*(?:${DE}(${MES_RE})\\b)?\\s*${SEP}\\s*(\\d{1,2})(?:\\.|st|nd|rd|th|o|º)?\\s*${DE}(${MES_RE})\\b`, 'g')
     for (const x of t.matchAll(r1)) agregar(Number(x[1]), x[2] ? MES[x[2]] : null, Number(x[3]), MES[x[4]])
     // «January 10 to 12», «Jan 10-12», «January 10 to February 2»
-    const r2 = new RegExp(`\\b(${MES_RE})\\.?\\s*(\\d{1,2})(?:st|nd|rd|th)?\\s*${SEP}\\s*(?:(${MES_RE})\\.?\\s*)?(\\d{1,2})\\b`, 'g')
+    const r2 = new RegExp(`\\b(${MES_RE})\\.?\\s*(\\d{1,2})(?:st|nd|rd|th)?\\s*${SEP}\\s*(?:(${MES_RE})\\.?\\s*)?(\\d{1,2})(?:st|nd|rd|th)?\\b`, 'g')
     for (const x of t.matchAll(r2)) agregar(Number(x[2]), MES[x[1]], Number(x[4]), x[3] ? MES[x[3]] : MES[x[1]])
     // ISO: dos fechas
     const iso = [...t.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/g)].map(x => x[0]).filter(esFechaReal)
@@ -282,11 +311,19 @@ ${Object.keys(MES).filter(m => m !== 'may').join(' ')}
 // «o» es artículo en portugués y «no» es «en el»; en español son alternativa y negación: ante esa duda no se aceptan.
 for (const w of ['o', 'no']) VOCABULARIO.delete(w)
 
+/** AB-COM-007: frases completas con que se corrige o repite un dato («Sorry, I made a mistake»). No califican la edad: se retiran enteras. */
+const FRASE_CORRECCION = new RegExp('\\b(?:' + [
+    "(?:i|we)(?: have|'ve)? made a mistake", '(?:i|we) made an error', 'my mistake', '(?:i|we) (?:wrote|gave you) the wrong ages?', "as (?:i|we)(?: already)? (?:said|told you|mentioned)", "(?:i|we)(?: have|'ve)? already told you",
+    'me equivoque', 'nos equivocamos', '(?:fue |cometi )un error', '(?:como )?ya (?:te|les|le) (?:dije|dijimos|dimos)', 'como (?:te |les |le )?(?:dije|dijimos)',
+    '(?:ich habe|wir haben) (?:mich|uns) (?:geirrt|vertan)', '(?:ich habe|wir haben) einen fehler gemacht', 'mein fehler', 'wie (?:schon |bereits )?gesagt',
+    '(?:eu )?me enganei', '(?:eu )?errei', 'foi um engano', 'como (?:eu )?(?:ja )?(?:disse|falei)',
+].join('|') + ')\\b', 'g')
+
 /** Texto normalizado con los números que no son edades reemplazados por «#» («§» si son días o semanas) y los grupos de niños por «kids». */
 function soloPosiblesEdades(texto: string): string {
     // presentación explícita con nombre propio: el nombre no es vocabulario conocido, pero tampoco califica una edad
     const sinNombre = texto.replace(/(?<!\p{L})([Mm]e llamo|[Mm]i nombre es|[Ss]oy|[Mm]y name is|[Ii]ch hei(?:ß|ss)e|[Mm]ein [Nn]ame ist|[Mm]eu nome é|[Mm]e chamo|[Ss]ou)((?: \p{Lu}\p{Ll}+){1,4})(?!\p{L})/gu, ' ')
-    return norm(sinNombre).replace(/[’`´]/g, "'").replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0)).replace(/(?:👋|🙏|😊|🙂|😀|😃|👍|❤)\ufe0f?/gu, ' ')
+    return norm(sinNombre).replace(/[’`´]/g, "'").replace(FRASE_CORRECCION, ' ').replace(/[０-９]/g, d => String.fromCharCode(d.charCodeAt(0) - 0xFEE0)).replace(/(?:👋|🙏|😊|🙂|😀|😃|👍|❤)\ufe0f?/gu, ' ')
         .replace(/[^\S\n]+/g, ' ').replace(/(\d ?,?) ?\n[\n ]*(?=\d)/g, '$1, ').replace(/: ?\n[\n ]*/g, ': ').replace(/\n[\n ]*/g, ' ; ').replace(/,(?: ?,)+/g, ',')
         .replace(/(?: would|'d) like(?: to)?\b|\b(?:want|need) to\b/g, ' want')
         .replace(/[a-z]+/g, w => (NUM_PALABRA[w] ?? 0) >= 2 ? String(NUM_PALABRA[w]) : w)
@@ -330,6 +367,8 @@ export function leerEdades(texto: string, asistentePreguntoEdades: boolean): num
         || (hayNumero && (COMPARA_EDAD.test(t) || (t.match(/\d+/g) ?? []).length >= 3 || t.split(/[;!?]|\.(?!\d)/).some(o => /\d/.test(o) && new RegExp(`\\b${CABEZA}\\b`).test(o))))
         || (/\b(?:mes|meses|months?|monate?n?)\b/.test(t) && (hayNumero || new RegExp(`\\b${KID}\\b`).test(t)))
         || (asistentePreguntoEdades && (hayNumero || DUDA.test(t)))
+    // «What ages do you need?», «¿hay edad mínima?»: una pregunta sin números no informa ni corrige edades
+    if (habla && !hayNumero && /\?/.test(t) && !DUDA.test(t)) return null
     return habla ? listaInequivoca(t, asistentePreguntoEdades) : null
 }
 
@@ -363,6 +402,40 @@ function listaInequivoca(t: string, asistentePreguntoEdades: boolean): number[] 
 /** Edades inequívocas del mensaje; [] si no hay o si son ambiguas. */
 export function edadesDelMensaje(texto: string, asistentePreguntoEdades: boolean): number[] {
     return leerEdades(texto, asistentePreguntoEdades) ?? []
+}
+
+// ── Pregunta de edades garantizada por el servidor (AB-COM-007) ──
+const ASUNTO_EDAD = '(?:edad(?:es)?|ages?|alter|idades?)'
+const PIDE_DIRECTO = /\b(?:how old|(?:que|cual es la|cuales son las) edad(?:es)?|cuantos anos|wie alt|welches alter|quantos anos|qual (?:e )?a idade|quais (?:sao )?as idades|what (?:is|are) (?:the|their|your)[a-z' ]* ages?|what ages?)\b/
+const VERBO_PIDE = '(?:tell|know|confirm|share|clarify|specify|give|provide|send|need|dime|decirme|decirnos|indica\\w*|confirma\\w*|compart\\w*|necesit\\w*|aclara\\w*|saber|cuentame|contarme|falta\\w*|nennen|mitteilen|sagen|brauche\\w*|benotige\\w*|wissen|bestatigen|diga|dizer|informar|informe|confirmar|confirme|precis\\w*)'
+const PIDE_CON_VERBO = new RegExp(`\\b${VERBO_PIDE}\\b.*\\b${ASUNTO_EDAD}\\b|\\b${ASUNTO_EDAD}\\b.*\\b${VERBO_PIDE}\\b`)
+const RUEGO = /\b(?:please|por favor|bitte|(?:i|we) (?:still )?need|tell me|let me know|dime|indicame|necesito|me falta\w*|brauche|benotige|preciso)\b/
+
+/** ¿El texto del bot PIDE las edades de los niños? Mencionarlas («thanks for confirming the ages») no basta. */
+export function pideEdades(texto: string): boolean {
+    return (norm(texto).match(/[^.!?\n]+[.!?]*/g) ?? []).some(o => {
+        const pregunta = /\?/.test(o)
+        if (/\b(?:thanks|thank you|gracias|danke|obrigad[oa])\b/.test(o) && !pregunta) return false
+        return (pregunta && PIDE_DIRECTO.test(o)) || ((pregunta || RUEGO.test(o)) && (PIDE_CON_VERBO.test(o) || (RUEGO.test(o) && PIDE_DIRECTO.test(o))))
+    })
+}
+
+/**
+ * Pregunta que el servidor agrega a la respuesta si las edades siguen pendientes y ni el texto de este turno ni uno anterior las pidió.
+ * null = no corresponde. Se vuelve a pedir cada vez que el huésped responde de forma ambigua, incompleta o cambia el número de niños.
+ */
+export function preguntaEdadesFaltantes(f: Ficha | null, textoBot: string, idioma: Idioma): string | null {
+    if (!f || f.edadesNinos || f.edadesSolicitadas || pideEdades(textoBot)) return null
+    const n = f.ninos
+    if (n === undefined ? !f.edadesAmbiguas : n <= 0) return null
+    if (n === 1) return { es: '¿Qué edad exacta tiene el niño o la niña?', en: 'Could you tell me exactly how old the child is?', de: 'Wie alt ist das Kind genau?', pt: 'Qual é a idade exata da criança?' }[idioma]
+    if (n === undefined) return { es: '¿Cuántos niños viajan y qué edad exacta tiene cada uno?', en: 'How many children are travelling, and exactly how old is each one?', de: 'Wie viele Kinder reisen mit und wie alt ist jedes genau?', pt: 'Quantas crianças viajam e qual é a idade exata de cada uma?' }[idioma]
+    return {
+        es: `¿Qué edad exacta tiene cada uno de los ${n} niños? Por favor, indícame las ${n} edades juntas.`,
+        en: `Could you tell me exactly how old each of the ${n} children is? Please send me all ${n} ages together.`,
+        de: `Wie alt ist jedes der ${n} Kinder genau? Bitte nennen Sie mir alle ${n} Altersangaben zusammen.`,
+        pt: `Qual é a idade exata de cada uma das ${n} crianças? Por favor, envie as ${n} idades juntas.`,
+    }[idioma]
 }
 
 // ── Preferencias ────────────────────────────────────────────────────────────
@@ -401,6 +474,7 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
             if (m.role === 'assistant') {
                 ultimoAsistente = norm(String(m.content ?? ''))
                 preguntaEdadesPendiente = PREGUNTA_EDADES.test(ultimoAsistente)
+                if (pideEdades(ultimoAsistente)) ficha.edadesSolicitadas = true
                 continue
             }
             if (m.role !== 'user') continue
@@ -453,7 +527,10 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
                     } else {
                         // desglose (completo o parcial): se combina con lo ya conocido; el total lo calcula el servidor sólo si está completo
                         if (p.adultos !== undefined) ficha.adultos = p.adultos
-                        if (p.ninos !== undefined) ficha.ninos = p.ninos
+                        if (p.ninos !== undefined) {
+                            if (p.ninos !== ficha.ninos) ficha.edadesSolicitadas = false
+                            ficha.ninos = p.ninos
+                        }
                         ficha.total = p.total
                         if (p.ninos === 0) ficha.edadesNinos = false
                     }
@@ -465,7 +542,11 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
 
             // La corrección más reciente invalida las edades anteriores, incluso si es incompleta o ambigua.
             const eds = leerEdades(texto, preguntaEdadesPendiente)
-            if (eds !== null) edadesNuevas = eds
+            if (eds !== null) {
+                edadesNuevas = eds
+                ficha.edadesSolicitadas = false
+                ficha.edadesAmbiguas = eds.length === 0 && /\d/.test(texto) && new RegExp(`\\b${KID}\\b`).test(norm(texto))
+            }
             preguntaEdadesPendiente = false
 
             // unidad (si el mensaje nombra exactamente una)

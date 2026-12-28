@@ -23,7 +23,8 @@ import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
-import { extraerFicha, bloqueContinuidad, totalDeFicha, type Ficha } from './continuidad.ts'
+import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
+import { detectarCierre, mensajeCierre } from './cierre-conversacion.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
 import { numeroContactoPasajeros, enlaceWhatsapp, bloqueContacto, AVISO_FALLA_TECNICA, LIMITE_WHATSAPP, esPortuguesInequivoco } from './contacto-karina.ts'
 import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
@@ -2442,6 +2443,30 @@ ${bloqueCont}`
     const idiomaDeContacto = (respuesta = ''): Idioma =>
         esPortuguesInequivoco(body) ? 'pt' : detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? detectarIdiomaConSenal(respuesta) ?? 'es'
 
+    // ── 7b. Cierre natural (AB-COM-007) ──────────────────────────────────────────────
+    // Despedida o agradecimiento sin nada pendiente: respuesta fija del servidor, sin llamar al modelo, derivar, reservar ni hablar de
+    // disponibilidad o precios. Se evalúan TODOS los mensajes del huésped aún sin responder: si uno trae una consulta, sigue el flujo normal con
+    // la guarda comercial íntegra.
+    {
+        const sinResponder: string[] = []
+        let ultimoAsistente = ''
+        for (let i = sessionMessages.length - 1; i >= 0; i--) {
+            const m = sessionMessages[i]
+            if (m.role === 'assistant') { ultimoAsistente = String(m.content ?? ''); break }
+            sinResponder.unshift(String(m.content ?? ''))
+        }
+        const cierre = sinResponder.includes(body) ? detectarCierre(sinResponder.join('\n'), ultimoAsistente) : null
+        if (cierre) {
+            const idiomaCierre: Idioma = cierre.idioma ?? fichaTurno?.idioma ?? idiomaHuesped()
+            const entregaCierre = await guardarYEnviarAlHuesped(mensajeCierre(idiomaCierre, cierre.sinReserva), 'cierre_natural', 'Twilio send error (cierre)')
+            console.log(`[whatsapp-bot] cierre_natural idioma=${idiomaCierre} sin_reserva=${cierre.sinReserva} obsoleto=${entregaCierre.obsoleto} conversation_id=${conversation.id}`)
+            if (!entregaCierre.obsoleto) {
+                await supabase.from('core_chat_conversations').update({ last_message_at: new Date().toISOString() }).eq('id', conversation.id)
+            }
+            return twimlEmpty()
+        }
+    }
+
     // Falla de la primera llamada a Claude (HTTP no 2xx, red, timeout). Antes: console.error y
     // silencio total (pasó con la retirada del modelo y con el agotamiento de créditos). Ahora el
     // huésped recibe un aviso honesto, la conversación pasa a humano, Karina es notificada y José
@@ -3798,6 +3823,25 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         await derivarAHumanoDeterministico('PROMESA_EQUIPO', 'promesa_equipo_sin_derivar')
     }
 
+    // ── 12c-bis-2. Edades pendientes (AB-COM-007) ──
+    // El modelo recibe en su contexto que debe pedirlas, pero puede omitirlo: el servidor agrega la pregunta. No corre si el turno derivó: el bot
+    // ya no leerá la respuesta y el resumen a Karina lleva las edades como pendientes. Si el texto ya salió con las fotos, o no cabe en un
+    // mensaje de WhatsApp (1.600 caracteres), va en un mensaje aparte.
+    let preguntaAparte: string | null = null
+    // Tampoco si el servidor ya está pidiendo un dato previo (total de personas contradictorio, o cuál es la solicitud del huésped): se
+    // pregunta una cosa a la vez y, como las edades siguen sin pedirse, la pregunta sale en el turno siguiente.
+    const pideDatoPrevio = IDIOMAS.some(i => assistantText.includes(T.aclararPersonas(i)) || assistantText.includes(textoPedirDatos(i)))
+    if (!shouldDerive && !derivacionYaGestionada() && !pideDatoPrevio) {
+        // Sin señales en el mensaje del huésped, la pregunta sigue el idioma de la respuesta a la que se agrega
+        const idiomaPregunta: Idioma = detectarIdiomaConSenal(body) ?? detectarIdiomaConSenal(assistantText) ?? idiomaHuesped()
+        const pregunta = preguntaEdadesFaltantes(fichaTurno, assistantText, idiomaPregunta)
+        if (pregunta) {
+            if (mediaAlreadySent || assistantText.length + pregunta.length > 1500) preguntaAparte = pregunta
+            else assistantText = `${assistantText.trim()}\n\n${pregunta}`
+            console.log(`[whatsapp-bot] edades_pregunta_servidor aparte=${preguntaAparte !== null} conversation_id=${conversation.id}`)
+        }
+    }
+
     // ── 12c-ter. Validación final del texto que se enviará (Lote 6.1) ────────────────
     // Última comprobación de integridad sobre lo que realmente verá el huésped (incluye respuestas de segunda llamada,
     // plantillas y restos de procesar marcadores, p. ej. «¿##DERIVAR##» que deja «¿»). Aquí NO hay reintento: el turno ya pudo
@@ -3811,6 +3855,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
             if (!shouldDerive && !derivacionYaGestionada()) {
                 await derivarAHumanoDeterministico('RESPUESTA_INVALIDA', `final_${final.codigos.join('+')}`)
             }
+            preguntaAparte = null
             mediaAlreadySent = false // las fotos (si salieron) no se reenvían: solo se envía el texto de respaldo
             enviarAlertaTecnicaAJose('Fallo: respuesta final inválida', final.codigos.join('+'), phone, conversation.id)
         }
@@ -3856,6 +3901,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         return twimlEmpty()
     }
     if (contactoAparte) await guardarYEnviarAlHuesped(contactoAparte, 'contacto_karina', 'Twilio send error (contacto)')
+    if (preguntaAparte) await guardarYEnviarAlHuesped(preguntaAparte, 'edades_pregunta', 'Twilio send error (edades)')
     envioAceptadoPorProveedor = entrega.aceptado // evidencia del envío: Twilio aceptó el mensaje (no es entrega ni lectura)
 
     // ── 14. Actualizar last_message_at (dato informativo; no es un efecto hacia el huésped) ──
