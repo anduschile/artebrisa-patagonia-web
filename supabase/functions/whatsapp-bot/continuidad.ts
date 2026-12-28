@@ -245,8 +245,10 @@ const UNIDAD_EDAD = '(?:anos?|years?|yrs?|jahre?)'
 export function edadesDelMensaje(texto: string, asistentePreguntoEdades: boolean): number[] {
     const t = norm(texto)
     if (/\b(mes|meses|months?|monate?|mese)\b/.test(t)) return []
+    if (/\b(o|or|oder|ou|quizas|maybe|perhaps|tal vez|vielleicht|talvez)\b/.test(t)) return []
     const lista = t.match(new RegExp(`((?:\\b\\d{1,2}\\b[\\s,;/&]*(?:(?:y|and|und|e)\\s+)?)+)${UNIDAD_EDAD}\\b`))
-    let fuente = lista ? lista[1] : ''
+    const explicitas = t.match(/\b(?:edades?|ages?|idades?|alter)\s*(?:(?:ahora|now)\s*)?(?:(?:are|son|sao|sind|:)\s*)?((?:\b\d{1,2}\b[\s,;/&]*(?:(?:y|and|und|e)\s+)?)+)/)
+    let fuente = lista ? lista[1] : explicitas ? explicitas[1] : ''
     if (!fuente && asistentePreguntoEdades && /^(?:\s|\d{1,2}\b|[,;/&.]|\b(?:y|and|und|e)\b)+$/.test(t)) fuente = t
     return [...fuente.matchAll(/\d{1,2}/g)].map(x => Number(x[0]))
 }
@@ -278,9 +280,17 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
     const ficha: Ficha = { idioma: 'es', preferencias: [], cambios: { fechas: false, personas: false, unidad: false } }
     const prefs = new Set<string>()
     let ultimoAsistente = ''
+    let preguntaEdadesPendiente = false
+    // null = no se actualizaron; [] = se intentó corregirlas, pero requieren aclaración.
+    // Se validan después de recuperar la composición, para admitir una corrección al iniciar otra sesión.
+    let edadesNuevas: number[] | null = null
     try {
         for (const m of mensajes) {
-            if (m.role === 'assistant') { ultimoAsistente = norm(String(m.content ?? '')); continue }
+            if (m.role === 'assistant') {
+                ultimoAsistente = norm(String(m.content ?? ''))
+                preguntaEdadesPendiente = PREGUNTA_EDADES.test(ultimoAsistente)
+                continue
+            }
             if (m.role !== 'user') continue
             const texto = String(m.content ?? '')
             if (!texto.trim() || texto === '[Mensaje multimedia]') continue
@@ -342,10 +352,11 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
                 }
             }
 
-            // edades: sólo valen si hay exactamente una por niño ya informado
-            const eds = edadesDelMensaje(texto, PREGUNTA_EDADES.test(ultimoAsistente))
-            if (eds.length > 0 && eds.length === ficha.ninos && eds.every(n => n <= 17)) { ficha.edades = eds; ficha.edadesNinos = true }
-            else if (ficha.edades && ficha.edades.length !== ficha.ninos) { ficha.edades = undefined; ficha.edadesNinos = false }
+            // La corrección más reciente invalida las edades anteriores, incluso si es incompleta o ambigua.
+            const eds = edadesDelMensaje(texto, preguntaEdadesPendiente)
+            if (eds.length > 0 || PREGUNTA_EDADES.test(norm(texto)) || preguntaEdadesPendiente
+                || /\b\d{1,2}\s*(anos?|years?|yrs?|jahre?|meses|months?|monate?)\b/.test(norm(texto))) edadesNuevas = eds
+            preguntaEdadesPendiente = false
 
             // unidad (si el mensaje nombra exactamente una)
             if (unidades.length > 0) {
@@ -371,7 +382,11 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
     ficha.preferencias = [...prefs]
     const ultimosUsuario = mensajes.filter(m => m.role === 'user').slice(-3).map(m => m.content).join('\n')
     ficha.idioma = (detectarIdiomaConSenal(ultimosUsuario) ?? ultimoIdiomaConocido([...previos, ...mensajes])) as Idioma
-    if (previos.length > 0) heredarPersonas(ficha, extraerFicha(previos, hoy))
+    if (previos.length > 0) heredarPersonas(ficha, extraerFicha(previos, hoy), edadesNuevas !== null)
+    if (edadesNuevas !== null) {
+        ficha.edadesNinos = edadesNuevas.length > 0 && edadesNuevas.length === ficha.ninos && edadesNuevas.every(n => n <= 17)
+        ficha.edades = ficha.edadesNinos ? edadesNuevas : undefined
+    }
     if (ficha.checkIn && ficha.checkOut && ficha.checkOut <= ficha.checkIn) { ficha.checkOut = undefined }
     return ficha
 }
@@ -386,14 +401,14 @@ function ultimoIdiomaConocido(mensajes: MensajeHistorial[]): Idioma {
     return 'es'
 }
 
-function heredarPersonas(f: Ficha, previa: Ficha): void {
+function heredarPersonas(f: Ficha, previa: Ficha, edadesActualizadas: boolean): void {
     if (previa.personasAmbiguas || f.personasAmbiguas) return
     if (f.adultos === undefined && f.ninos === undefined && f.total === undefined) {
         if (previa.adultos === undefined && previa.ninos === undefined && previa.total === undefined) return
         f.adultos = previa.adultos; f.ninos = previa.ninos; f.total = previa.total
-        f.edades = previa.edades; f.edadesNinos = previa.edadesNinos
+        if (!edadesActualizadas) { f.edades = previa.edades; f.edadesNinos = previa.edadesNinos }
         f.personasPrevias = true
-    } else if (f.ninos && !f.edadesNinos && previa.ninos === f.ninos && previa.edades) {
+    } else if (!edadesActualizadas && f.ninos && !f.edadesNinos && previa.ninos === f.ninos && previa.edades) {
         f.edades = previa.edades; f.edadesNinos = true
     }
 }
