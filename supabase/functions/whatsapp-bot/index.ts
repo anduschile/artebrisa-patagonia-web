@@ -18,12 +18,13 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { createHmac } from 'node:crypto'
 import { calcularAlternativasBot, mensajeAlternativas, IDIOMAS, preguntaPersonas, textoGrupoGrande, NOTA_PEDIR_PERSONAS, type AlternativasBot, type Idioma, type Situacion } from './alternativas.ts'
-import { validarRespuesta, detectarIdiomaHuesped, textoRespaldo, NOTA_REINTENTO, type CodigoRespuesta } from './response-validator.ts'
+import { validarRespuesta, detectarIdiomaConSenal, textoRespaldo, NOTA_REINTENTO, type CodigoRespuesta } from './response-validator.ts'
 import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
-import { extraerFicha, bloqueContinuidad, type Ficha } from './continuidad.ts'
+import { extraerFicha, bloqueContinuidad, totalDeFicha, type Ficha } from './continuidad.ts'
+import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
 import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
@@ -140,6 +141,9 @@ function isLastMinuteReservation(checkIn: string, today: string): boolean {
  * (no hay columna dedicada; se reutiliza el campo de texto libre ya existente).
  */
 const LAST_MINUTE_NOTES_TAG = '[ULTIMO_MOMENTO]'
+
+/** AB-COM-006: antigüedad máxima de los mensajes de una sesión anterior de los que se conservan idioma, personas y edades. */
+const PREVIOS_FICHA_DIAS = 7
 
 /**
  * Ventana de expiración de una reserva 'inquiry': 2 horas si está marcada como de
@@ -1084,6 +1088,48 @@ async function getOccupiedUnitIds(
         return { error: false, occupied }
     } catch (e) {
         return errorLecturaDisponibilidad('getOccupiedUnitIds', e)
+    }
+}
+
+/**
+ * AB-COM-006: solicitudes VIGENTES cuyo teléfono es el mismo número completo que escribe por WhatsApp, y las otras ocupaciones que se cruzan con
+ * ellas. Sólo lectura. Cualquier falla devuelve { error: true }: la solicitud se trata como ajena (comportamiento anterior), nunca al revés.
+ */
+type LecturaPropias = { error: true; transitorio?: boolean } | { error: false; propias: SolicitudVigente[] }
+async function leerSolicitudesPropias(supabase: any, phone: string, signal: AbortSignal): Promise<LecturaPropias> {
+    try {
+        const vigentes = (await leerPaginasCompletas<SolicitudVigente & { status: string }>(
+            () => supabase
+                .from('core_reservations')
+                .select('id, unit_id, guest_id, status, check_in, check_out, adults, children, quoted_total, payment_status, payment_url, created_at, notes', { count: 'exact' })
+                .eq('status', 'inquiry')
+                .gte('created_at', new Date(Date.now() - inquiryExpiryMs(null)).toISOString()),
+            { signal },
+        )).filter(bloqueaReserva)
+        const ids = [...new Set(vigentes.map(r => r.guest_id).filter((x): x is string => !!x))]
+        if (ids.length === 0) return { error: false, propias: [] }
+        const { data: fichas, error } = await supabase.from('core_guests').select('id, phone').in('id', ids).abortSignal(signal)
+        if (error) throw error
+        const titulares = new Set(((fichas ?? []) as Array<{ id: string; phone: string | null }>).filter(g => mismoTelefono(g.phone, phone)).map(g => g.id))
+        const propias = vigentes.filter(r => r.guest_id !== null && titulares.has(r.guest_id))
+        // ¿Hay además una ocupación AJENA sobre las mismas fechas? Entonces la unidad no está retenida «para el huésped» y no se le informa eso.
+        for (const s of propias) {
+            const otras = await leerPaginasCompletas<{ id: string; status: string; check_in: string; check_out: string; created_at: string; notes: string | null }>(
+                () => supabase
+                    .from('core_reservations')
+                    .select('id, status, check_in, check_out, created_at, notes', { count: 'exact' })
+                    .eq('unit_id', s.unit_id)
+                    .in('status', ['inquiry', 'confirmed', 'blocked'])
+                    .lt('check_in', s.check_out)
+                    .gt('check_out', s.check_in),
+                { signal },
+            )
+            s.ocupacion_ajena = otras.some(o => !propias.some(p => p.id === o.id) && bloqueaReserva(o))
+        }
+        return { error: false, propias }
+    } catch (e) {
+        console.error(`[whatsapp-bot] solicitud_propia: lectura no verificada, se trata como ajena: ${errorSeguro(e)}`)
+        return { error: true }
     }
 }
 
@@ -2188,8 +2234,10 @@ Deno.serve(async (req: Request) => {
     // interno (role 'system', que el historial del bot no lee) y lo usa en el correo; a WhatsApp va la versión corta en la misma variable
     // de la plantilla aprobada. UNA sola notificación por turno: las llamadas siguientes se omiten. Los logs no llevan datos personales.
     let fichaTurno: Ficha | null = null
+    // AB-COM-006: un mensaje sin señales de idioma («9th to 14th March?») conserva el idioma de la conversación en vez de asumir español.
+    const idiomaHuesped = () => detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? 'es'
     let avisoKarinaEnviado = false
-    let reservaPagoTurno: 'solicitud_creada_pago_pendiente' | 'sin_reserva_en_este_turno' | undefined
+    let reservaPagoTurno: 'solicitud_creada_pago_pendiente' | 'solicitud_vigente_verificada' | 'sin_reserva_en_este_turno' | undefined
     async function notificarKarina(texto: string, sendEmail = true, motivo: MotivoDerivacion = { tipo: 'otro' }): Promise<void> {
         derivacionNotificadaEnTurno = true
         if (avisoKarinaEnviado) {
@@ -2314,10 +2362,14 @@ Deno.serve(async (req: Request) => {
     // Ficha determinística (sin llamadas al modelo, sin persistencia) con lo que el huésped YA dijo en esta sesión; se agrega al prompt
     // para que no se vuelva a pedir. Mejor esfuerzo: un error de extracción nunca interrumpe el turno. El log no lleva valores.
     try {
+        const paraFicha = (ms: typeof historyAsc) => ms.map(m => ({ role: m.role as string, content: String(m.content ?? ''), created_at: String(m.created_at ?? '') }))
+        // AB-COM-006: lo anterior al corte de sesión sólo aporta idioma, personas y edades, y sólo si es reciente (el modelo sigue sin recibirlo).
+        const previosDesde = Date.now() - PREVIOS_FICHA_DIAS * 24 * 60 * 60 * 1000
         fichaTurno = extraerFicha(
-            sessionMessages.map(m => ({ role: m.role as string, content: String(m.content ?? ''), created_at: String(m.created_at ?? '') })),
+            paraFicha(sessionMessages),
             getTodayInChile(),
             activeUnits.map(u => ({ code: u.code, name: u.name, unit_type: u.unit_type, base_price: u.base_price })),
+            paraFicha(historyAsc.slice(0, sessionStart).filter(m => new Date(m.created_at).getTime() >= previosDesde)),
         )
         const bloqueCont = bloqueContinuidad(fichaTurno)
         if (bloqueCont) systemPrompt += `
@@ -2534,7 +2586,7 @@ ${bloqueCont}`
 
             if (!recuperada) {
                 const resumen = `Respuesta automática inválida del bot (códigos: ${inicial.codigos.join('+')}; recuperación: ${resultado}). Último mensaje del huésped: "${body.replace(/\s+/g, ' ').slice(0, 250)}"`
-                assistantText = `${textoRespaldo(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen, tipo: 'respuesta_invalida' })}`
+                assistantText = `${textoRespaldo(idiomaHuesped())} ##DERIVAR##${JSON.stringify({ resumen, tipo: 'respuesta_invalida' })}`
                 enviarAlertaTecnicaAJose('Fallo: respuesta inválida del modelo sin recuperación', `${inicial.codigos.join('+')} / ${resultado}`, phone, conversation.id)
             }
         }
@@ -2635,7 +2687,7 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
             console.log(`[whatsapp-bot] verificacion_comercial: correccion=${resultado} conversation_id=${conversation.id}`)
             if (!corregida) {
                 const resumen = `Respuesta del bot con disponibilidad, ocupación o precio sin verificar (motivos: ${hallazgo.motivos.join('+')}; corrección: ${resultado}). Último mensaje del huésped: "${body.replace(/\s+/g, ' ').slice(0, 250)}"`
-                assistantText = `${T.noVerificable(detectarIdiomaHuesped(body))} ##DERIVAR##${JSON.stringify({ resumen, tipo: 'no_verificable' })}`
+                assistantText = `${T.noVerificable(idiomaHuesped())} ##DERIVAR##${JSON.stringify({ resumen, tipo: 'no_verificable' })}`
                 enviarAlertaTecnicaAJose('Fallo: afirmación comercial sin verificar', `${hallazgo.motivos.join('+')} / ${resultado}`, phone, conversation.id)
             }
         }
@@ -2650,7 +2702,7 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
     // opcional: una falla de verificación se comunica con un mensaje honesto y localizado, no con una derivación genérica.
     function idiomaTurno(v: unknown): Idioma {
         const s = typeof v === 'string' ? v.trim().toLowerCase().slice(0, 2) : ''
-        return (IDIOMAS as string[]).includes(s) ? (s as Idioma) : detectarIdiomaHuesped(body)
+        return (IDIOMAS as string[]).includes(s) ? (s as Idioma) : idiomaHuesped()
     }
 
     let derivacionTurnoHecha = false
@@ -2879,6 +2931,49 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         return { text: T.noCabe(i, unit, guests, unit.capacity_total), usedFallback: false }
     }
 
+    // ── AB-COM-006 (etapa A): la ocupación puede ser la solicitud vigente del propio huésped ────────────────────────
+    // Se consulta sólo cuando la respuesta sería «no disponible» (o al confirmar una reserva). Nunca crea ni modifica solicitudes ni emite enlaces.
+    let propiasTurno: SolicitudVigente[] | null = null
+    async function buscarSolicitudPropia(unitId: string | null, checkIn: string, checkOut: string): Promise<Decision> {
+        if (propiasTurno === null) {
+            const r = await leerAcotada<LecturaPropias>('solicitud_propia', LECTURA_MIN_MS, (signal) => leerSolicitudesPropias(supabase, phone, signal), () => ({ error: true }))
+            propiasTurno = r.error ? [] : r.propias
+        }
+        if (propiasTurno.length === 0) return { tipo: 'ninguna' }
+        const f = fichaTurno
+        const d = decidirSolicitudPropia({
+            propias: propiasTurno, checkIn, checkOut, unitId,
+            dicho: {
+                unitId: activeUnits.find(u => u.code === f?.unidad?.code)?.id,
+                checkIn: f?.fechasAmbiguas ? undefined : f?.checkIn, checkOut: f?.fechasAmbiguas ? undefined : f?.checkOut,
+                personas: f && !f.personasPrevias ? totalDeFicha(f) : null,
+            },
+        })
+        if (d.tipo !== 'ninguna') console.log(`[whatsapp-bot] solicitud_propia: decision=${d.tipo}${d.tipo === 'revisar' ? ` motivo=${d.motivo}` : ''} conversation_id=${conversation.id}`)
+        return d
+    }
+    async function responderSolicitudPropia(d: Exclude<Decision, { tipo: 'ninguna' }>, idioma: Idioma): Promise<{ text: string; usedFallback: boolean }> {
+        if (d.tipo === 'pedir_datos') return { text: textoPedirDatos(idioma), usedFallback: false }
+        const hasta = (s: SolicitudVigente) => new Date(new Date(s.created_at).getTime() + inquiryExpiryMs(s.notes))
+            .toLocaleTimeString('es-CL', { timeZone: 'America/Punta_Arenas', hour: '2-digit', minute: '2-digit', hour12: false })
+        const nombre = (id: string) => activeUnits.find(u => u.id === id)?.name ?? 'unidad'
+        let text = textoRevisar(idioma)
+        let total: number | null = null
+        if (d.tipo === 'informar') {
+            const s = d.solicitud
+            // El total guardado lo pudo fijar el navegador: sólo se menciona si coincide con la tarifa leída ahora por el servidor.
+            const unidad = activeUnits.find(u => u.id === s.unit_id)
+            const precio = unidad ? await leerPrecio(unidad, s.check_in, s.check_out) : null
+            if (precio?.verificado && Math.round(precio.total) === Math.round(Number(s.quoted_total))) total = precio.total
+            text = textoInformar(idioma, { unidad: nombre(s.unit_id), checkIn: s.check_in, checkOut: s.check_out, hasta: hasta(s), total })
+        }
+        reservaPagoTurno = 'solicitud_vigente_verificada'
+        if ((await marcarConversacionHumana()) === 'obsoleto') return { text, usedFallback: false }
+        const detalle = detalleParaKarina(d, { unidad: nombre, hasta, tarifaVigente: total })
+        await notificarKarina(`${detalle}. Último mensaje del huésped: "${body}"`, true, { tipo: 'solicitud_vigente', detalle })
+        return { text, usedFallback: false }
+    }
+
     // ── 9. Detectar y procesar ##COTIZAR## (cotización con precio real, 2da llamada) ────
     // processCotizarMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##COTIZAR## crudo que se filtró en la segunda llamada, sin duplicar lógica.
@@ -2929,6 +3024,8 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
             return await derivarAHumanoDeterministico('COTIZAR', 'disponibilidad_no_verificada', T.noVerificable(idioma))
         }
         if (unitOccupied) {
+            const propiaCot = await buscarSolicitudPropia(unit.id, check_in, check_out)
+            if (propiaCot.tipo !== 'ninguna') return await responderSolicitudPropia(propiaCot, idioma)
             anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'ninguna', motivo: 'occupied' } })
             console.error(`[whatsapp-bot] ##COTIZAR## unidad ocupada, no se cotiza: ${unidadLog(unit_code)} ${fechaSegura(check_in)} ${fechaSegura(check_out)}`)
             const altCot = await alternativasParaTurno(guests, unit.id, check_in, check_out)
@@ -3015,6 +3112,16 @@ ${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
             return await derivarAHumanoDeterministico('LISTAR_PRECIOS', listaVacia ? 'lista_vacia_disponibilidad_no_verificada' : 'disponibilidad_no_verificada', T.noVerificable(idioma))
         }
         const occupied = occupiedResult.occupied
+
+        // AB-COM-006: si una de las ocupadas es la solicitud del propio huésped se le dice; si aún no la identificó y hay otras unidades aptas
+        // libres, se listan igual y la pregunta va al final.
+        let notaPropia = ''
+        if (occupied.size > 0) {
+            const propiaLista = await buscarSolicitudPropia(null, check_in, check_out)
+            const hayAptas = (listaVacia ? activeUnits : knownUnits).some(u => !occupied.has(u.id) && (guests === null || u.capacity_total >= guests))
+            if (propiaLista.tipo === 'pedir_datos' && hayAptas) notaPropia = `\n\n${textoPedirDatos(idioma)}`
+            else if (propiaLista.tipo !== 'ninguna') return await responderSolicitudPropia(propiaLista, idioma)
+        }
 
         if (listaVacia) {
             // Todas las unidades activas libres para esas fechas; la capacidad se filtra abajo si se conoce el grupo
@@ -3111,7 +3218,7 @@ ${preguntaPersonas(idioma)}` : baseNinguna, usedFallback: false }
         const libresPlantilla = priced.map(p => ({ unit: activeUnits.find(u => u.code === p.code) as Unit, total: p.totalPrice }))
         const ocupadasPlantilla = knownUnits.filter(u => removedOccupiedCodes.includes(u.code))
         const sinPrecio = unitsToPrice.filter(u => failedCodes.includes(u.code))
-        const textoLista = plantilla(idioma, { tipo: 'listado', checkIn: check_in, checkOut: check_out, libres: libresPlantilla, ocupadas: ocupadasPlantilla, sinGrupo: guests === null, sinPrecio })
+        const textoLista = plantilla(idioma, { tipo: 'listado', checkIn: check_in, checkOut: check_out, libres: libresPlantilla, ocupadas: ocupadasPlantilla, sinGrupo: guests === null, sinPrecio }) + notaPropia
         if (sinPrecio.length > 0) return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'precio_parcial_no_verificado', textoLista)
         return { text: textoLista, usedFallback: false }
     }
@@ -3289,6 +3396,10 @@ ${preguntaPersonas(idioma)}` : baseNinguna, usedFallback: false }
             anotarBusqueda({ scope: 'unit', checkIn: check_in, checkOut: check_out, resultado: { tipo: 'error', codigo: 'availability_error' } })
             return await derivarAHumanoDeterministico('VERIFICAR_DISPONIBILIDAD', 'error_bd_disponibilidad', T.noVerificable(idioma))
         }
+        if (!availabilityCheck.disponible) {
+            const propiaVerif = await buscarSolicitudPropia(unit.id, check_in, check_out)
+            if (propiaVerif.tipo !== 'ninguna') return await responderSolicitudPropia(propiaVerif, idioma)
+        }
         anotarBusqueda({
             scope: 'unit', checkIn: check_in, checkOut: check_out,
             resultado: availabilityCheck.disponible
@@ -3351,9 +3462,16 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
     // Lote 6.4C: sin un total de personas verificable (falta, desglose parcial o contradictorio) no se procesa la reserva: se pide aclarar el total
     // en lugar de completar con ceros; no se crea reserva, ni enlace de pago, ni derivación.
     const grupoReserva = parseResult.success ? totalPersonas(parseResult.data) : null
+    // AB-COM-006: si el huésped confirma lo que ya solicitó, no se intenta crear otra reserva ni se emite un enlace: se reconoce la existente.
+    const unidadReserva = parseResult.success ? activeUnits.find(u => u.code === parseResult.data.unidad_codigo) : undefined
+    const propiaReserva: Decision = parseResult.success && unidadReserva && grupoReserva?.estado === 'ok'
+        ? await buscarSolicitudPropia(unidadReserva.id, parseResult.data.check_in, parseResult.data.check_out)
+        : { tipo: 'ninguna' }
     if (parseResult.success && grupoReserva !== null && grupoReserva.estado !== 'ok') {
         console.warn(`[whatsapp-bot] ##RESERVA_LISTA## sin total de personas verificable (estado=${grupoReserva.estado}): se pide aclarar, no se crea reserva ni enlace de pago conversation_id=${conversation.id}`)
         assistantText = T.aclararPersonas(idiomaTurno(undefined))
+    } else if (propiaReserva.tipo !== 'ninguna') {
+        assistantText = (await responderSolicitudPropia(propiaReserva, idiomaTurno(undefined))).text
     } else if (parseResult.success) {
         // JSON parseó correctamente — procesar la reserva
         assistantText = assistantText.replace(/##RESERVA_LISTA##\{[^}]*\}/, '').trim()
@@ -3672,7 +3790,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         const final = validarRespuesta(assistantText, { etapa: 'final', textosHuesped, stopReason: null })
         if (!final.ok) {
             logRespuestaInvalida('final', final.codigos)
-            assistantText = textoRespaldo(detectarIdiomaHuesped(body))
+            assistantText = textoRespaldo(idiomaHuesped())
             if (!shouldDerive && !derivacionYaGestionada()) {
                 await derivarAHumanoDeterministico('RESPUESTA_INVALIDA', `final_${final.codigos.join('+')}`)
             }
