@@ -45,6 +45,7 @@ class FakeDb {
         this.messages = []
         this.units = makeUnits()
         this.reservations = new FilasConId()
+        this.guests = new FilasConId()   // Lote 12B: tabla core_guests (evidencia de reservas por teléfono)
         this.rates = new FilasConId()
         this.seq = 0
         this.hooks = {}
@@ -56,7 +57,7 @@ class FakeDb {
     }
     ts() { return new Date(Date.now() + (this.seq++)).toISOString() }
     table(t) {
-        return { core_chat_conversations: this.conversations, core_chat_messages: this.messages, core_units: this.units, core_reservations: this.reservations, core_unit_daily_rates: this.rates, unit_photos: this.unitPhotos }[t] ?? []
+        return { core_chat_conversations: this.conversations, core_chat_messages: this.messages, core_units: this.units, core_reservations: this.reservations, core_guests: this.guests, core_unit_daily_rates: this.rates, unit_photos: this.unitPhotos }[t] ?? []
     }
     exec(q) {
         const rows = this.table(q.table)

@@ -630,7 +630,8 @@ test('18 con ALTERNATIVAS_ENABLED=false: no se buscan alternativas, no se pregun
     await bot.send('cabaña 2')
     // dos lecturas, ambas de las fechas PEDIDAS: la unidad consultada y el estado de todas las unidades; ninguna de fechas cercanas (alternativas)
     const pedidas = `core_reservations|lt:check_in:${OUT},gt:check_out:${IN}`
-    assert.deepEqual(consultas, [pedidas, pedidas], 'sólo lecturas de verificación de las fechas pedidas; ninguna de alternativas')
+    // AB-COM-006: entre ambas, la lectura de solicitudes vigentes (sin fechas) para saber si la ocupación es del propio huésped
+    assert.deepEqual(consultas, [pedidas, 'core_reservations|', pedidas], 'sólo lecturas de verificación; ninguna de alternativas')
     const msg = bot.guestMessages()[0]
     assert.match(msg, /Cabaña 2 no está disponible/)
     assert.doesNotMatch(msg, /cuántas personas son/)

@@ -21,6 +21,7 @@ export type TipoMotivo =
     | 'falla_servicio'        // falla del servicio de respuestas automáticas
     | 'reserva_incompleta'    // el huésped ya había confirmado y la reserva no pudo completarse
     | 'promesa_equipo'        // el bot prometió que el equipo respondería
+    | 'solicitud_vigente'     // el huésped ya tiene una solicitud que retiene las fechas (AB-COM-006)
     | 'otro'
 
 export interface MotivoDerivacion { tipo: TipoMotivo; detalle?: string }
@@ -29,7 +30,7 @@ export const TIPOS_MOTIVO: readonly TipoMotivo[] = ['solicitud_modelo', 'grupo_g
 export const esTipoMotivo = (v: unknown): v is TipoMotivo => typeof v === 'string' && (TIPOS_MOTIVO as readonly string[]).includes(v)
 
 /** Estado de reserva/pago que el SISTEMA conoce con certeza en este turno (no se deduce de lo que dijo el modelo). */
-export type ReservaPago = 'solicitud_creada_pago_pendiente' | 'sin_reserva_en_este_turno'
+export type ReservaPago = 'solicitud_creada_pago_pendiente' | 'solicitud_vigente_verificada' | 'sin_reserva_en_este_turno'
 
 export interface EntradaResumen {
     ficha: Ficha
@@ -68,6 +69,7 @@ const MOTIVO: Record<TipoMotivo, string> = {
     falla_servicio: 'El servicio de respuestas automáticas no estuvo disponible: el cliente no recibió respuesta automática',
     reserva_incompleta: 'El cliente ya había confirmado sus datos y la reserva no pudo completarse automáticamente',
     promesa_equipo: 'El asistente prometió que el equipo respondería',
+    solicitud_vigente: 'El huésped tiene una solicitud vigente que retiene las fechas',
     otro: 'Consulta que el asistente automático no pudo resolver por sí solo',
 }
 
@@ -105,7 +107,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     }
     if (!f.personasAmbiguas) {
         if (f.adultos !== undefined) dado.push(`Adultos: ${f.adultos}`)
-        if (f.ninos !== undefined) dado.push(`Niños: ${f.ninos}${(f.ninos ?? 0) > 0 && !f.edadesNinos ? ' (edades no informadas)' : ''}`)
+        if (f.ninos !== undefined) dado.push(`Niños: ${f.ninos}${(f.ninos ?? 0) > 0 && !f.edadesNinos ? ' (edades no informadas)' : f.edades ? ` (edades: ${f.edades.join(', ')})` : ''}`)
         if (total !== null) dado.push(`Total de huéspedes: ${total}`)
     }
     if (f.unidad) dado.push(`Unidad de interés: ${f.unidad.name} (mencionada por el cliente)`)
@@ -114,6 +116,8 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     // ── Estado de reserva y pago ──
     const reserva = e.reservaPago === 'solicitud_creada_pago_pendiente'
         ? 'Solicitud de reserva creada en este turno; pago PENDIENTE (no hay pago confirmado)'
+        : e.reservaPago === 'solicitud_vigente_verificada'
+        ? 'Solicitud vigente comprobada en el sistema (ver motivo); el bot no creó reservas ni enlaces de pago'
         : e.reservaPago === 'sin_reserva_en_este_turno'
             ? 'No se creó reserva ni pago en este turno'
             : 'No verificado por el sistema (no afirmar que hay reserva ni pago confirmados)'
@@ -132,6 +136,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     const cambio = f.cambios.fechas || f.cambios.personas || f.cambios.unidad
     let accion: string
     if (e.motivo.tipo === 'grupo_grande') accion = 'Contactar al cliente y armar una combinación de unidades (el bot no verificó ni cotizó nada para este grupo)'
+    else if (e.motivo.tipo === 'solicitud_vigente') accion = 'Escribir al cliente antes de que venza la retención y completar la solicitud existente (no crear otra)'
     else if (e.motivo.tipo === 'falla_servicio') accion = 'Responder cuanto antes al cliente: no recibió respuesta automática'
     else if (cambio) accion = 'El cliente cambió las condiciones de la estadía: volver a verificar disponibilidad y precio antes de confirmar cualquier cifra anterior'
     else if (pend.length > 0) accion = `Pedir al cliente: ${pend.join('; ')}`
@@ -168,7 +173,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
         total !== null ? `${f.adultos !== undefined && f.ninos !== undefined ? `${f.adultos}A+${f.ninos}N=` : ''}${total} pers.` : 'personas pendientes',
         f.unidad ? f.unidad.name : null,
         ver.length ? ver.slice(0, 2).map(l => l.replace(/^Disponibilidad /, 'Disp ').replace(' (verificado ahora)', '')).join(' / ') : 'Disp./precio NO verificados ahora',
-        `Reserva/pago: ${e.reservaPago === 'solicitud_creada_pago_pendiente' ? 'pago pendiente' : e.reservaPago === 'sin_reserva_en_este_turno' ? 'sin reserva' : 'no verificado'}`,
+        `Reserva/pago: ${e.reservaPago === 'solicitud_creada_pago_pendiente' ? 'pago pendiente' : e.reservaPago === 'solicitud_vigente_verificada' ? 'solicitud vigente' : e.reservaPago === 'sin_reserva_en_este_turno' ? 'sin reserva' : 'no verificado'}`,
         `Motivo: ${limpiar(MOTIVO[e.motivo.tipo], 90)}${detalle ? ` — ${limpiar(detalle, 260)}` : ''}`,
         pendientes.length ? `Falta: ${limpiar(pendientes.slice(0, 3).join('; '), 140)}` : null,
         `Acción: ${limpiar(accion, 110)}`,

@@ -206,15 +206,21 @@ const PISTAS_ES = /\b(hola|gracias|por favor|cabaña|cabana|disponibilidad|dispo
 
 /** Idioma del último mensaje del huésped (heurística por palabras clave; ante la duda o empate, español). */
 export function detectarIdiomaHuesped(texto: string | null | undefined): IdiomaRespaldo {
-    const t = (texto ?? '').toLowerCase()
-    if (!t.trim()) return 'es'
+    return detectarIdiomaConSenal(texto) ?? 'es'
+}
+
+/** Igual que detectarIdiomaHuesped, pero null si el texto no trae ninguna señal («What about 9th to 14th March?»): quien llama decide (AB-COM-006). */
+export function detectarIdiomaConSenal(texto: string | null | undefined): IdiomaRespaldo | null {
+    // El nombre propio de una unidad no es señal de español («I chose Cabaña Lupino»).
+    const t = (texto ?? '').replace(/(?:caba[ñn]a|tiny house|departamento)\s+(?:\d+|chilco|ciruelillo|flor de notro|lupino|calafate|margarita|ñirre|violeta)/gi, ' ').toLowerCase()
+    if (!t.trim()) return null
     let mejor: IdiomaRespaldo = 'es'
     let max = (t.match(PISTAS_ES) ?? []).length
     for (const k of ['en', 'de', 'pt'] as const) {
         const n = (t.match(new RegExp(PISTAS[k].source, 'gi')) ?? []).length
         if (n > max) { max = n; mejor = k }
     }
-    return mejor
+    return max > 0 ? mejor : null
 }
 
 const TEXTO_RESPALDO: Record<IdiomaRespaldo, string> = {

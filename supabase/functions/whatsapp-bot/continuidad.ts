@@ -10,7 +10,7 @@
 //  · El dato más reciente reemplaza al anterior (corrección del huésped) y se registra que hubo un cambio.
 //  · Nada se persiste: la ficha se recalcula en cada turno desde el historial (sin migraciones ni estructuras nuevas).
 import type { Idioma } from './alternativas.ts'
-import { detectarIdiomaHuesped } from './response-validator.ts'
+import { detectarIdiomaConSenal } from './response-validator.ts'
 import { unidadesMencionadas, esFechaReal, type UnidadCatalogo } from './verificacion-comercial.ts'
 
 export type Origen = 'explicito' | 'interpretado'
@@ -31,6 +31,10 @@ export interface Ficha {
     personasAmbiguas?: boolean
     /** el huésped indicó edades de los niños */
     edadesNinos?: boolean
+    /** edades de los niños (sólo si hay exactamente una por niño) */
+    edades?: number[]
+    /** personas y edades vienen de una sesión anterior de la misma conversación (AB-COM-006) */
+    personasPrevias?: boolean
     unidad?: { code: string; name: string }
     preferencias: string[]
     /** el huésped modificó antes un dato ya entregado: cualquier verificación o cotización previa dejó de ser vigente */
@@ -234,6 +238,19 @@ export function nombreDelMensaje(texto: string, asistantePreguntoNombre: boolean
 const PREGUNTA_NOMBRE = /\b(nombre|a nombre de|como te llamas|como se llama|your name|name for|wie heissen|ihr name|seu nome|teu nome|qual (?:e )?o seu nome)\b/
 const PREGUNTA_PERSONAS = /\b(cuantas personas|cuantos (?:son|seran|viajan|adultos|huespedes)|how many (?:people|guests|persons|adults|of you)|wie viele|quantas pessoas|quantos (?:sao|serao|adultos)|numero de personas|numero de huespedes)\b/
 
+const PREGUNTA_EDADES = /\b(edad|edades|how old|ages?|wie alt|alter|idades?|quantos anos)\b/
+const UNIDAD_EDAD = '(?:anos?|years?|yrs?|jahre?)'
+
+/** Edades que expresa el mensaje («13, 10 and 6 years old»; o «13, 10 y 6» si el bot acaba de preguntarlas). [] si no hay o si habla de meses. */
+export function edadesDelMensaje(texto: string, asistentePreguntoEdades: boolean): number[] {
+    const t = norm(texto)
+    if (/\b(mes|meses|months?|monate?|mese)\b/.test(t)) return []
+    const lista = t.match(new RegExp(`((?:\\b\\d{1,2}\\b[\\s,;/&]*(?:(?:y|and|und|e)\\s+)?)+)${UNIDAD_EDAD}\\b`))
+    let fuente = lista ? lista[1] : ''
+    if (!fuente && asistentePreguntoEdades && /^(?:\s|\d{1,2}\b|[,;/&.]|\b(?:y|and|und|e)\b)+$/.test(t)) fuente = t
+    return [...fuente.matchAll(/\d{1,2}/g)].map(x => Number(x[0]))
+}
+
 // ── Preferencias ────────────────────────────────────────────────────────────
 
 const PREFERENCIAS: Array<[RegExp, string]> = [
@@ -254,8 +271,10 @@ function textoUnidad(u: { name: string }) { return u.name }
 /**
  * Ficha de la conversación a partir de los mensajes de la sesión (en orden cronológico). `hoy` = fecha comercial de Puerto Natales.
  * Función pura y determinística; nunca lanza (ante cualquier error devuelve lo extraído hasta ese momento).
+ * `previos` (AB-COM-006): mensajes de la misma conversación anteriores a la sesión. Sólo aportan idioma, personas y edades cuando la sesión no
+ * los trae; las fechas, la unidad y las cotizaciones anteriores NO se heredan.
  */
-export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades: UnidadCatalogo[] = []): Ficha {
+export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades: UnidadCatalogo[] = [], previos: MensajeHistorial[] = []): Ficha {
     const ficha: Ficha = { idioma: 'es', preferencias: [], cambios: { fechas: false, personas: false, unidad: false } }
     const prefs = new Set<string>()
     let ultimoAsistente = ''
@@ -323,6 +342,11 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
                 }
             }
 
+            // edades: sólo valen si hay exactamente una por niño ya informado
+            const eds = edadesDelMensaje(texto, PREGUNTA_EDADES.test(ultimoAsistente))
+            if (eds.length > 0 && eds.length === ficha.ninos && eds.every(n => n <= 17)) { ficha.edades = eds; ficha.edadesNinos = true }
+            else if (ficha.edades && ficha.edades.length !== ficha.ninos) { ficha.edades = undefined; ficha.edadesNinos = false }
+
             // unidad (si el mensaje nombra exactamente una)
             if (unidades.length > 0) {
                 const us = unidadesMencionadas(texto, unidades)
@@ -346,9 +370,32 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
 
     ficha.preferencias = [...prefs]
     const ultimosUsuario = mensajes.filter(m => m.role === 'user').slice(-3).map(m => m.content).join('\n')
-    ficha.idioma = detectarIdiomaHuesped(ultimosUsuario) as Idioma
+    ficha.idioma = (detectarIdiomaConSenal(ultimosUsuario) ?? ultimoIdiomaConocido([...previos, ...mensajes])) as Idioma
+    if (previos.length > 0) heredarPersonas(ficha, extraerFicha(previos, hoy))
     if (ficha.checkIn && ficha.checkOut && ficha.checkOut <= ficha.checkIn) { ficha.checkOut = undefined }
     return ficha
+}
+
+/** Idioma del mensaje más reciente del huésped que trae señales; sin ninguno, español. */
+function ultimoIdiomaConocido(mensajes: MensajeHistorial[]): Idioma {
+    for (let i = mensajes.length - 1; i >= 0; i--) {
+        if (mensajes[i].role !== 'user') continue
+        const idioma = detectarIdiomaConSenal(mensajes[i].content)
+        if (idioma) return idioma as Idioma
+    }
+    return 'es'
+}
+
+function heredarPersonas(f: Ficha, previa: Ficha): void {
+    if (previa.personasAmbiguas || f.personasAmbiguas) return
+    if (f.adultos === undefined && f.ninos === undefined && f.total === undefined) {
+        if (previa.adultos === undefined && previa.ninos === undefined && previa.total === undefined) return
+        f.adultos = previa.adultos; f.ninos = previa.ninos; f.total = previa.total
+        f.edades = previa.edades; f.edadesNinos = previa.edadesNinos
+        f.personasPrevias = true
+    } else if (f.ninos && !f.edadesNinos && previa.ninos === f.ninos && previa.edades) {
+        f.edades = previa.edades; f.edadesNinos = true
+    }
 }
 
 /** Noches de la ficha (null si falta alguna fecha). */
@@ -405,7 +452,7 @@ export function bloqueContinuidad(f: Ficha): string {
         datos.push(`- Fechas: entrada ${f.checkIn}${f.checkOut ? `, salida ${f.checkOut}${n ? ` (${n} noche${n === 1 ? '' : 's'})` : ''}` : ', salida aún desconocida'}${origen}`)
     }
     const pers = etiquetaPersonas(f)
-    if (pers) datos.push(`- Personas: ${pers} (lo dijo el huésped)`)
+    if (pers) datos.push(`- Personas: ${pers}${f.edades ? `; edades de los niños: ${f.edades.join(', ')}` : ''} ${f.personasPrevias ? '(lo dijo el huésped en una conversación anterior reciente: úsalo y menciónalo al responder, para que pueda corregirlo)' : '(lo dijo el huésped)'}`)
     if (f.unidad) datos.push(`- Alojamiento de interés: ${f.unidad.name} (lo mencionó el huésped; no implica disponibilidad ni autoriza reservar)`)
     if (f.preferencias.length) datos.push(`- Preferencias mencionadas: ${f.preferencias.join(', ')}`)
     const pendientes = pendientesDeFicha(f)
