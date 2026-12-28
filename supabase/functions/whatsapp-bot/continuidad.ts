@@ -241,16 +241,69 @@ const PREGUNTA_PERSONAS = /\b(cuantas personas|cuantos (?:son|seran|viajan|adult
 const PREGUNTA_EDADES = /\b(edad|edades|how old|ages?|wie alt|alter|idades?|quantos anos)\b/
 const UNIDAD_EDAD = '(?:anos?|years?|yrs?|jahre?)'
 
-/** Edades que expresa el mensaje («13, 10 and 6 years old»; o «13, 10 y 6» si el bot acaba de preguntarlas). [] si no hay o si habla de meses. */
+// Regla conservadora (AB-COM-006): una edad sólo vale si es inequívoca. No se buscan números «que parezcan» edades dentro del texto: se retiran
+// los que claramente son otra cosa (fechas, noches, cantidad de personas, alojamiento, precios) y TODOS los que queden deben formar una única lista.
+// Así, rangos («5-6»), alternativas («5 or 6», «5/6»), fracciones o números sueltos la rompen y se pide aclaración.
+const SEP_RANGO = '(?:-|–|—|to|al?|until|till|hasta|bis|ate|and|y|und|e)'
+const DIA = '\\d{1,2}(?:st|nd|rd|th|\\.)?'
+const MESES_RE = `(?:${Object.keys(MES).join('|')})\\b(?!\\s+be\\b)`
+const DUDA = /\b(?:o|or|oder|ou|quizas?|maybe|perhaps|tal vez|vielleicht|talvez|approx\w*|aprox\w*|roughly|mas o menos|more or less|mais ou menos|ungefahr|circa|almost|nearly|casi|quase|half|y medio|e meio|\w*einhalb|y pico|think|believe|guess|(?:not|isn't) sure|unsure|probably|possibly|creo|supongo|no estoy segur\w*|no (?:lo )?se|don'?t know|probablemente|posiblemente|glaube|wahrscheinlich|nicht sicher|weiss (?:es )?nicht|acho|provavelmente|nao (?:sei|tenho certeza))\b/
+const CASI_EDAD = /(?:\b(?:about|around|like|some|under|below|over|above|than|between|from|up to|turning|turns?|will be|unos|entre|desde|hasta|menos de|mas de|menor(?:es)? de|mayor(?:es)? de|alrededor de|cerca de|cumplen?|cumplira\w*|etwa|ca\.?|fast|knapp|unter|uber|zwischen|bis|wird|werden|por volta de|cerca|ate|fara\w*)\s*|[~≈<>±+])\d/
+
+const CORTESIA = /\b(?:hi|hello|hola|hallo|ola|yes|si|ja|sim|ok|thanks|thank you|gracias|danke|obrigad[oa]|please|por favor|bitte)\b/g
+
+/** Texto sin los números que no son edades. Los de niños dejan la palabra, que sirve de ancla («3 niños: 5, 4 y 2»). */
+function soloPosiblesEdades(texto: string): string {
+    return norm(texto).replace(/[’`´]/g, "'").replace(/\n+/g, ' , ').replace(/[½¼¾]/g, '.5')
+        .replace(/(\d{1,2})[\s-]*(?:years?|yrs?|jahr[a-z]*)\b(?:[\s-]*(?:olds?|alt)\b)?/g, '$1 years')
+        .replace(/[a-z]+/g, w => (NUM_PALABRA[w] ?? 0) >= 2 ? String(NUM_PALABRA[w]) : w)
+        .replace(/\b(?:un|one|ein|um) (?=(?:ano|year|jahr)\b)/g, '1 ')
+        .replace(new RegExp(`\\b${DIA}(?:\\s*${SEP_RANGO}\\s*(?:el\\s+|the\\s+)?${DIA})?\\s*(?:de\\s+|of\\s+)?${MESES_RE}`, 'g'), ' # ')
+        .replace(new RegExp(`\\b${MESES_RE}\\s+(?:the\\s+)?${DIA}\\b(?:\\s*${SEP_RANGO}\\s*(?:the\\s+)?${DIA}\\b)?`, 'g'), ' # ')
+        .replace(/\b\d{1,4}[/.-]\d{1,2}[/.-]\d{2,4}\b/g, ' # ')
+        // d/m sólo si no puede ser una alternativa de edades («5/6»): cero inicial o día mayor que 17
+        .replace(/\b(?:\d{1,2}[/.-]0\d|0\d[/.-]\d{1,2}|(?:1[89]|2\d|3[01])[/.-]\d{1,2})\b/g, ' # ')
+        .replace(/\b(?:\d{1,2} years ago|(?:hace|ha|vor) \d{1,2} (?:anos?|years)|\d{1,2} anos atras)\b/g, ' # ')
+        .replace(/\$?\s?\d{1,3}(?:[.,]\d{3})+\b|\$?\b\d{3,}\b/g, ' # ')
+        .replace(/\b(?:cabanas?|cabins?|departamentos?|depto|dep|cab|tiny|house|unidad|unit|apartment|apartamento)[\s-]*\d{1,2}\b/g, ' # ')
+        .replace(new RegExp(`\\b\\d{1,2}\\s*(?=${KID}\\b)`, 'g'), ' ')
+        .replace(new RegExp(`\\b\\d{1,2}\\s*(?:${ADULT}|${PERS}|noches?|nights?|nachte?|noites?|dias?|days?|tage?n?|semanas?|weeks?|wochen?|dormitorios?|habitaciones|bedrooms?|rooms?|schlafzimmer|zimmer|quartos?|cabanas?|cabins?|camas?|beds?|betten)\\b`, 'g'), ' # ')
+        .replace(/\b(?:somos|seremos|we are|we're|we will be|wir sind|a group of|(?:un )?grupo de)\s+\d{1,2}\b(?!\s*years)/g, ' # ')
+}
+
+/**
+ * Edades que expresa el mensaje. null = no habla de edades; [] = habla de ellas pero no de forma inequívoca (hay que preguntar).
+ * Que haya una por niño y que estén entre 0 y 17 lo comprueba extraerFicha, que conoce la composición del grupo.
+ */
+export function leerEdades(texto: string, asistentePreguntoEdades: boolean): number[] | null {
+    const t0 = norm(texto)
+    const t = soloPosiblesEdades(texto)
+    const EDAD = `\\d{1,2}(?:\\s*${UNIDAD_EDAD}(?:\\s+old)?)?`
+    const LISTA = `${EDAD}(?:\\s*(?:[,;&]\\s*)*(?:[,;&]|\\b(?:y|and|und|e)\\b)\\s*${EDAD})*`
+    const ANCLA = `(?:\\b(?:edad(?:es)?|ages?|aged|idades?|alter|${KID}|they|ellos|ellas|sie|eles|elas|tienen?|tem)\\b(?:'re)?(?:[\\s:,(]|\\b(?:are|is|now|actually|ahora|jetzt|agora|de|of|son|es|tienen?|tem|sind|ist|sao|haben|aged|ages?|edad(?:es)?)\\b)*)`
+    const meses = /\b(?:mes|meses|months?|monate?n?|mese)\b/.test(t0)
+    const conAncla = new RegExp(`${ANCLA}\\d`).test(t)
+    const habla = PREGUNTA_EDADES.test(t0) || conAncla || new RegExp(`\\d\\s*${UNIDAD_EDAD}\\b`).test(t) || (meses && new RegExp(`\\d|\\b${KID}\\b`).test(t0))
+        || /\d\s*(?:y\/?o|anitos?)\b/.test(t) || /^\D{0,5}\d{1,2}(?:\D{1,5}\d{1,2}){2,}\D{0,3}$/.test(t) // sólo números, sin que se hayan preguntado
+    if (!habla && !(asistentePreguntoEdades && (/\d/.test(t) || DUDA.test(t0)))) return null
+
+    if (meses || DUDA.test(t0) || CASI_EDAD.test(t)) return []
+    // «…, not 12, 9 and 7»: la lista que el propio huésped descarta no cuenta como edad vigente.
+    const vigente = t.replace(new RegExp(`(?:\\b(?:not|no|nicht|nao|instead of|rather than|en vez de|en lugar de|statt|em vez de))\\s+${LISTA}`, 'g'), ' # ')
+    const listas = [...vigente.matchAll(new RegExp(LISTA, 'g'))]
+    if (listas.length !== 1) return []
+    const lista = listas[0][0], antes = vigente.slice(0, listas[0].index), despues = vigente.slice(listas[0].index! + lista.length)
+    if (/[\w./+\-–—']$/.test(antes) || /[-–—/]\s*$/.test(antes)) return []
+    if (/^(?:[\w+/%'*?]|[.,]\d|\s*[-–—/?])/.test(despues)) return []
+    if (new RegExp(`^\\s*(?:,|&|\\b(?:y|and|und|e|plus|mas)\\b)+\\s*(?:(?:an?|una?|uno|one|eine?n?|uma?|the|el|la|otr[oa]|another)\\s+)*(?:newborn|recien nacid[oa]|neugeboren\\w*|otr[oa]|another|other|${KID})\\b`).test(despues)) return []
+    if (/^\d{1,2},5(?:\s*[a-z]+)?$/.test(lista)) return [] // «5,5 años»: ¿dos niños o cinco y medio?
+    const anclada = new RegExp(`${UNIDAD_EDAD}\\b`).test(lista) || new RegExp(`${ANCLA}$`).test(antes) || (asistentePreguntoEdades && !/[a-z\d]/.test((antes + despues).replace(CORTESIA, '')))
+    return anclada ? [...lista.matchAll(/\d{1,2}/g)].map(x => Number(x[0])) : []
+}
+
+/** Edades inequívocas del mensaje; [] si no hay o si son ambiguas. */
 export function edadesDelMensaje(texto: string, asistentePreguntoEdades: boolean): number[] {
-    const t = norm(texto)
-    if (/\b(mes|meses|months?|monate?|mese)\b/.test(t)) return []
-    if (/\b(o|or|oder|ou|quizas|maybe|perhaps|tal vez|vielleicht|talvez)\b/.test(t)) return []
-    const lista = t.match(new RegExp(`((?:\\b\\d{1,2}\\b[\\s,;/&]*(?:(?:y|and|und|e)\\s+)?)+)${UNIDAD_EDAD}\\b`))
-    const explicitas = t.match(/\b(?:edades?|ages?|idades?|alter)\s*(?:(?:ahora|now)\s*)?(?:(?:are|son|sao|sind|:)\s*)?((?:\b\d{1,2}\b[\s,;/&]*(?:(?:y|and|und|e)\s+)?)+)/)
-    let fuente = lista ? lista[1] : explicitas ? explicitas[1] : ''
-    if (!fuente && asistentePreguntoEdades && /^(?:\s|\d{1,2}\b|[,;/&.]|\b(?:y|and|und|e)\b)+$/.test(t)) fuente = t
-    return [...fuente.matchAll(/\d{1,2}/g)].map(x => Number(x[0]))
+    return leerEdades(texto, asistentePreguntoEdades) ?? []
 }
 
 // ── Preferencias ────────────────────────────────────────────────────────────
@@ -343,7 +396,6 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
                         if (p.adultos !== undefined) ficha.adultos = p.adultos
                         if (p.ninos !== undefined) ficha.ninos = p.ninos
                         ficha.total = p.total
-                        if (p.edades) ficha.edadesNinos = true
                         if (p.ninos === 0) ficha.edadesNinos = false
                     }
                     const despues = ficha.total ?? (ficha.adultos !== undefined && ficha.ninos !== undefined ? ficha.adultos + ficha.ninos : undefined)
@@ -353,9 +405,8 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
             }
 
             // La corrección más reciente invalida las edades anteriores, incluso si es incompleta o ambigua.
-            const eds = edadesDelMensaje(texto, preguntaEdadesPendiente)
-            if (eds.length > 0 || PREGUNTA_EDADES.test(norm(texto)) || preguntaEdadesPendiente
-                || /\b\d{1,2}\s*(anos?|years?|yrs?|jahre?|meses|months?|monate?)\b/.test(norm(texto))) edadesNuevas = eds
+            const eds = leerEdades(texto, preguntaEdadesPendiente)
+            if (eds !== null) edadesNuevas = eds
             preguntaEdadesPendiente = false
 
             // unidad (si el mensaje nombra exactamente una)
