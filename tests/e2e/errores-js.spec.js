@@ -18,7 +18,7 @@ test.describe('Errores JavaScript no controlados', () => {
             await page.goto(ruta)
             await expect(page.locator('main')).toContainText(texto)
             // Deja pasar el montaje diferido del chat (requestIdleCallback ≤ 2,5 s).
-            const chatBtn = page.getByRole('button', { name: 'Abrir chat' })
+            const chatBtn = page.locator('button[aria-label="Abrir chat"]')
             const ocultoEnMovil = testInfo.project.name === 'movil' && (/\/trek\/?$/.test(ruta) || /\/unidad\//.test(ruta))
             if (ocultoEnMovil) {
                 // AB-COM-004 (H-02): en móvil se oculta la burbuja en /trek y /unidad/ para no tapar controles.
