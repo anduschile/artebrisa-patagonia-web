@@ -25,7 +25,7 @@ import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, 
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
-import { emitirPropuesta, leerPropuesta, esAfirmacion, nombreSeguro, type Operacion, type Propuesta } from './autorizacion-reserva.ts'
+import { emitirPropuesta, leerPropuesta, esAfirmacion, nombreSeguro, idDeSolicitud, type Operacion, type Propuesta } from './autorizacion-reserva.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
 import { numeroContactoPasajeros, enlaceWhatsapp, bloqueContacto, AVISO_FALLA_TECNICA, LIMITE_WHATSAPP, esPortuguesInequivoco } from './contacto-karina.ts'
 import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
@@ -794,15 +794,19 @@ async function processReservaLista(
         const refPropuesta = autoriza(operacion)
         if (!refPropuesta) return pedirConfirmacion(previo.total)
 
-        // Una propuesta sirve para una sola reserva, aunque esa reserva haya expirado o se haya cancelado.
-        const { data: conRef, error: refErr } = await supabase
+        // Una propuesta sirve para una sola reserva, aunque esa reserva haya expirado o se haya cancelado. Se busca por el id que le corresponde
+        // (una fila, sin listados que la base pueda recortar); la garantía ante ejecuciones simultáneas es la clave primaria, en el insert.
+        const idSolicitud = await idDeSolicitud(conversationId, refPropuesta)
+        const { data: consumo, error: consumoErr } = await supabase
             .from('core_reservations')
-            .select('notes')
-            .eq('unit_id', unit.id)
-            .eq('check_in', parsed.check_in)
-            .eq('check_out', parsed.check_out)
-        if (refErr) return { success: false, reason: 'error_verificando_disponibilidad' }
-        if ((conRef ?? []).some((r: { notes?: string | null }) => r.notes?.includes(`Propuesta: ${refPropuesta}`))) return pedirConfirmacion(previo.total)
+            .select('id, status')
+            .eq('id', idSolicitud)
+            .maybeSingle()
+        // Sin poder acreditar que no se usó, no se crea nada.
+        if (consumoErr || consumo === undefined) return { success: false, reason: 'consumo_no_verificable' }
+        // Usada y aún sin resolver (ejecución a medias): la revisa una persona; no se vuelve a proponer ni se emite otro enlace.
+        if (consumo?.status === 'inquiry') return { success: false, reason: 'propuesta_ya_utilizada' }
+        if (consumo) return pedirConfirmacion(previo.total)
 
         // Última lectura del precio antes del primer efecto: el importe que se inserta y se cobra es exactamente el autorizado.
         const vigente = await leerTotal()
@@ -848,9 +852,9 @@ async function processReservaLista(
         // e. Buscar si ya existe una reserva 'inquiry' para el mismo guest/unit/fechas en últimos 30 min
         const thirtyMinutesAgo = new Date(Date.now() - 30 * 60 * 1000).toISOString()
 
-        const { data: existingReservation } = await supabase
+        const { data: existingReservation, error: existingErr } = await supabase
             .from('core_reservations')
-            .select('id, quoted_total, adults')
+            .select('id')
             .eq('guest_id', guest_id)
             .eq('unit_id', unit.id)
             .eq('check_in', parsed.check_in)
@@ -859,16 +863,12 @@ async function processReservaLista(
             .gte('created_at', thirtyMinutesAgo)
             .maybeSingle()
 
-        let reservationId: string
+        // Una solicitud ya existente no se reutiliza: pedir su enlace otra vez podría emitir un segundo enlace para la misma propuesta.
+        if (existingErr) return { success: false, reason: 'consumo_no_verificable' }
+        if (existingReservation) return { success: false, reason: 'solicitud_previa' }
 
-        if (existingReservation) {
-            if (Number(existingReservation.quoted_total) !== operacion.total || Number(existingReservation.adults) !== personasTotal) {
-                return { success: false, reason: 'solicitud_previa_distinta' }
-            }
-            // Reusar la existente (deduplicación)
-            reservationId = existingReservation.id
-            console.log(`[whatsapp-bot] processReservaLista: reusando reserva existente ${reservationId}`)
-        } else {
+        let reservationId: string
+        {
             // h. Crear nueva reserva con el total autorizado (ya releído y verificado arriba)
             const totalPrice = operacion.total
             const nights = Math.ceil((new Date(parsed.check_out).getTime() - new Date(parsed.check_in).getTime()) / (24 * 60 * 60 * 1000))
@@ -877,6 +877,7 @@ async function processReservaLista(
             const { data: newReservation, error: insertErr } = await supabase
                 .from('core_reservations')
                 .insert({
+                    id: idSolicitud,
                     property_id: unit.property_id,
                     unit_id: unit.id,
                     guest_id: guest_id,
@@ -894,6 +895,8 @@ async function processReservaLista(
                 .select('id')
                 .single()
 
+            // 23505 = otra ejecución ya creó la solicitud de esta propuesta: sólo ella pide el enlace.
+            if (insertErr?.code === '23505') return { success: false, reason: 'propuesta_ya_utilizada' }
             if (insertErr || !newReservation) {
                 console.error(`[whatsapp-bot] processReservaLista: insert reservation error: ${errorSeguro(insertErr)}`)
                 return { success: false, reason: 'error_creando_reserva' }

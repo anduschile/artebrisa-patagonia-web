@@ -3,8 +3,8 @@
 // Nada que escriba el modelo autoriza una reserva. El servidor emite una PROPUESTA (unidad, fechas, huéspedes, total, moneda, nombre y hora)
 // firmada para esa conversación. Sólo un «sí» a ese mensaje exacto, como última respuesta del bot y dentro de su vigencia, autoriza esa
 // operación y ninguna otra. La propuesta viaja en el propio mensaje: no hay estado nuevo que guardar.
-// Antes de ejecutar, el servidor relee disponibilidad y precio; si algo cambió, emite una propuesta nueva. La referencia queda anotada en la
-// reserva creada, así que no se puede usar dos veces.
+// Antes de ejecutar, el servidor relee disponibilidad y precio; si algo cambió, emite una propuesta nueva. La reserva se crea con un id derivado
+// de la propuesta (idDeSolicitud): la clave primaria impide que una misma propuesta cree dos, sin tabla ni columna nueva.
 import type { Idioma } from './alternativas.ts'
 
 export interface Operacion {
@@ -77,6 +77,19 @@ export async function leerPropuesta(mensaje: string, clave: string, conversation
         return (await firmar(clave, conversationId, p, p.emitida)) === p.firma ? p : null
     }
     return null
+}
+
+/**
+ * Id (uuid) de la única solicitud que puede crear esta propuesta. Es determinista: la consulta de consumo lo busca directamente y la clave
+ * primaria de core_reservations rechaza un segundo insert aunque dos ejecuciones hayan pasado la consulta a la vez.
+ */
+export async function idDeSolicitud(conversationId: string, firma: string): Promise<string> {
+    const datos = new TextEncoder().encode(JSON.stringify(['propuesta-de-reserva', conversationId, firma]))
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', datos)).slice(0, 16)
+    h[6] = (h[6] & 0x0f) | 0x80 // versión 8 (RFC 9562: contenido propio)
+    h[8] = (h[8] & 0x3f) | 0x80
+    const x = Array.from(h, b => b.toString(16).padStart(2, '0')).join('')
+    return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`
 }
 
 // ── La respuesta del huésped ─────────────────────────────────────────────────────

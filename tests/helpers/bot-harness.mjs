@@ -76,6 +76,8 @@ class FakeDb {
         const inj = this.hooks.onQuery?.(q)
         if (inj) return inj
         if (q.action === 'insert') {
+            // AB-COM-007 R5: como core_reservations_pkey en la base real, un id repetido no se inserta.
+            if (q.table === 'core_reservations' && q.payload.id !== undefined && rows.some(r => r.id === q.payload.id)) return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "core_reservations_pkey"' } }
             const row = { id: `${q.table}-${++this.seq}`, created_at: this.ts(), ...q.payload }
             rows.push(row)
             return { data: row, error: null }
