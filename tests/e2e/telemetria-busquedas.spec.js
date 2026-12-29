@@ -189,7 +189,8 @@ test.describe('Lote 4 · búsquedas del sitio (Home, Trek, ficha)', () => {
         const f = formBuscador(page)
         await expect(f).toBeVisible()
         // Tras cargar la home (sana), el catálogo llega con un dato que hace fallar el render de los RESULTADOS.
-        net.units = UNITS.map(u => (u.id === LUPINO.id ? { ...u, bed_config: { roto: true } } : u))
+        // AB-COM-004: formatBedConfig() ahora ignora valores no-string; usamos `name` para seguir provocando React error #31.
+        net.units = UNITS.map(u => (u.id === LUPINO.id ? { ...u, name: { roto: true } } : u))
         await f.locator('input[type="date"]').nth(0).fill(checkIn)
         await f.locator('input[type="date"]').nth(1).fill(checkOut)
         await f.locator('input[type="number"]').fill('2')
