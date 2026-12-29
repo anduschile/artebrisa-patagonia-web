@@ -5,7 +5,7 @@ import { detectarCierre, mensajeCierre } from '../supabase/functions/whatsapp-bo
 import { extraerFicha, fechasDelMensaje, pendientesDeFicha, pideEdades, preguntaEdadesFaltantes } from '../supabase/functions/whatsapp-bot/continuidad.ts'
 import { auditarTextoComercial } from '../supabase/functions/whatsapp-bot/verificacion-comercial.ts'
 import { validarRespuesta } from '../supabase/functions/whatsapp-bot/response-validator.ts'
-import { loadBot, claudeOk, makeUnits } from './helpers/bot-harness.mjs'
+import { loadBot, claudeOk, makeUnits, ymdFromToday } from './helpers/bot-harness.mjs'
 
 const HOY = '2026-12-28'
 const u = content => ({ role: 'user', content }), a = content => ({ role: 'assistant', content })
@@ -264,4 +264,58 @@ test('textos largos u hostiles: el análisis no se degrada', () => {
         const t0 = performance.now(); detectarCierre(t); fechasDelMensaje(t, HOY); pideEdades(t); extraerFicha([u(t)], HOY)
         assert.ok(performance.now() - t0 < 500, t.slice(0, 20))
     }
+})
+
+// ── B007-01: negativa expresa a reservar, con marcador de reserva erróneo del modelo ──
+const { pideNoReservar } = await import('../supabase/functions/whatsapp-bot/cierre-conversacion.ts')
+
+test('B007-01: reconoce negativas en 4 idiomas y no confunde aceptaciones ni consultas', () => {
+    for (const s of [
+        'Please do not create a reservation yet.', 'Please do not create a reservation yet, but can you tell me the price for Cabaña 1?',
+        'Thank you for explaining everything. Please do not create a reservation yet.', "Don't book it, how much is it?", 'No booking yet please', 'Not yet. What is the price?',
+        'No reserves todavía, ¿cuánto sale?', 'Todavía no quiero reservar', 'Por favor no hagan la reserva', 'Aún no', 'Bitte noch nicht buchen', 'Keine Buchung bitte', 'Por favor, ainda não faça a reserva',
+    ]) assert.equal(pideNoReservar(s), true, s)
+    for (const s of [
+        'Yes, please book it', "Don't hesitate to book it", 'No problem, book it', 'No, reserva nomás', 'Sí, haz la reserva', 'No puedo reservar en la web, ¿lo haces tú?',
+        'No sé las edades todavía', 'Ja, bitte buchen', 'Sim, pode reservar', 'We have no pets, please go ahead',
+    ]) assert.equal(pideNoReservar(s), false, s)
+})
+
+async function conMarcadorErroneo(mensaje, respuestas) {
+    const b = await loadBot()
+    const ci = ymdFromToday(41), co = ymdFromToday(47)
+    b.db.messages.push({ id: 'p1', conversation_id: 'conv1', role: 'user', content: `Hello, my name is Ana Prueba. Cabaña 1, ${ci} to ${co}, 2 adults and 3 children aged 11, 9 and 7.`, created_at: new Date(Date.now() - 60000).toISOString() })
+    b.db.messages.push({ id: 'p2', conversation_id: 'conv1', role: 'assistant', content: 'Would you like me to make the booking?', created_at: new Date(Date.now() - 30000).toISOString() })
+    const marcador = '##RESERVA_LISTA##' + JSON.stringify({ nombre: 'Ana Prueba', check_in: ci, check_out: co, personas: 5, unidad_codigo: 'CAB1' })
+    b.claude.queue.push(claudeOk('Your booking is confirmed. ' + marcador), ...respuestas.map(claudeOk))
+    await b.send(mensaje)
+    return b
+}
+const pagos = b => b.sent.other.filter(x => x.includes('create-payment')).length
+
+for (const mensaje of [
+    'Please do not create a reservation yet, but can you tell me the price for Cabaña 1?',
+    'Thank you for explaining everything. Please do not create a reservation yet.',
+    "Please don't book it yet. Do you have parking?",
+]) {
+    test(`B007-01: sin solicitud, enlace ni aviso — ${mensaje}`, async () => {
+        const b = await conMarcadorErroneo(mensaje, ['Here is the price for Cabaña 1.'])
+        try {
+            assert.equal(b.db.reservations.length, 0)
+            assert.equal(pagos(b), 0)
+            assert.equal(b.karinaNotices().length, 0)
+            assert.equal(b.conv().status, 'bot')
+            const texto = b.guestMessages().join('\n')
+            assert.match(texto, /won't create any reservation/)
+            assert.doesNotMatch(texto, /RESERVA_LISTA|confirmed|confirmada|payment link|pago/i)
+        } finally { b.restore() }
+    })
+}
+
+test('B007-01: la confirmación expresa sigue creando la solicitud y el enlace', async () => {
+    const b = await conMarcadorErroneo('Yes, please book it', [])
+    try {
+        assert.equal(b.db.reservations.length, 1)
+        assert.equal(pagos(b), 1)
+    } finally { b.restore() }
 })

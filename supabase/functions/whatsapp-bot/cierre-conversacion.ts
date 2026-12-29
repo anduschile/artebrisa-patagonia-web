@@ -135,3 +135,35 @@ export function mensajeCierre(idioma: Idioma, sinReserva: boolean): string {
     }
     return `${sinReserva ? reserva[idioma] : ''}${cierre[idioma]}`
 }
+
+// ── B007-01: negativa expresa a reservar ─────────────────────────────────────────
+// Barrera de efectos, no de estilo: aunque el modelo emita el marcador de reserva, si el huésped pidió no reservar no se crea solicitud ni enlace.
+// A diferencia del cierre, busca la negativa DENTRO del mensaje (puede venir junto a una consulta). Ante la duda se prefiere no reservar: el
+// huésped sólo tiene que confirmar de nuevo.
+const NEGATIVAS: RegExp[] = [
+    /\b(?:do not|don'?t|not|never|without)\s+(?:(?:want|wish|need|plan|intend|going|ready)(?:ing)? to\s+|please\s+|yet\s+)*(?:book(?:ing)?\b|reserv(?:e|ing)\b|(?:creat|mak|plac)(?:e|ing)\s+(?:(?:a|any|the|our|my)\s+)?(?:reservation|booking)|confirm(?:ing)?\s+(?:it|anything|(?:(?:a|any|the|our|my)\s+)?(?:reservation|booking))|proceed(?:ing)? with (?:the )?(?:reservation|booking))/,
+    /\bno (?:reservation|booking) (?:yet|for now|please)\b|\bhold off (?:on )?(?:(?:the|any) )?(?:reservation|booking)/,
+    /\b(?:no|sin)\s+(?:(?:quiero|queremos|deseo|deseamos|vamos a|voy a|me|nos|lo|la|todavia|aun)\s+)*(?:reservar(?:me|nos|la|lo)?\b|reserves?\b|reserven\b|(?:(?:hagas?|hagan|hacer|crees?|creen|crear|generes?|generen|generar|confirmes?|confirmen|confirmar|realices?|realicen|realizar|tomes?|tomen|tomar|quiero|queremos)\s+)(?:(?:una|ninguna|la|nuestra|mi)\s+)?reserva\b)/,
+    /\b(?:nicht|nichts)\s+(?:buchen|reservieren)\b|\b(?:buchen|reservieren) sie (?:bitte )?(?:noch )?(?:nicht|nichts)\b|\bkeine (?:reservierung|buchung)\b/,
+    /\bnao\s+(?:(?:quero|queremos|vou|vamos|ainda)\s+)*(?:reservar\b|reserve[mn]?\b|(?:(?:faca|facam|fazer|crie|criem|criar|confirme|confirmem|confirmar|gere|gerem)\s+)(?:(?:uma|nenhuma|a|nossa)\s+)?reserva\b)/,
+]
+/** «Todavía no» como cláusula completa (respuesta a «¿hago la reserva?»). */
+const TODAVIA_NO = /^(?:no )?(?:not yet|todavia no|aun no|noch nicht|ainda nao)$/
+
+export function pideNoReservar(texto: string): boolean {
+    return norm(texto).split(/[.,;:!?¿¡\n()]+/).some(c => {
+        const clausula = c.replace(/\s+/g, ' ').trim()
+        return TODAVIA_NO.test(clausula) || NEGATIVAS.some(re => re.test(clausula))
+    })
+}
+
+export function preguntaPrecio(texto: string): boolean {
+    return /\b(?:precio|precios|cuanto|valor|tarifa|cuesta|price|prices|how much|cost|rate|preis|kostet|preco|quanto|custa)\b/.test(norm(texto))
+}
+
+/** Acuse de la negativa. Sin `completo` sólo confirma que no habrá reserva (antecede a una cotización verificada). */
+export function mensajeSinReserva(idioma: Idioma, completo: boolean): string {
+    const acuse = { es: 'Entendido, no crearé ninguna reserva por ahora.', en: "Understood, I won't create any reservation for now.", de: 'Verstanden, ich lege vorerst keine Reservierung an.', pt: 'Entendido, não vou criar nenhuma reserva por enquanto.' }
+    const resto = { es: ' Si tienes alguna consulta, dime; y cuando quieras reservar, me avisas 😊', en: " If you have any questions, just ask, and tell me when you'd like to book 😊", de: ' Wenn Sie Fragen haben, schreiben Sie mir, und sagen Sie Bescheid, wenn Sie buchen möchten 😊', pt: ' Se tiver alguma dúvida, é só perguntar; e quando quiser reservar, me avise 😊' }
+    return completo ? acuse[idioma] + resto[idioma] : acuse[idioma]
+}

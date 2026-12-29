@@ -24,7 +24,7 @@ import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
-import { detectarCierre, mensajeCierre } from './cierre-conversacion.ts'
+import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
 import { numeroContactoPasajeros, enlaceWhatsapp, bloqueContacto, AVISO_FALLA_TECNICA, LIMITE_WHATSAPP, esPortuguesInequivoco } from './contacto-karina.ts'
 import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
@@ -3489,6 +3489,29 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         assistantText = verificarText
 
         console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## disparado: unit_code=${unidadLog(verificarDispoResult.data.unit_code)} check_in=${fechaSegura(verificarDispoResult.data.check_in)} check_out=${fechaSegura(verificarDispoResult.data.check_out)} elapsed_ms=${Date.now() - verificarStart} fallback=${verificarUsedFallback}`)
+    }
+
+    // ── 9c. Barrera de negativa expresa (AB-COM-007, B007-01) ─────────────────
+    // Único punto por el que se crean solicitudes y enlaces de pago es el paso 10: si el huésped pidió no reservar en sus mensajes aún sin
+    // responder, el marcador se descarta antes (también el texto del modelo, que daría la reserva por hecha). La guarda comercial no cambia.
+    if (/##RESERVA_LISTA##/.test(assistantText)) {
+        const ultimaRespuesta = sessionMessages.map(m => m.role).lastIndexOf('assistant')
+        const pendientes = sessionMessages.slice(ultimaRespuesta + 1).filter(m => m.role === 'user').map(m => String(m.content ?? ''))
+        const textoHuesped = (pendientes.includes(body) ? pendientes : [...pendientes, body]).join('\n')
+        if (pideNoReservar(textoHuesped)) {
+            const marcador = parseReservaLista(assistantText)
+            const derivar = assistantText.includes('##DERIVAR##')
+            const idioma = idiomaTurno(undefined)
+            console.warn(`[whatsapp-bot] reserva_bloqueada_por_negativa conversation_id=${conversation.id}`)
+            if (marcador.success && preguntaPrecio(textoHuesped)) {
+                const { unidad_codigo, check_in, check_out, personas, adultos, ninos } = marcador.data
+                const cotizacion = await processCotizarMarker({ unit_code: unidad_codigo, check_in, check_out, personas, adultos, ninos })
+                assistantText = `${mensajeSinReserva(idioma, false)}\n\n${cotizacion.text.replace(/##RESERVA_LISTA##\{[^}]*\}/g, '').trim()}`
+            } else {
+                assistantText = mensajeSinReserva(idioma, true)
+            }
+            if (derivar) assistantText += '\n##DERIVAR##'
+        }
     }
 
     // ── 10. Detectar y procesar ##RESERVA_LISTA## ─────────────────────────────
