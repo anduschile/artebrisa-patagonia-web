@@ -5,6 +5,7 @@ import { getUnitImage } from '../data/unitImages'
 import { unitSlug } from '../data/unitSlug'
 import { localizedDescription } from '../data/unitDescription'
 import { SERVICES_BY_TYPE, formatCLP } from '../data/unitDefaults'
+import { formatBedConfig } from '../data/bedConfig'
 import { useLang } from '../i18n/LangContext'
 import { withLang } from '../i18n/languages'
 import { trackSelectItem } from '../lib/analytics'
@@ -173,7 +174,7 @@ export default function UnitCard({ unit, itemListId, itemListName }) {
                             <path d="M23 21v-2a4 4 0 00-3-3.87" /><path d="M16 3.13a4 4 0 010 7.75" />
                         </svg>
                         {t('common.capacity', { count: capacity })}
-                        {unit.bed_config && <><span className="text-slate-200">·</span>{unit.bed_config}</>}
+                        {unit.bed_config && <><span className="text-slate-200">·</span>{formatBedConfig(unit.bed_config, t, lang)}</>}
                     </div>
                 )}
 

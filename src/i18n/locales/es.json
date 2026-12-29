@@ -129,7 +129,8 @@
         "stayTotal": "Total de la estadía",
         "quoteError": "No pudimos calcular el total de esta estadía. Intenta de nuevo o consúltanos por WhatsApp.",
         "overCapacityCta": "Consultar por WhatsApp",
-        "viewAndBook": "Ver y reservar"
+        "viewAndBook": "Ver y reservar",
+        "modifyDates": "Cambiar fechas"
     },
     "footer": {
         "tagline": "Puerto Natales, Chile",
@@ -426,6 +427,20 @@
     "whatsapp": {
         "prefill": "¡Hola! Quisiera consultar disponibilidad y tarifas en Arte Brisa Patagonia, en Puerto Natales, Chile. ¡Gracias!",
         "prefillTrek": "¡Hola! Estoy organizando el circuito W y busco alojamiento en Puerto Natales para antes o después del trekking. Quisiera consultar disponibilidad y tarifas en Arte Brisa Patagonia. ¡Gracias!"
+    },
+    "bedConfig": {
+        "double": "matrimonial",
+        "king": "cama king",
+        "semiDouble_one": "cama de plaza y media",
+        "semiDouble_other": "camas de plaza y media",
+        "single_one": "cama",
+        "single_other": "camas",
+        "bunk": "litera",
+        "sofaBed": "sofá cama",
+        "bedroom": "dormitorio",
+        "bedrooms": "dormitorios",
+        "loft": "altillo",
+        "with": "con"
     },
     "alternatives": {
         "title": "Te proponemos estas alternativas",

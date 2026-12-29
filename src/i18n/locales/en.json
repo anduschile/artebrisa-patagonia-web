@@ -129,7 +129,8 @@
         "stayTotal": "Total for your stay",
         "quoteError": "We couldn't calculate the total for this stay. Please try again or ask us on WhatsApp.",
         "overCapacityCta": "Ask on WhatsApp",
-        "viewAndBook": "View and book"
+        "viewAndBook": "View and book",
+        "modifyDates": "Modify dates"
     },
     "footer": {
         "tagline": "Puerto Natales, Chile",
@@ -432,6 +433,20 @@
     "whatsapp": {
         "prefill": "Hello! I'd like to ask about availability and rates at Arte Brisa Patagonia in Puerto Natales, Chile. Thank you!",
         "prefillTrek": "Hello! I'm planning the W Trek and I'm looking for accommodation in Puerto Natales before or after the hike. I'd like to ask about availability and rates at Arte Brisa Patagonia. Thank you!"
+    },
+    "bedConfig": {
+        "double": "double bed",
+        "king": "king bed",
+        "semiDouble_one": "semi-double bed",
+        "semiDouble_other": "semi-double beds",
+        "single_one": "single bed",
+        "single_other": "single beds",
+        "bunk": "bunk bed",
+        "sofaBed": "sofa bed",
+        "bedroom": "bedroom",
+        "bedrooms": "bedrooms",
+        "loft": "loft",
+        "with": "with"
     },
     "alternatives": {
         "title": "Here are some alternatives",
