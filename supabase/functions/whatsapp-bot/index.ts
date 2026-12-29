@@ -24,6 +24,7 @@ import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
+import { intencionDeReserva, datosDePropuesta, plazasDeFicha, type DatosMarcador } from './intencion-reserva.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
 import { emitirPropuesta, leerPropuesta, esAfirmacion, nombreSeguro, idDeSolicitud, type Operacion, type Propuesta } from './autorizacion-reserva.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
@@ -321,7 +322,7 @@ function unidadConArticulo(unit: Pick<Unit, 'name' | 'unit_type'>): string {
 }
 
 type DeterministicReplyInput =
-    | { tipo: 'cotizacion'; unit: Pick<Unit, 'name' | 'unit_type' | 'capacity_total'>; checkIn: string; checkOut: string; total: number; grupoConocido?: boolean }
+    | { tipo: 'cotizacion'; unit: Pick<Unit, 'name' | 'unit_type' | 'capacity_total'>; checkIn: string; checkOut: string; total: number; grupoConocido?: boolean; nombre?: string }
     | { tipo: 'listado'; checkIn: string; checkOut: string; libres: Array<{ unit: Pick<Unit, 'name' | 'capacity_total' | 'unit_type'>; total: number }>; ocupadas: Array<Pick<Unit, 'name' | 'unit_type'>>; sinGrupo?: boolean; sinPrecio?: Array<Pick<Unit, 'name' | 'unit_type'>> }
     | { tipo: 'libre_sin_grupo'; unit: Pick<Unit, 'name' | 'unit_type' | 'capacity_total'>; checkIn: string; checkOut: string }
     | { tipo: 'libre_con_grupo'; unit: Pick<Unit, 'name' | 'unit_type' | 'capacity_total'>; checkIn: string; checkOut: string; personas: number }
@@ -337,7 +338,7 @@ function buildDeterministicReply(input: DeterministicReplyInput): string {
             const cap = Number.isInteger(input.unit.capacity_total) && input.unit.capacity_total > 0 ? ` (hasta ${input.unit.capacity_total} personas)` : ''
             // el promedio por noche se DERIVA del total verificado (nunca lo informa el modelo); con una sola noche coincide con el total y se omite
             const prom = n > 1 ? `, un promedio de ${formatCLP(promedioNoche(input.total, n))} por noche` : ''
-            return `${unidadConArticulo(input.unit)}${cap} está disponible del ${rango} (${n} ${n === 1 ? 'noche' : 'noches'}). El valor total es ${formatCLP(input.total)} (impuestos incluidos)${prom}. Para ${reservarla} necesito tu nombre completo 😊`
+            return `${unidadConArticulo(input.unit)}${cap} está disponible del ${rango} (${n} ${n === 1 ? 'noche' : 'noches'}). El valor total es ${formatCLP(input.total)} (impuestos incluidos)${prom}. ${input.nombre ? `¿Quieres que te prepare la propuesta de reserva a nombre de ${input.nombre}?` : `Para ${reservarla} necesito tu nombre completo`} 😊`
         }
         case 'listado': {
             const nn = countNights(input.checkIn, input.checkOut)
@@ -1517,7 +1518,9 @@ INSTRUCCIONES:
    ambiguo. Responde siempre en el idioma del huésped y sin exponer tu razonamiento interno.
 
 6. GENERACIÓN DE RESERVA (##RESERVA_LISTA##):
-   Si el turista ha confirmado EXPLÍCITAMENTE (mediante mensajes claros del cliente):
+   El marcador NO crea la reserva: el sistema envía al turista una propuesta con total y referencia, y sólo la crea cuando él la confirma.
+   Por eso, si quiere reservar o pide ver la propuesta y tienes los datos, emítelo sin pedirle antes una confirmación tuya.
+   Úsalo cuando el turista haya dicho (mediante mensajes claros del cliente):
    - Su nombre completo
    - Fecha de check-in (YYYY-MM-DD)
    - Fecha de check-out (YYYY-MM-DD)
@@ -2898,7 +2901,7 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         const sinGrupo = (input.tipo === 'cotizacion' && input.grupoConocido === false) || (input.tipo === 'listado' && input.sinGrupo === true)
         if (i === 'es' && !sinGrupo) return buildDeterministicReply(input)
         switch (input.tipo) {
-            case 'cotizacion': return T.cotizacion(i, input.unit, input.checkIn, input.checkOut, input.total, input.grupoConocido !== false)
+            case 'cotizacion': return T.cotizacion(i, input.unit, input.checkIn, input.checkOut, input.total, input.grupoConocido !== false, input.nombre)
             case 'listado': return T.listado(i, input.checkIn, input.checkOut, input.libres, input.sinGrupo === true, input.sinPrecio ?? [])
             case 'no_disponible': return T.noDisponible(i, input.unit, input.checkIn, input.checkOut)
             case 'libre_con_grupo': return T.libreConGrupo(i, input.unit, input.checkIn, input.checkOut, input.personas)
@@ -3048,6 +3051,17 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         return { text, usedFallback: false }
     }
 
+    // AB-COM-007 R6: si el marcador no trae el total (o sólo una parte que no lo contradice), vale lo que el huésped ya dijo en esta sesión.
+    function conPersonasDeSesion<T extends { personas?: unknown; adultos?: unknown; ninos?: unknown }>(data: T): T {
+        const estado = totalPersonas(data).estado
+        const f = fichaTurno
+        if ((estado !== 'falta' && estado !== 'parcial') || !f || f.personasPrevias) return data
+        const plazas = plazasDeFicha(f)
+        const contradice = (dicho: unknown, sabido?: number) => dicho !== undefined && dicho !== null && Number(dicho) !== sabido
+        if (plazas === null || contradice(data.adultos, f.adultos) || contradice(data.ninos, f.ninos)) return data
+        return { ...data, personas: plazas, adultos: undefined, ninos: undefined }
+    }
+
     // ── 9. Detectar y procesar ##COTIZAR## (cotización con precio real, 2da llamada) ────
     // processCotizarMarker se reutiliza también desde Guard 12b (paso 12b) para reprocesar
     // un marcador ##COTIZAR## crudo que se filtró en la segunda llamada, sin duplicar lógica.
@@ -3070,6 +3084,7 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         const errFechas = validarFechasTurno(check_in, check_out)
         if (errFechas) return fechasInvalidasTexto('COTIZAR', errFechas, check_in, check_out, idioma)
 
+        data = conPersonasDeSesion(data)
         const personas = totalPersonas(data)
         if (personas.estado === 'inconsistente') return { text: T.aclararPersonas(idioma), usedFallback: false }
         const guests = personas.total
@@ -3129,8 +3144,15 @@ ${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
         // capacidad, total y promedio salen de la misma unidad y del mismo total leído); el modelo ya no redacta ni «revisa» este texto, así que
         // no hay segunda llamada ni importes que pudieran intercambiarse o confundirse (total vs. por noche). Sin total de personas confiable
         // la plantilla informa lo verificado pero no afirma que la unidad sirva ni avanza a la reserva: pregunta cuántos son.
-        return { text: plantilla(idioma, { tipo: 'cotizacion', unit, checkIn: check_in, checkOut: check_out, total: totalPrice, grupoConocido: guests !== null }), usedFallback: false }
+        return { text: plantilla(idioma, { tipo: 'cotizacion', unit, checkIn: check_in, checkOut: check_out, total: totalPrice, grupoConocido: guests !== null, nombre: fichaTurno?.nombre ? nombreSeguro(fichaTurno.nombre) : undefined }), usedFallback: false }
     }
+
+    // AB-COM-007 R6: unidad y fechas que el modelo puso en su marcador, antes de que la respuesta del servidor lo reemplace (paso 9d).
+    const delCotizar = parseCotizar(assistantText), delVerificar = parseVerificarDisponibilidad(assistantText)
+    const marcadorDelTurno = delCotizar.success ? delCotizar.data : delVerificar.success ? delVerificar.data : null
+    const datosMarcador: DatosMarcador = marcadorDelTurno
+        ? { unidad: marcadorDelTurno.unit_code, checkIn: marcadorDelTurno.check_in, checkOut: marcadorDelTurno.check_out }
+        : {}
 
     const cotizarResult = parseCotizar(assistantText)
 
@@ -3171,6 +3193,7 @@ ${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
         const errFechas = validarFechasTurno(check_in, check_out)
         if (errFechas) return fechasInvalidasTexto('LISTAR_PRECIOS', errFechas, check_in, check_out, idioma)
 
+        data = conPersonasDeSesion(data)
         const personas = totalPersonas(data)
         if (personas.estado === 'inconsistente') return { text: T.aclararPersonas(idioma), usedFallback: false }
         const guests = personas.total
@@ -3454,6 +3477,7 @@ ${preguntaPersonas(idioma)}` : baseNinguna, usedFallback: false }
         const errFechas = validarFechasTurno(check_in, check_out)
         if (errFechas) return fechasInvalidasTexto('VERIFICAR_DISPONIBILIDAD', errFechas, check_in, check_out, idioma)
 
+        data = conPersonasDeSesion(data)
         const personas = totalPersonas(data)
         if (personas.estado === 'inconsistente') return { text: T.aclararPersonas(idioma), usedFallback: false }
         const guests = personas.total
@@ -3565,6 +3589,39 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
                 assistantText = mensajeSinReserva(idioma, true)
             }
             if (derivar) assistantText += '\n##DERIVAR##'
+        }
+    }
+
+    // ── 9d. Propuesta cuando están los datos y el huésped quiere reservar (AB-COM-007 R6) ─────
+    // No depende de que el modelo emita ##RESERVA_LISTA##. Se usa processReservaLista SIN autorización: relee disponibilidad y precio con las
+    // mismas validaciones y se detiene en la barrera, antes de cualquier escritura. Si no llega a ella, queda la respuesta que ya había.
+    if (!confirmada && fichaTurno && !humanSetByThisTurn && !/##(?:RESERVA_LISTA|DERIVAR)##/.test(assistantText)) {
+        const conActual = sessionMessages.some(m => m.role === 'user' && String(m.content ?? '') === body)
+            ? sessionMessages : [...sessionMessages, { role: 'user', content: body, created_at: new Date().toISOString() }]
+        const mensajes = conActual.map(m => ({ role: String(m.role), content: String(m.content ?? ''), created_at: String(m.created_at ?? '') }))
+        const { ahora, vigente } = intencionDeReserva(mensajes)
+        const datos = datosDePropuesta(fichaTurno, datosMarcador)
+        let proponer = ahora === 'pide'
+        // Sin pedirlo en este turno: sólo si la intención sigue vigente y este turno completó o cambió un dato (no ante una pregunta).
+        if (!proponer && datos && vigente === 'pide' && ahora === null) {
+            const corte = mensajes.map(m => m.role).lastIndexOf('assistant') + 1
+            if (!mensajes.slice(corte).some(m => m.content.includes('?'))) {
+                const antes = extraerFicha(mensajes.slice(0, corte), getTodayInChile(),
+                    activeUnits.map(u => ({ code: u.code, name: u.name, unit_type: u.unit_type, base_price: u.base_price })))
+                proponer = JSON.stringify(datosDePropuesta(antes, datosMarcador)) !== JSON.stringify(datos)
+            }
+        }
+        if (proponer && datos) {
+            const revision = await processReservaLista(
+                supabase,
+                { nombre: datos.nombre, check_in: datos.checkIn, check_out: datos.checkOut, personas: datos.personas, unidad_codigo: datos.unidad },
+                phone, conversation.id, activeUnits, () => null, puedoActuar,
+                { disponibilidad: (u, ci, co) => leerDisponibilidadUnidad(u, ci, co, false), precio: (u, ci, co) => leerPrecio(u, ci, co, false) }
+            )
+            if (revision.porConfirmar) {
+                console.log(`[whatsapp-bot] propuesta_por_intencion conversation_id=${conversation.id}`)
+                assistantText = await emitirPropuesta(idiomaTurno(undefined), Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', conversation.id, revision.porConfirmar)
+            }
         }
     }
 

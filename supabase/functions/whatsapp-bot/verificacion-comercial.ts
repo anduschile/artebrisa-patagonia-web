@@ -177,14 +177,19 @@ export const T = {
      * Cotización verificada. Con el grupo conocido (y ya comprobado contra la capacidad) se pide el nombre para reservar; SIN grupo no se
      * afirma que la unidad les sirva ni se avanza a la reserva: se pregunta primero cuántas personas son.
      */
-    cotizacion: (i: Idioma, u: UnidadTxt, ci: string, co: string, total: number, grupoConocido = true) => {
+    cotizacion: (i: Idioma, u: UnidadTxt, ci: string, co: string, total: number, grupoConocido = true, nombre?: string) => {
         const n = nochesEntre(ci, co), r = rangoLoc(ci, co, i)
-        const cierre = grupoConocido ? {
+        const cierre = !grupoConocido ? T.pedirPersonas(i) : nombre ? {
+            es: `¿Quieres que te prepare la propuesta de reserva a nombre de ${nombre}? 😊`,
+            en: `Would you like me to prepare the booking proposal in the name of ${nombre}? 😊`,
+            de: `Soll ich den Reservierungsvorschlag auf den Namen ${nombre} vorbereiten? 😊`,
+            pt: `Quer que eu prepare a proposta de reserva em nome de ${nombre}? 😊`,
+        }[i] : {
             es: 'Para reservar necesito tu nombre completo 😊',
             en: 'To book it I need your full name 😊',
             de: 'Für die Buchung benötige ich Ihren vollständigen Namen 😊',
             pt: 'Para reservar preciso do seu nome completo 😊',
-        }[i] : T.pedirPersonas(i)
+        }[i]
         const cap = capacidadTxt(u, i), prom = promedioTxt(total, n, i)
         return {
             es: `${u.name}${cap} está disponible ${r} (${nochesTxt(n, i)}). El valor total es ${CLP(total)} (impuestos incluidos)${prom}. ${cierre}`,

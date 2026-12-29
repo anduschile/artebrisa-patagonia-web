@@ -202,6 +202,29 @@ const ADULT = '(?:adultos?|adults?|erwachsene[rn]?|adulto|mayores)'
 const KID = '(?:ninos?|ninas?|chicos?|menores|ninitos?|children|child|kids?|kinder|kind|criancas?|filhos?|bebes?|babys?|babies|infants?)'
 const PERS = '(?:personas?|people|persons?|guests?|pax|personen|pessoas?|huespedes|viajeros|travell?ers)'
 
+// ── Ausencia de niños (AB-COM-007 R6) ──
+const MENOR = '(?:ninos?|ninas?|menores|hij[oa]s?|children|child|kids?|kinder|kind|criancas?|filh[oa]s?|bebes?|babys?|babies|infants?)'
+const SIN_MENORES = new RegExp(`\\b(?:sin|without|no|ohne|sem|keine|ningun[oa]?|nenhum[a]?|not (?:travel+ing with|bringing)|no (?:viajan|viajamos con|vamos con|llevamos|hay|tenemos|van)|nao (?:ha|temos|levamos|vao))\\s+(?:(?:any|ningun[oa]?|nenhum[a]?)\\s+)?${MENOR}\\b`, 'g')
+const SOLO_ADULTOS = new RegExp(`\\b(?:(?:solo|solamente|unicamente|only|just|nur|apenas|somente)\\s+(?:(?:los|las|the|die)\\s+)?(?:(?:${NUM_RE})\\s*)?(?:adultos?|adults?|erwachsene[rn]?)|so\\s+(?:os\\s+)?(?:(?:${NUM_RE})\\s*)?adultos|adults only)\\b`, 'g')
+/** «sin niños menores de 2» no dice que no viajen niños. */
+const CALIFICA_EDAD = /^\s*(?:menor|menores|pequen|chic|under|below|younger|unter|klein|abaixo|de menos|com menos)/
+/** Condicionado, dudado o negado: «no sé si hay niños», «no somos solo adultos». */
+const PONE_EN_DUDA = /\b(?:si|if|whether|ob|se|wenn)\b[^,]*$|\bno (?:somos|son|seremos|vamos) $|\b(?:not|nicht|nao sao?) $/
+
+/** ¿El mensaje dice que no viajan niños? Una pregunta sólo informa si trae la cantidad («¿cuánto es para 2 adultos sin niños?»). */
+function diceSinNinos(t: string): boolean {
+    const nombraMenores = new RegExp(`\\b${MENOR}\\b`).test(t)
+    return (t.match(/[^.,;:!?¿¡\n]+\??/g) ?? []).some(c => {
+        if (c.endsWith('?') && !new RegExp(`\\b(?:${NUM_RE})\\s*(?:${ADULT}|${PERS})\\b`).test(c)) return false
+        const hay = (re: RegExp) => [...c.matchAll(re)].some(x => !PONE_EN_DUDA.test(c.slice(0, x.index)) && !CALIFICA_EDAD.test(c.slice(x.index + x[0].length)))
+        return hay(SIN_MENORES) || (!nombraMenores && hay(SOLO_ADULTOS))
+    })
+}
+
+/** El bot preguntó sólo si viajan niños y la respuesta es un «no» a secas. */
+const PREGUNTA_NINOS = /(?:viajan|van|vienen|con) ninos|any (?:children|kids)|kinder (?:mit|dabei)|(?:mit|reisen) kinder|(?:ha|viajam|com) criancas/
+const NO_A_SECAS = /^\s*(?:no|nein|nao|ninguno|none|keine|nenhuma?)\s*[.!]?\s*$/
+
 /** Composición de grupo que expresa UN mensaje. Valores contradictorios dentro del mensaje → `ambiguas`. */
 export function personasDelMensaje(texto: string): PersonasMensaje | null {
     const t = norm(texto)
@@ -220,6 +243,7 @@ export function personasDelMensaje(texto: string): PersonasMensaje | null {
     if (tot !== undefined) out.total = tot
     // «una pareja»/«a couple»: 2 adultos explícitos en la palabra
     if (out.adultos === undefined && out.total === undefined && /\b(pareja|a couple|ein paar|casal)\b/.test(t)) out.adultos = 2
+    if (!out.ninos && diceSinNinos(t)) out.ninos = 0
     if (out.adultos === undefined && out.ninos === undefined && out.total === undefined) return null
     // Total + desglose que no suman: contradicción
     if (out.total !== undefined && out.adultos !== undefined && out.ninos !== undefined && out.adultos + out.ninos !== out.total) return { ambiguas: true }
@@ -515,6 +539,9 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
                 const solo = norm(texto).trim().replace(/[.!]/g, '')
                 if (PREGUNTA_PERSONAS.test(ultimoAsistente) && NUM_PALABRA[solo] !== undefined) p = { total: NUM_PALABRA[solo] }
             }
+            if (!p && NO_A_SECAS.test(norm(texto)) && (ultimoAsistente.match(/\?/g) ?? []).length === 1 && PREGUNTA_NINOS.test(ultimoAsistente)) p = { ninos: 0 }
+            // «somos 2» y después «sin niños»: los 2 son adultos; el total ya informado no se pierde
+            if (p && p.ninos === 0 && p.adultos === undefined && p.total === undefined && ficha.adultos === undefined && ficha.total !== undefined) p = { ...p, adultos: ficha.total }
             if (p) {
                 if (p.ambiguas) {
                     ficha.personasAmbiguas = true
@@ -671,9 +698,9 @@ export function bloqueContinuidad(f: Ficha): string {
         pendientes.length ? `Falta, es ambiguo o es contradictorio (pregunta ÚNICAMENTE esto, todo junto en un solo mensaje): ${pendientes.join('; ')}.` : 'No falta ningún dato de estadía: no vuelvas a pedir fechas ni personas.',
         'Reglas de continuidad:',
         '- NO vuelvas a preguntar ningún dato de la lista anterior ni pidas que lo «confirme de nuevo»; úsalo directamente al armar los marcadores. Si el huésped corrige algo, vale lo más reciente.',
-        '- Esta lista sólo recuerda lo que dijo el huésped: NO verifica disponibilidad, capacidad ni precio (eso sale únicamente de los marcadores) y tener todos los datos NO autoriza a reservar ni a generar un enlace de pago: antes de ##RESERVA_LISTA## el huésped debe confirmar explícitamente que quiere reservar.',
+        '- Esta lista sólo recuerda lo que dijo el huésped: NO verifica disponibilidad, capacidad ni precio (eso sale únicamente de los marcadores) y tener todos los datos NO autoriza a reservar ni a generar un enlace de pago: la reserva sólo se crea cuando el huésped confirma la propuesta que envía el sistema.',
         '- Una consulta de disponibilidad o de precio NO es una orden de reservar.',
-        '- Si el huésped decide reservar, antes de ##RESERVA_LISTA## repite en UN solo mensaje nombre, fechas, personas y alojamiento para que los confirme de forma explícita (el nombre se extrajo automáticamente y puede ser inexacto); esa confirmación no cuenta como volver a preguntar.',
+        '- Si el huésped quiere reservar o pide la propuesta y tienes los cinco datos, emite ##RESERVA_LISTA## sin pedirle antes una confirmación tuya: el sistema NO reserva todavía, le envía la propuesta (con nombre, fechas, personas, alojamiento y total) y le pide confirmarla.',
         `- Responde en el idioma del huésped (${f.idioma === 'es' ? 'español' : f.idioma === 'en' ? 'inglés' : f.idioma === 'de' ? 'alemán' : 'portugués'}).`,
     ]
     if (f.cambios.fechas || f.cambios.personas || f.cambios.unidad) {
