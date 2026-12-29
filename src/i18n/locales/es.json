@@ -430,10 +430,17 @@
     },
     "bedConfig": {
         "double": "matrimonial",
+        "king": "cama king",
+        "semiDouble_one": "cama de plaza y media",
+        "semiDouble_other": "camas de plaza y media",
         "single_one": "cama",
         "single_other": "camas",
         "bunk": "litera",
-        "sofaBed": "sofá cama"
+        "sofaBed": "sofá cama",
+        "bedroom": "dormitorio",
+        "bedrooms": "dormitorios",
+        "loft": "altillo",
+        "with": "con"
     },
     "alternatives": {
         "title": "Te proponemos estas alternativas",

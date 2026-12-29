@@ -436,10 +436,17 @@
     },
     "bedConfig": {
         "double": "double bed",
+        "king": "king bed",
+        "semiDouble_one": "semi-double bed",
+        "semiDouble_other": "semi-double beds",
         "single_one": "single bed",
         "single_other": "single beds",
         "bunk": "bunk bed",
-        "sofaBed": "sofa bed"
+        "sofaBed": "sofa bed",
+        "bedroom": "bedroom",
+        "bedrooms": "bedrooms",
+        "loft": "loft",
+        "with": "with"
     },
     "alternatives": {
         "title": "Here are some alternatives",

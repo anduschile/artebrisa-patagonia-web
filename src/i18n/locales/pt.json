@@ -436,10 +436,17 @@
     },
     "bedConfig": {
         "double": "cama de casal",
+        "king": "cama king",
+        "semiDouble_one": "cama de solteirão",
+        "semiDouble_other": "camas de solteirão",
         "single_one": "cama de solteiro",
         "single_other": "camas de solteiro",
         "bunk": "beliche",
-        "sofaBed": "sofá-cama"
+        "sofaBed": "sofá-cama",
+        "bedroom": "quarto",
+        "bedrooms": "quartos",
+        "loft": "mezanino",
+        "with": "com"
     },
     "alternatives": {
         "title": "Estas são algumas alternativas",

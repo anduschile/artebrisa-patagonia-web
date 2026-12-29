@@ -436,10 +436,17 @@
     },
     "bedConfig": {
         "double": "Doppelbett",
+        "king": "Kingsize-Bett",
+        "semiDouble_one": "breites Einzelbett",
+        "semiDouble_other": "breite Einzelbetten",
         "single_one": "Einzelbett",
         "single_other": "Einzelbetten",
         "bunk": "Etagenbett",
-        "sofaBed": "Schlafsofa"
+        "sofaBed": "Schlafsofa",
+        "bedroom": "Schlafzimmer",
+        "bedrooms": "Schlafzimmer",
+        "loft": "Dachboden",
+        "with": "mit"
     },
     "alternatives": {
         "title": "Das können wir Ihnen alternativ anbieten",
