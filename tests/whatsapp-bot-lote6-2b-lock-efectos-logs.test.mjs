@@ -2,7 +2,7 @@
 // comercial e higiene de logs completa. Corre el index.ts REAL en Node con Anthropic/Twilio/Resend/Supabase simulados.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { loadBot, claudeOk, claudeErr, ymdFromToday } from './helpers/bot-harness.mjs'
+import { loadBot, claudeOk, claudeErr, ymdFromToday, pedirConfirmacion } from './helpers/bot-harness.mjs'
 
 const IN = ymdFromToday(30), OUT = ymdFromToday(33)
 const marker = (name, obj) => `##${name}##${JSON.stringify(obj)}`
@@ -169,6 +169,7 @@ test('B4c control: con el turno vigente salen el caption y las tres fotos', asyn
 
 test('B5 control: ##RESERVA_LISTA## con el turno vigente crea reserva, enlace de pago y avisa a Karina', async () => {
     const bot = await loadBot()
+    await pedirConfirmacion(bot, RESERVA)
     bot.claude.queue.push(claudeOk(`Perfecto. ${RESERVA}`))
     await bot.send('Confirmo')
     assert.equal(bot.db.reservations.length, 1)
@@ -180,19 +181,22 @@ test('B5 control: ##RESERVA_LISTA## con el turno vigente crea reserva, enlace de
 
 test('B5a pérdida del lock antes de crear la reserva: sin reserva, sin enlace, sin avisos', async () => {
     const bot = await loadBot()
-    bot.db.hooks.onQuery = q => { if (q.table === 'core_unit_daily_rates') otroTurno(bot) }
+    await pedirConfirmacion(bot, RESERVA)
+    let lecturasTarifa = 0 // la 1.ª es la comprobación previa a la autorización; la 2.ª, la del precio que se inserta
+    bot.db.hooks.onQuery = q => { if (q.table === 'core_unit_daily_rates' && ++lecturasTarifa === 2) otroTurno(bot) }
     bot.claude.queue.push(claudeOk(`Perfecto. ${RESERVA}`))
     await bot.send('Confirmo')
     assert.equal(bot.db.reservations.length, 0)
     assert.equal(createPayments(bot).length, 0)
     assert.equal(bot.karinaNotices().length, 0)
     assert.deepEqual(bot.guestMessages(), [])
-    assert.ok(bot.logs.some(l => /turno_obsoleto punto=reserva_insert/.test(l)))
+    assert.ok(bot.logs.some(l => /turno_obsoleto punto=reserva_huesped/.test(l)))
     bot.restore()
 })
 
 test('B5b pérdida del lock tras insertar la reserva y antes del enlace de pago: no se crea el enlace', async () => {
     const bot = await loadBot()
+    await pedirConfirmacion(bot, RESERVA)
     bot.db.hooks.onQuery = q => { if (q.table === 'core_reservations' && q.cols === 'quoted_total, quoted_nights') otroTurno(bot) }
     bot.claude.queue.push(claudeOk(`Perfecto. ${RESERVA}`))
     await bot.send('Confirmo')
@@ -206,6 +210,7 @@ test('B5b pérdida del lock tras insertar la reserva y antes del enlace de pago:
 
 test('B5c pérdida del lock mientras se crea el enlace de pago: no se avisa a Karina ni se envía el enlace al huésped', async () => {
     const bot = await loadBot()
+    await pedirConfirmacion(bot, RESERVA)
     bot.ctl.onOther = u => { if (/create-payment/.test(u)) otroTurno(bot) }
     bot.claude.queue.push(claudeOk(`Perfecto. ${RESERVA}`))
     await bot.send('Confirmo')

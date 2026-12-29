@@ -22,6 +22,13 @@ export const claudeOk = (text, { thinking = false } = {}) => ({
 })
 export const claudeErr = (status, text) => ({ status, text })
 
+// AB-COM-007 (B007-01): para reservar, el huésped responde a la pregunta de confirmación del servidor. Deja hecho ese primer turno.
+export async function pedirConfirmacion(bot, respuestaModelo) {
+    bot.claude.queue.push(claudeOk(respuestaModelo))
+    await bot.send('Quiero reservar')
+    bot.sent.twilio.length = 0
+}
+
 // ── Base de datos simulada ───────────────────────────────────────────────
 export function makeUnits() {
     const mk = (id, code, name, type, cap) => ({ id, code, name, unit_type: type, capacity_total: cap, base_price: 50000, property_id: 'p1', is_active: true })
@@ -69,6 +76,8 @@ class FakeDb {
         const inj = this.hooks.onQuery?.(q)
         if (inj) return inj
         if (q.action === 'insert') {
+            // AB-COM-007 R5: como core_reservations_pkey en la base real, un id repetido no se inserta.
+            if (q.table === 'core_reservations' && q.payload.id !== undefined && rows.some(r => r.id === q.payload.id)) return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "core_reservations_pkey"' } }
             const row = { id: `${q.table}-${++this.seq}`, created_at: this.ts(), ...q.payload }
             rows.push(row)
             return { data: row, error: null }
