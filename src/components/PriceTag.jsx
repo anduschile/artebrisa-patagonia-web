@@ -7,14 +7,15 @@ import { approxUsd, formatUsdAmount, formatFxRate, formatFxDate, fxSourceLabel }
 // y data/usdDisplay.js); si no, no renderiza nada y la pantalla queda solo en CLP.
 // La nota (tasa, fecha, fuente, "se cobra en CLP") va en un <details> para no saturar el móvil.
 // showCharge antepone la línea "se cobra en CLP" (solo aparece junto con el USD).
-export function UsdEstimate({ clp, className = '', showCharge = false }) {
+export function UsdEstimate({ clp, className = '', showCharge = false, align = 'right' }) {
     const { t } = useTranslation()
     const lang = useLang()
     const fx = useUsdRate()
     const usd = approxUsd(lang, clp, fx)
     if (usd === null) return null
+    const alignClass = align === 'left' ? 'text-left' : align === 'center' ? 'text-center' : 'text-right'
     return (
-        <div className={showCharge ? 'text-right' : undefined}>
+        <div className={showCharge ? alignClass : undefined}>
             {showCharge && <div className="text-[10px] text-slate-400">{t('price.clpCharge')}</div>}
             <details className={`group text-xs text-slate-500 ${className}`}>
                 <summary className="cursor-pointer list-none inline-flex items-center gap-1 [&::-webkit-details-marker]:hidden">

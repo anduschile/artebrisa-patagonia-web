@@ -56,9 +56,13 @@ export const PRICES_BY_CODE = {
 }
 
 // Helper: format CLP. En es queda "$110.000"; en en/de/pt se agrega la sigla
-// ("$110.000 CLP") para que un visitante extranjero no confunda el "$" con USD.
+// ("$110,000 CLP" en en-US; "$110.000 CLP" en de-DE/pt-BR) para evitar confusión
+// con USD y adaptar el separador de miles al idioma del visitante.
+const CLP_LOCALES = { es: 'es-CL', en: 'en-US', de: 'de-DE', pt: 'pt-BR' }
+
 export function formatCLP(value, lang = 'es') {
     if (value == null) return '—'
-    const amount = `$${Number(value).toLocaleString('es-CL')}`
+    const locale = CLP_LOCALES[lang] || 'es-CL'
+    const amount = `$${Number(value).toLocaleString(locale)}`
     return lang === 'es' ? amount : `${amount} CLP`
 }

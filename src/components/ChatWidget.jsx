@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
+import { useLocation } from 'react-router-dom'
 import { CHAT_ENABLED, CHAT_PROVIDER, TAWK_PROPERTY_ID, TAWK_WIDGET_ID, CRISP_WEBSITE_ID } from '../config/chatWidget'
 import {
     CHAT_MODE,
@@ -211,8 +212,36 @@ function CustomChatWidget() {
     const [input, setInput] = useState('')
     const [isTyping, setIsTyping] = useState(false)
     const [unread, setUnread] = useState(1)
+    const [typing, setTyping] = useState(false)
+    const { pathname } = useLocation()
     const bottomRef = useRef(null)
     const pendingTimers = useRef([])
+    const hideOnMobile = !open && (typing || /\/trek\/?$/.test(pathname) || /\/unidad\//.test(pathname))
+
+    useEffect(() => {
+        const isTyping = el => Boolean(el) && (el.tagName === 'IFRAME' || Boolean(el.matches?.('input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]), textarea, select')))
+        let timer
+        const sync = () => {
+            clearTimeout(timer)
+            timer = setTimeout(() => setTyping(isTyping(document.activeElement)), 120)
+        }
+        const onFocusIn = e => {
+            clearTimeout(timer)
+            if (isTyping(e.target)) setTyping(true)
+            else sync()
+        }
+        document.addEventListener('focusin', onFocusIn)
+        document.addEventListener('focusout', sync)
+        window.addEventListener('blur', sync)
+        window.addEventListener('focus', sync)
+        return () => {
+            clearTimeout(timer)
+            document.removeEventListener('focusin', onFocusIn)
+            document.removeEventListener('focusout', sync)
+            window.removeEventListener('blur', sync)
+            window.removeEventListener('focus', sync)
+        }
+    }, [])
 
     useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }) }, [messages, isTyping])
     useEffect(() => { if (open) setUnread(0) }, [open])
@@ -370,7 +399,7 @@ function CustomChatWidget() {
             {/* ── Bubble button ── */}
             <button
                 onClick={() => setOpen(v => !v)}
-                className="fixed bottom-[92px] md:bottom-5 right-5 z-50 w-14 h-14 rounded-full bg-emerald-600 hover:bg-emerald-500 shadow-2xl flex items-center justify-center transition-all duration-200 hover:scale-110 active:scale-95"
+                className={`fixed bottom-[92px] md:bottom-5 right-5 z-50 w-14 h-14 rounded-full bg-emerald-600 hover:bg-emerald-500 shadow-2xl ${hideOnMobile ? 'hidden md:flex' : 'flex'} items-center justify-center transition-all duration-200 hover:scale-110 active:scale-95`}
                 aria-label="Abrir chat"
             >
                 {open ? (
