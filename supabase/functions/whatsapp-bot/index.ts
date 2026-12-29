@@ -25,7 +25,7 @@ import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, 
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
-import { autorizaReserva, textoConfirmacion, type Operacion } from './autorizacion-reserva.ts'
+import { emitirPropuesta, leerPropuesta, esAfirmacion, nombreSeguro, type Operacion, type Propuesta } from './autorizacion-reserva.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
 import { numeroContactoPasajeros, enlaceWhatsapp, bloqueContacto, AVISO_FALLA_TECNICA, LIMITE_WHATSAPP, esPortuguesInequivoco } from './contacto-karina.ts'
 import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
@@ -703,8 +703,9 @@ async function processReservaLista(
     phone: string,
     conversationId: string,
     activeUnits: Unit[],
-    // AB-COM-007 (B007-01): ¿el huésped autorizó ESTA operación? Obligatorio: sin un sí no hay ninguna escritura ni enlace de pago.
-    autoriza: (op: Operacion) => boolean,
+    // AB-COM-007 (B007-01): referencia de la propuesta que el huésped confirmó para ESTA operación, o null. Obligatorio: sin ella no hay
+    // ninguna escritura ni enlace de pago.
+    autoriza: (op: Operacion) => string | null,
     // Lote 6.2b: comprobación de vigencia del turno (propiedad del lock, vencimiento y estado de la conversación), invocada antes
     // de cada efecto. Si devuelve false se interrumpe con reason 'turno_obsoleto'. Sin ella (otros llamadores) no se comprueba.
     puedoActuar?: (punto: string) => Promise<boolean>,
@@ -776,18 +777,37 @@ async function processReservaLista(
         }
 
         // AB-COM-007 (B007-01): barrera de autorización, antes de la primera escritura (huésped, reserva, enlace de pago, aviso).
-        const metaPrevia = { usedBasePriceFallback: false }
-        const previo = lecturas
-            ? await lecturas.precio(unit, parsed.check_in, parsed.check_out)
-            : { total: await calculateReservationPrice(supabase, unit.id, parsed.check_in, parsed.check_out, Number(unit.base_price), metaPrevia), verificado: !metaPrevia.usedBasePriceFallback }
-        if (!previo.verificado) {
+        const leerTotal = async () => {
+            const meta = { usedBasePriceFallback: false }
+            if (lecturas) return await lecturas.precio(unit, parsed.check_in, parsed.check_out)
+            const total = await calculateReservationPrice(supabase, unit.id, parsed.check_in, parsed.check_out, Number(unit.base_price), meta)
+            return { total, verificado: !meta.usedBasePriceFallback }
+        }
+        const sinPrecio = () => {
             console.error(`[whatsapp-bot] processReservaLista: precio no verificado, no se crea la reserva`)
             return { success: false, reason: 'precio_no_verificado' }
         }
-        const operacion: Operacion = { unidad: unit.name, checkIn: parsed.check_in, checkOut: parsed.check_out, personas: personasTotal, total: previo.total }
-        if (!autoriza(operacion)) {
-            return { success: false, reason: 'requiere_confirmacion', porConfirmar: operacion }
-        }
+        const previo = await leerTotal()
+        if (!previo.verificado) return sinPrecio()
+        const operacion: Operacion = { unidad: unit.code, nombreUnidad: unit.name, checkIn: parsed.check_in, checkOut: parsed.check_out, personas: personasTotal, total: previo.total, nombre: nombreSeguro(parsed.nombre) }
+        const pedirConfirmacion = (total: number) => ({ success: false, reason: 'requiere_confirmacion', porConfirmar: { ...operacion, total } })
+        const refPropuesta = autoriza(operacion)
+        if (!refPropuesta) return pedirConfirmacion(previo.total)
+
+        // Una propuesta sirve para una sola reserva, aunque esa reserva haya expirado o se haya cancelado.
+        const { data: conRef, error: refErr } = await supabase
+            .from('core_reservations')
+            .select('notes')
+            .eq('unit_id', unit.id)
+            .eq('check_in', parsed.check_in)
+            .eq('check_out', parsed.check_out)
+        if (refErr) return { success: false, reason: 'error_verificando_disponibilidad' }
+        if ((conRef ?? []).some((r: { notes?: string | null }) => r.notes?.includes(`Propuesta: ${refPropuesta}`))) return pedirConfirmacion(previo.total)
+
+        // Última lectura del precio antes del primer efecto: el importe que se inserta y se cobra es exactamente el autorizado.
+        const vigente = await leerTotal()
+        if (!vigente.verificado) return sinPrecio()
+        if (vigente.total !== operacion.total) return pedirConfirmacion(vigente.total)
 
         // f. Resolver guest_id (buscar por phone primero, sin riesgo de excepción por duplicados)
         let guest_id: string
@@ -830,7 +850,7 @@ async function processReservaLista(
 
         const { data: existingReservation } = await supabase
             .from('core_reservations')
-            .select('id')
+            .select('id, quoted_total, adults')
             .eq('guest_id', guest_id)
             .eq('unit_id', unit.id)
             .eq('check_in', parsed.check_in)
@@ -842,25 +862,15 @@ async function processReservaLista(
         let reservationId: string
 
         if (existingReservation) {
+            if (Number(existingReservation.quoted_total) !== operacion.total || Number(existingReservation.adults) !== personasTotal) {
+                return { success: false, reason: 'solicitud_previa_distinta' }
+            }
             // Reusar la existente (deduplicación)
             reservationId = existingReservation.id
             console.log(`[whatsapp-bot] processReservaLista: reusando reserva existente ${reservationId}`)
         } else {
-            // h. Calcular precios y crear nueva reserva
-            // Lote 6.4: jamás se crea una reserva ni un enlace de pago con la tarifa base como respaldo de una lectura fallida o inválida.
-            const precioMeta = { usedBasePriceFallback: false }
-            let totalPrice: number
-            if (lecturas) {
-                const leido = await lecturas.precio(unit, parsed.check_in, parsed.check_out)
-                totalPrice = leido.total
-                precioMeta.usedBasePriceFallback = !leido.verificado
-            } else {
-                totalPrice = await calculateReservationPrice(supabase, unit.id, parsed.check_in, parsed.check_out, Number(unit.base_price), precioMeta)
-            }
-            if (precioMeta.usedBasePriceFallback) {
-                console.error(`[whatsapp-bot] processReservaLista: precio no verificado, no se crea la reserva`)
-                return { success: false, reason: 'precio_no_verificado' }
-            }
+            // h. Crear nueva reserva con el total autorizado (ya releído y verificado arriba)
+            const totalPrice = operacion.total
             const nights = Math.ceil((new Date(parsed.check_out).getTime() - new Date(parsed.check_in).getTime()) / (24 * 60 * 60 * 1000))
 
             if (puedoActuar && !(await puedoActuar('reserva_insert'))) return { success: false, reason: 'turno_obsoleto' }
@@ -879,7 +889,7 @@ async function processReservaLista(
                     quoted_total: totalPrice,
                     quoted_currency: 'CLP',
                     quoted_nights: nights,
-                    notes: `${isLastMinute ? LAST_MINUTE_NOTES_TAG + ' ' : ''}Reserva vía WhatsApp. Conversación: ${conversationId}. Cobro: total de la reserva.`,
+                    notes: `${isLastMinute ? LAST_MINUTE_NOTES_TAG + ' ' : ''}Reserva vía WhatsApp. Conversación: ${conversationId}. Cobro: total de la reserva. Propuesta: ${refPropuesta}`,
                 })
                 .select('id')
                 .single()
@@ -914,6 +924,7 @@ async function processReservaLista(
 
         // Se cobra el TOTAL de la reserva (quoted_total), no un adelanto parcial
         const totalAmount = Number(reservation.quoted_total)
+        if (totalAmount !== operacion.total) return { success: false, reason: 'importe_distinto_del_autorizado' }
 
         const createPaymentUrl = `${SUPABASE_URL}/functions/v1/create-payment`
 
@@ -3509,6 +3520,28 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         console.log(`[whatsapp-bot] ##VERIFICAR_DISPONIBILIDAD## disparado: unit_code=${unidadLog(verificarDispoResult.data.unit_code)} check_in=${fechaSegura(verificarDispoResult.data.check_in)} check_out=${fechaSegura(verificarDispoResult.data.check_out)} elapsed_ms=${Date.now() - verificarStart} fallback=${verificarUsedFallback}`)
     }
 
+    // ── 9b'. Propuesta confirmada por el huésped (AB-COM-007, B007-01) ───────
+    // `confirmada` sólo existe si la última respuesta del bot es una propuesta firmada y vigente y todo lo que el huésped escribió después es
+    // un sí. Entonces los datos salen de la propuesta, no del modelo; si el modelo indica OTRA operación, no se ejecuta ninguna y se propone de nuevo.
+    let confirmada: Propuesta | null = null
+    {
+        const ultima = sessionMessages.map(m => m.role).lastIndexOf('assistant')
+        const sinResponder = sessionMessages.slice(ultima + 1).filter(m => m.role === 'user').map(m => String(m.content ?? ''))
+        if (ultima >= 0 && esAfirmacion((sinResponder.includes(body) ? sinResponder : [...sinResponder, body]).join('\n'))) {
+            confirmada = await leerPropuesta(String(sessionMessages[ultima].content ?? ''), Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', conversation.id, activeUnits)
+        }
+        if (confirmada) {
+            const delModelo = parseReservaLista(assistantText)
+            const derivar = assistantText.includes('##DERIVAR##')
+            const contradice = delModelo.success && (delModelo.data.unidad_codigo !== confirmada.unidad || delModelo.data.check_in !== confirmada.checkIn
+                || delModelo.data.check_out !== confirmada.checkOut || totalPersonas(delModelo.data).total !== confirmada.personas)
+            if (!contradice && (delModelo.success || !derivar)) {
+                const { nombre, checkIn, checkOut, personas, unidad } = confirmada
+                assistantText = `##RESERVA_LISTA##${JSON.stringify({ nombre, check_in: checkIn, check_out: checkOut, personas, unidad_codigo: unidad })}${derivar ? '\n##DERIVAR##' : ''}`
+            }
+        }
+    }
+
     // ── 9c. Barrera de negativa expresa (AB-COM-007, B007-01) ─────────────────
     // Único punto por el que se crean solicitudes y enlaces de pago es el paso 10: si el huésped pidió no reservar en sus mensajes aún sin
     // responder, el marcador se descarta antes (también el texto del modelo, que daría la reserva por hecha). La guarda comercial no cambia.
@@ -3565,18 +3598,8 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
             phone,
             conversation.id,
             activeUnits,
-            (op) => {
-                const ultima = sessionMessages.map(m => m.role).lastIndexOf('assistant')
-                const sinResponder = sessionMessages.slice(ultima + 1).filter(m => m.role === 'user').map(m => String(m.content ?? ''))
-                const f = fichaTurno
-                return autorizaReserva({
-                    pendiente: (sinResponder.includes(body) ? sinResponder : [...sinResponder, body]).join('\n'),
-                    ultimoAsistente: ultima >= 0 ? String(sessionMessages[ultima].content ?? '') : '',
-                    datosDichosCoinciden: !!f && !f.fechasAmbiguas && !f.personasPrevias && f.checkIn === op.checkIn && f.checkOut === op.checkOut
-                        && totalDeFicha(f) === op.personas && f.unidad?.code === parseResult.data.unidad_codigo,
-                    op,
-                })
-            },
+            (op) => confirmada && op.unidad === confirmada.unidad && op.checkIn === confirmada.checkIn && op.checkOut === confirmada.checkOut
+                && op.personas === confirmada.personas && op.total === confirmada.total ? confirmada.firma : null,
             puedoActuar,
             { disponibilidad: (u, ci, co) => leerDisponibilidadUnidad(u, ci, co, false), precio: (u, ci, co) => leerPrecio(u, ci, co, false) }
         )
@@ -3606,7 +3629,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         if (paymentResult.porConfirmar) {
             // Sin autorización: se descarta el texto del modelo (daría la reserva por hecha) y se pide confirmar la operación exacta.
             console.log(`[whatsapp-bot] reserva_pendiente_de_confirmacion conversation_id=${conversation.id}`)
-            assistantText = textoConfirmacion(idiomaTurno(undefined), paymentResult.porConfirmar) + (assistantText.includes('##DERIVAR##') ? '\n##DERIVAR##' : '')
+            assistantText = (await emitirPropuesta(idiomaTurno(undefined), Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', conversation.id, paymentResult.porConfirmar)) + (assistantText.includes('##DERIVAR##') ? '\n##DERIVAR##' : '')
         } else if (paymentResult.success) {
             // ✅ Éxito: agregar confirmación con link de pago
             reservaPagoTurno = 'solicitud_creada_pago_pendiente' // Lote 6.6: único estado de reserva/pago que el sistema conoce con certeza

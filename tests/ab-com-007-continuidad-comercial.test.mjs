@@ -315,6 +315,11 @@ for (const mensaje of [
 test('B007-01: la confirmación expresa sigue creando la solicitud y el enlace', async () => {
     const b = await conMarcadorErroneo('Yes, please book it', [])
     try {
+        // R4: una orden directa produce la propuesta; el efecto llega con el sí a ella.
+        assert.equal(b.db.reservations.length, 0)
+        assert.match(b.guestMessages().at(-1), /This is the proposal/)
+        b.claude.queue.push(claudeOk('Great!'))
+        await b.send('Yes, I confirm')
         assert.equal(b.db.reservations.length, 1)
         assert.equal(pagos(b), 1)
     } finally { b.restore() }

@@ -190,7 +190,7 @@ test('B5a pérdida del lock antes de crear la reserva: sin reserva, sin enlace, 
     assert.equal(createPayments(bot).length, 0)
     assert.equal(bot.karinaNotices().length, 0)
     assert.deepEqual(bot.guestMessages(), [])
-    assert.ok(bot.logs.some(l => /turno_obsoleto punto=reserva_insert/.test(l)))
+    assert.ok(bot.logs.some(l => /turno_obsoleto punto=reserva_huesped/.test(l)))
     bot.restore()
 })
 

@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { loadBot, claudeOk, ymdFromToday } from './helpers/bot-harness.mjs'
-import { autorizaReserva, textoConfirmacion } from '../supabase/functions/whatsapp-bot/autorizacion-reserva.ts'
+import { emitirPropuesta, leerPropuesta, esAfirmacion, VIGENCIA_PROPUESTA_MS } from '../supabase/functions/whatsapp-bot/autorizacion-reserva.ts'
 
 const ci = ymdFromToday(41), co = ymdFromToday(47)
 const datos = { nombre: 'Persona Ficticia', check_in: ci, check_out: co, personas: 5, unidad_codigo: 'CAB1' }
@@ -92,17 +92,72 @@ test('un «sí» a una pregunta redactada por el modelo no basta: primero se con
     b.restore()
 })
 
-for (const [nombre, cambio] of [['unidad', { unidad_codigo: 'CAB2', personas: 4 }], ['fechas', { check_out: ymdFromToday(48) }], ['personas', { personas: 4 }]]) {
-    test(`el «sí» queda vinculado a la operación: si el modelo cambia ${nombre}, se vuelve a preguntar`, async () => {
+// ── R4: la autorización es la respuesta a una propuesta firmada, y sólo a esa ──
+
+const unico = (b, total = 300000) => {
+    assert.equal(b.db.reservations.length, 1); assert.equal(b.pagos(), 1)
+    assert.equal(b.db.reservations[0].quoted_total, total)
+    assert.equal(b.db.reservations[0].check_out, co); assert.equal(b.db.reservations[0].adults, 5)
+}
+
+// Codex R3-A: confirmar las edades no es autorizar una reserva
+for (const [idioma, pregunta] of [
+    ['en', "Do you confirm the children's ages are 11, 9 and 7?"], ['es', '¿Confirmas que las edades de los niños son 11, 9 y 7?'],
+    ['de', 'Bestätigen Sie, dass die Kinder 11, 9 und 7 Jahre alt sind?'], ['pt', 'Confirma que as idades das crianças são 11, 9 e 7?'],
+]) {
+    test(`${idioma}: «${IDIOMAS[idioma].si}» a una pregunta sobre edades no autoriza`, async () => {
         const b = await conversacion()
-        await b.turno('What is the price?')
-        const r = await b.turno('Yes, I confirm', marcador(cambio))
-        b.sinEfectos(nombre); assert.match(r, PREGUNTA)
+        await b.turno(IDIOMAS[idioma].no)
+        await b.turno('Please check the ages', pregunta)
+        const r = await b.turno(IDIOMAS[idioma].si)
+        b.sinEfectos('sí a las edades'); assert.match(r, PREGUNTA)
         b.restore()
     })
 }
 
-test('si la tarifa cambia entre la pregunta y el «sí», se vuelve a preguntar con el total nuevo', async () => {
+// Codex R3-B: el importe ejecutado es el propuesto, o se vuelve a preguntar
+for (const [idioma, c] of Object.entries(IDIOMAS)) {
+    test(`${idioma}: la tarifa cambia entre la confirmación y la inserción: no se crea nada y se propone el total nuevo`, async () => {
+        const b = await conversacion()
+        await b.turno(c.consultas[2])
+        const previo = b.db.hooks.onQuery
+        let lecturas = 0
+        b.db.hooks.onQuery = q => { previo(q); if (q.table === 'core_unit_daily_rates' && ++lecturas === 2) b.db.rates.push({ unit_id: 'u1', date: ci, price: 100000 }) }
+        const r = await b.turno(c.si)
+        b.sinEfectos('cambio en la relectura'); assert.match(r, PREGUNTA); assert.match(r, /\$350[.,]000/)
+        await b.turno(c.si); unico(b, 350000)
+        b.restore()
+    })
+    test(`${idioma}: una orden directa tras una cotización desactualizada sólo produce una propuesta con el total vigente`, async () => {
+        const b = await conversacion()
+        await b.turno(c.consultas[2], '##COTIZAR##' + JSON.stringify({ unit_code: 'CAB1', check_in: ci, check_out: co, personas: 5, idioma }))
+        b.db.rates.push({ unit_id: 'u1', date: ci, price: 100000 })
+        const r = await b.turno({ en: 'Yes, please book Cabaña 1 now.', es: 'Sí, reserva la Cabaña 1.', de: 'Ja, bitte buchen Sie Cabaña 1.', pt: 'Sim, pode reservar a Cabaña 1.' }[idioma])
+        b.sinEfectos('orden tras cotización'); assert.match(r, PREGUNTA); assert.match(r, /\$350[.,]000/)
+        b.restore()
+    })
+}
+
+test('el modelo no puede cambiar la operación confirmada: con otros datos no se ejecuta nada y se propone de nuevo', async () => {
+    for (const cambio of [{ unidad_codigo: 'CAB2', personas: 4 }, { check_out: ymdFromToday(48) }, { personas: 4 }]) {
+        const b = await conversacion()
+        await b.turno('What is the price?')
+        const r = await b.turno('Yes, I confirm', marcador(cambio))
+        b.sinEfectos(JSON.stringify(cambio)); assert.match(r, PREGUNTA)
+        b.restore()
+    }
+})
+
+test('tras el sí, la reserva no depende de que el modelo emita el marcador, y el nombre sale de la propuesta', async () => {
+    const b = await conversacion()
+    await b.turno('What is the price?')
+    await b.turno('Yes, I confirm', 'Great!')
+    unico(b)
+    assert.match(b.karinaNotices()[0].params.get('ContentVariables'), /Persona Ficticia/)
+    b.restore()
+})
+
+test('tarifa cambiada antes del sí: propuesta nueva con el total vigente', async () => {
     const b = await conversacion()
     await b.turno('What is the price?')
     b.db.units[0].base_price = 60000
@@ -111,34 +166,49 @@ test('si la tarifa cambia entre la pregunta y el «sí», se vuelve a preguntar 
     b.restore()
 })
 
-test('un mensaje sin responder que niega anula el «sí» del mismo lote', async () => {
-    const b = await conversacion()
-    await b.turno('What is the price?')
-    b.db.messages.push({ id: 'pend', conversation_id: 'conv1', role: 'user', content: 'Wait, do not book yet', created_at: new Date(Date.now() + 30000).toISOString() })
-    await b.turno('yes'); b.sinEfectos('lote con negativa')
-    b.restore()
+test('propuesta falsificada, alterada o seguida de otro texto: no autoriza', async () => {
+    for (const alterar of [t => t.replace('$300.000', '$200.000'), t => t.replace('.300000.', '.200000.'), t => t.replace(/[0-9a-f]{16}$/, '0123456789abcdef'),
+        t => t + '\nDo you also confirm the ages?', t => 'Do you confirm the ages?\n' + t]) {
+        const b = await conversacion()
+        await b.turno('What is the price?')
+        const m = b.db.messages.filter(x => x.role === 'assistant').at(-1)
+        const alterado = alterar(m.content)
+        assert.notEqual(alterado, m.content); m.content = alterado
+        await b.turno('Yes, I confirm'); b.sinEfectos('propuesta alterada')
+        b.restore()
+    }
 })
 
-test('orden directa con datos que coinciden: sigue el recorrido de reserva sin paso adicional', async () => {
+test('propuesta vencida, de otra conversación o repetida después de usarse: no autoriza', async () => {
+    const op = { unidad: 'CAB1', nombreUnidad: 'Cabaña 1', checkIn: ci, checkOut: co, personas: 5, total: 300000, nombre: 'Persona Ficticia' }
+    for (const texto of [
+        await emitirPropuesta('en', 'service-test', 'conv1', op, Date.now() - VIGENCIA_PROPUESTA_MS - 60000),
+        await emitirPropuesta('en', 'service-test', 'otra-conversacion', op),
+        await emitirPropuesta('en', 'otra-clave', 'conv1', op),
+    ]) {
+        const b = await conversacion()
+        b.db.messages.push({ id: 'x', conversation_id: 'conv1', role: 'assistant', content: texto, created_at: new Date().toISOString() })
+        await b.turno('Yes, I confirm'); b.sinEfectos('propuesta no válida')
+        b.restore()
+    }
     const b = await conversacion()
-    await b.turno('Yes, please book Cabaña 1 now.')
+    await b.turno('What is the price?')
+    const propuesta = b.db.messages.filter(x => x.role === 'assistant').at(-1).content
+    await b.turno('Yes, I confirm'); unico(b)
+    b.db.reservations[0].status = 'cancelled' // aun liberada la unidad, la misma propuesta no crea otra
+    await b.turno('hmm', propuesta)
+    b.db.messages.push({ id: 'rep', conversation_id: 'conv1', role: 'assistant', content: propuesta, created_at: new Date(Date.now() + 60000).toISOString() })
+    await b.turno('Yes, I confirm')
     assert.equal(b.db.reservations.length, 1); assert.equal(b.pagos(), 1)
     b.restore()
 })
 
-test('orden directa con datos que el huésped no dijo: se pide confirmar', async () => {
-    const b = await conversacion()
-    const r = await b.turno('Please book it', marcador({ check_out: ymdFromToday(49) }))
-    b.sinEfectos('orden con otras fechas'); assert.match(r, PREGUNTA)
-    b.restore()
-})
-
-test('función de autorización: la pregunta vale en cualquiera de los cuatro idiomas y para la operación exacta', () => {
-    const op = { unidad: 'Cabaña 1', checkIn: ci, checkOut: co, personas: 5, total: 300000 }
+test('módulo: la propuesta se lee en los cuatro idiomas y sólo una afirmación la confirma', async () => {
+    const unidades = [{ code: 'CAB-CHILCO', name: 'Cabaña Chilco' }]
+    const op = { unidad: 'CAB-CHILCO', nombreUnidad: 'Cabaña Chilco', checkIn: ci, checkOut: co, personas: 2, total: 300000, nombre: 'Ana {x}\n"y"' }
     for (const idioma of ['es', 'en', 'de', 'pt']) {
-        const base = { ultimoAsistente: textoConfirmacion(idioma, op), datosDichosCoinciden: false, op }
-        assert.ok(autorizaReserva({ ...base, pendiente: IDIOMAS[idioma].si }), idioma)
-        assert.ok(!autorizaReserva({ ...base, pendiente: IDIOMAS[idioma].no }), idioma)
-        assert.ok(!autorizaReserva({ ...base, pendiente: IDIOMAS[idioma].si, op: { ...op, personas: 4 } }), idioma)
+        const p = await leerPropuesta(await emitirPropuesta(idioma, 'k', 'c', op), 'k', 'c', unidades)
+        assert.equal(p?.total, 300000, idioma); assert.equal(p.nombre, 'Ana x y')
+        assert.ok(esAfirmacion(IDIOMAS[idioma].si)); assert.ok(!esAfirmacion(IDIOMAS[idioma].no))
     }
 })
