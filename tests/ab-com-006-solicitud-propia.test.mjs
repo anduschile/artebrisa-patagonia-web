@@ -2,7 +2,7 @@
 // Unidad (módulos puros) + integración con el index.ts REAL (Anthropic, Twilio, Resend y Supabase simulados; nada sale a la red).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { loadBot, claudeOk, ymdFromToday } from './helpers/bot-harness.mjs'
+import { loadBot, claudeOk, ymdFromToday, pedirConfirmacion } from './helpers/bot-harness.mjs'
 import { mismoTelefono, decidirSolicitudPropia, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina } from '../supabase/functions/whatsapp-bot/solicitud-propia.ts'
 import { extraerFicha, bloqueContinuidad, pendientesDeFicha, edadesDelMensaje } from '../supabase/functions/whatsapp-bot/continuidad.ts'
 import { detectarIdiomaConSenal } from '../supabase/functions/whatsapp-bot/response-validator.ts'
@@ -190,7 +190,9 @@ test('falla la lectura de fichas: se trata como ajena, sin detalles ni enlace', 
 
 test('sin solicitud propia, confirmar una reserva sigue funcionando igual', async () => {
     const b = await loadBot()
-    b.claude.queue.push(claudeOk(mk('RESERVA_LISTA', { nombre: 'Ana Perez', check_in: IN, check_out: OUT, personas: 5, unidad_codigo: 'CAB1' })))
+    const reserva = mk('RESERVA_LISTA', { nombre: 'Ana Perez', check_in: IN, check_out: OUT, personas: 5, unidad_codigo: 'CAB1' })
+    await pedirConfirmacion(b, reserva)
+    b.claude.queue.push(claudeOk(reserva))
     await b.send('Yes, please book it')
     assert.equal(b.db.reservations.length, 1); assert.equal(pagos(b), 1); b.restore()
 })

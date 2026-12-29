@@ -22,6 +22,13 @@ export const claudeOk = (text, { thinking = false } = {}) => ({
 })
 export const claudeErr = (status, text) => ({ status, text })
 
+// AB-COM-007 (B007-01): para reservar, el huésped responde a la pregunta de confirmación del servidor. Deja hecho ese primer turno.
+export async function pedirConfirmacion(bot, respuestaModelo) {
+    bot.claude.queue.push(claudeOk(respuestaModelo))
+    await bot.send('Quiero reservar')
+    bot.sent.twilio.length = 0
+}
+
 // ── Base de datos simulada ───────────────────────────────────────────────
 export function makeUnits() {
     const mk = (id, code, name, type, cap) => ({ id, code, name, unit_type: type, capacity_total: cap, base_price: 50000, property_id: 'p1', is_active: true })

@@ -25,6 +25,7 @@ import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, 
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
+import { autorizaReserva, textoConfirmacion, type Operacion } from './autorizacion-reserva.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
 import { numeroContactoPasajeros, enlaceWhatsapp, bloqueContacto, AVISO_FALLA_TECNICA, LIMITE_WHATSAPP, esPortuguesInequivoco } from './contacto-karina.ts'
 import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
@@ -702,6 +703,8 @@ async function processReservaLista(
     phone: string,
     conversationId: string,
     activeUnits: Unit[],
+    // AB-COM-007 (B007-01): ¿el huésped autorizó ESTA operación? Obligatorio: sin un sí no hay ninguna escritura ni enlace de pago.
+    autoriza: (op: Operacion) => boolean,
     // Lote 6.2b: comprobación de vigencia del turno (propiedad del lock, vencimiento y estado de la conversación), invocada antes
     // de cada efecto. Si devuelve false se interrumpe con reason 'turno_obsoleto'. Sin ella (otros llamadores) no se comprueba.
     puedoActuar?: (punto: string) => Promise<boolean>,
@@ -711,7 +714,7 @@ async function processReservaLista(
         disponibilidad: (unitId: string, checkIn: string, checkOut: string) => Promise<{ error: true; transitorio: boolean } | { error: false; disponible: boolean }>
         precio: (unit: Unit, checkIn: string, checkOut: string) => Promise<{ verificado: boolean; total: number }>
     }
-): Promise<{ success: boolean; paymentUrl?: string; monto?: number; isLastMinute?: boolean; reason?: string }> {
+): Promise<{ success: boolean; paymentUrl?: string; monto?: number; isLastMinute?: boolean; reason?: string; porConfirmar?: Operacion }> {
     try {
         // ── VALIDACIÓN DE FORMATO (antes de cualquier consulta a BD) ──────────
         const dateRegex = /^\d{4}-\d{2}-\d{2}$/
@@ -770,6 +773,20 @@ async function processReservaLista(
         }
         if (!disp.disponible) {
             return { success: false, reason: 'no_disponible' }
+        }
+
+        // AB-COM-007 (B007-01): barrera de autorización, antes de la primera escritura (huésped, reserva, enlace de pago, aviso).
+        const metaPrevia = { usedBasePriceFallback: false }
+        const previo = lecturas
+            ? await lecturas.precio(unit, parsed.check_in, parsed.check_out)
+            : { total: await calculateReservationPrice(supabase, unit.id, parsed.check_in, parsed.check_out, Number(unit.base_price), metaPrevia), verificado: !metaPrevia.usedBasePriceFallback }
+        if (!previo.verificado) {
+            console.error(`[whatsapp-bot] processReservaLista: precio no verificado, no se crea la reserva`)
+            return { success: false, reason: 'precio_no_verificado' }
+        }
+        const operacion: Operacion = { unidad: unit.name, checkIn: parsed.check_in, checkOut: parsed.check_out, personas: personasTotal, total: previo.total }
+        if (!autoriza(operacion)) {
+            return { success: false, reason: 'requiere_confirmacion', porConfirmar: operacion }
         }
 
         // f. Resolver guest_id (buscar por phone primero, sin riesgo de excepción por duplicados)
@@ -1548,7 +1565,8 @@ INSTRUCCIONES:
    - Si falta alguno de esos datos (fechas, adultos, niños o edades), pídelos todos juntos en
      un solo mensaje, sin marcador, y deriva apenas los tengas.
 7. Si el turista quiere reservar, solicita: nombre, fechas, número de personas y tipo de unidad
-8. Una vez que tengas los 5 datos confirmados (nombre, check-in, check-out, personas, unidad), NO envíes un mensaje de confirmación manual — en cambio, genera el marcador ##RESERVA_LISTA## según la instrucción 6. El sistema procesará el pago automáticamente.
+8. Si tu último mensaje pidió confirmar la reserva y el huésped responde que sí, genera el marcador ##RESERVA_LISTA## con exactamente esos datos. Una pregunta o una negativa no es un sí.
+   Una vez que tengas los 5 datos confirmados (nombre, check-in, check-out, personas, unidad), NO envíes un mensaje de confirmación manual — en cambio, genera el marcador ##RESERVA_LISTA## según la instrucción 6. El sistema procesará el pago automáticamente.
 9. No confirmes reservas de forma definitiva ni garantices disponibilidad sin verificar
 10. Si hay queja, problema con reserva existente o necesitas tomar una decisión que no puedes: incluye ##DERIVAR## en tu respuesta
 10b. CONFIRMACIÓN DE RESERVA EXISTENTE SIN CÓDIGO DE UNIDAD (típicamente Booking/Airbnb):
@@ -3547,6 +3565,18 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
             phone,
             conversation.id,
             activeUnits,
+            (op) => {
+                const ultima = sessionMessages.map(m => m.role).lastIndexOf('assistant')
+                const sinResponder = sessionMessages.slice(ultima + 1).filter(m => m.role === 'user').map(m => String(m.content ?? ''))
+                const f = fichaTurno
+                return autorizaReserva({
+                    pendiente: (sinResponder.includes(body) ? sinResponder : [...sinResponder, body]).join('\n'),
+                    ultimoAsistente: ultima >= 0 ? String(sessionMessages[ultima].content ?? '') : '',
+                    datosDichosCoinciden: !!f && !f.fechasAmbiguas && !f.personasPrevias && f.checkIn === op.checkIn && f.checkOut === op.checkOut
+                        && totalDeFicha(f) === op.personas && f.unidad?.code === parseResult.data.unidad_codigo,
+                    op,
+                })
+            },
             puedoActuar,
             { disponibilidad: (u, ci, co) => leerDisponibilidadUnidad(u, ci, co, false), precio: (u, ci, co) => leerPrecio(u, ci, co, false) }
         )
@@ -3573,7 +3603,11 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
             }
         }
 
-        if (paymentResult.success) {
+        if (paymentResult.porConfirmar) {
+            // Sin autorización: se descarta el texto del modelo (daría la reserva por hecha) y se pide confirmar la operación exacta.
+            console.log(`[whatsapp-bot] reserva_pendiente_de_confirmacion conversation_id=${conversation.id}`)
+            assistantText = textoConfirmacion(idiomaTurno(undefined), paymentResult.porConfirmar) + (assistantText.includes('##DERIVAR##') ? '\n##DERIVAR##' : '')
+        } else if (paymentResult.success) {
             // ✅ Éxito: agregar confirmación con link de pago
             reservaPagoTurno = 'solicitud_creada_pago_pendiente' // Lote 6.6: único estado de reserva/pago que el sistema conoce con certeza
             const montoStr = paymentResult.monto?.toLocaleString('es-CL', {

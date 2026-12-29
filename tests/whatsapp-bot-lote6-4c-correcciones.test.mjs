@@ -6,7 +6,7 @@
 // Corre el index.ts REAL en Node con Anthropic/Twilio/Resend/Supabase simulados (nada sale a la red).
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { loadBot, claudeOk, ymdFromToday } from './helpers/bot-harness.mjs'
+import { loadBot, claudeOk, ymdFromToday, pedirConfirmacion } from './helpers/bot-harness.mjs'
 import * as VC from '../supabase/functions/whatsapp-bot/verificacion-comercial.ts'
 // (import dinámico y tolerante: contra el commit ff7a868, que no tiene lectura-completa.ts, cada prueba falla por separado en vez de romper el archivo)
 const LC = await import('../supabase/functions/whatsapp-bot/lectura-completa.ts').catch(() => ({}))
@@ -278,6 +278,7 @@ test('A12 ##RESERVA_LISTA##: con tarifas no confirmadas completas o disponibilid
 
     // control: lecturas completas (con el servidor recortando respuestas) → reserva y enlace de pago, con el total real
     bot = await loadBot()
+    await pedirConfirmacion(bot, RESERVA())
     bot.db.maxRows = 2
     bot.db.maxRowsTables = ['core_reservations', 'core_unit_daily_rates']
     for (let i = 0; i < 6; i++) bot.db.reservations.push(fila('u1', ymdFromToday(-300 + i), ymdFromToday(-299 + i)))
@@ -717,6 +718,7 @@ test('D6 ##RESERVA_LISTA## con desglose parcial, contradictorio o ausente: no se
 
 test('D7 ##RESERVA_LISTA## con desglose completo o total explícito: se crea con el total correcto y respeta la capacidad', async () => {
     let bot = await loadBot()
+    await pedirConfirmacion(bot, RESERVA({ personas: undefined, adultos: 2, ninos: 1, unidad_codigo: 'CAB2' }))
     bot.claude.queue.push(claudeOk(`Perfecto. ${RESERVA({ personas: undefined, adultos: 2, ninos: 1, unidad_codigo: 'CAB2' })}`))
     await bot.send('Confirmo')
     const r = bot.db.reservations.find(x => x.status === 'inquiry')
