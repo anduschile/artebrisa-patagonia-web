@@ -25,6 +25,7 @@ import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, 
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
 import { extraerFicha, bloqueContinuidad, totalDeFicha, type Ficha } from './continuidad.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
+import { numeroContactoPasajeros, enlaceWhatsapp, bloqueContacto, AVISO_FALLA_TECNICA, LIMITE_WHATSAPP, esPortuguesInequivoco } from './contacto-karina.ts'
 import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
@@ -2428,6 +2429,19 @@ ${bloqueCont}`
         return { obsoleto: false, aceptado }
     }
 
+    // ── AB-COM-008: WhatsApp de Karina para el huésped en las derivaciones ──────────
+    // null = sin secreto válido (nada cambia) o el enlace ya se le entregó en esta sesión (no se repite). No avisa ni deriva por sí mismo.
+    function contactoKarina(idioma: Idioma, texto: string): string | null {
+        const digitos = numeroContactoPasajeros(Deno.env.get('KARINA_CONTACTO_PASAJEROS'), Deno.env.get('TWILIO_WHATSAPP_FROM') ?? '')
+        if (!digitos) return null
+        const enlace = enlaceWhatsapp(digitos)
+        if (texto.includes(enlace) || sessionMessages.some(m => m.role === 'assistant' && String(m.content ?? '').includes(enlace))) return null
+        return bloqueContacto(idioma, digitos, formatChileanPhoneForDisplay(`+${digitos}`))
+    }
+
+    const idiomaDeContacto = (respuesta = ''): Idioma =>
+        esPortuguesInequivoco(body) ? 'pt' : detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? detectarIdiomaConSenal(respuesta) ?? 'es'
+
     // Falla de la primera llamada a Claude (HTTP no 2xx, red, timeout). Antes: console.error y
     // silencio total (pasó con la retirada del modelo y con el agotamiento de créditos). Ahora el
     // huésped recibe un aviso honesto, la conversación pasa a humano, Karina es notificada y José
@@ -2446,7 +2460,10 @@ ${bloqueCont}`
         // conversación mientras Claude fallaba, NO se avisa al huésped, no se marca humano y no se notifica a Karina.
         // La alerta técnica a José (salud de la API: créditos agotados, caída) NO depende de la propiedad del turno y se mantiene.
         // (a) Aviso fijo al huésped (se guarda y se envía por la API REST de Twilio)
-        const aviso = await guardarYEnviarAlHuesped(FALLA_API_CLAUDE_TEXT, 'falla_claude_aviso', 'Twilio send error (aviso por falla de Claude)')
+        const idiomaAviso = idiomaDeContacto()
+        const contactoAviso = contactoKarina(idiomaAviso, '')
+        const textoAviso = contactoAviso ? `${idiomaAviso === 'es' ? FALLA_API_CLAUDE_TEXT : AVISO_FALLA_TECNICA[idiomaAviso]}\n\n${contactoAviso}` : FALLA_API_CLAUDE_TEXT
+        const aviso = await guardarYEnviarAlHuesped(textoAviso, 'falla_claude_aviso', 'Twilio send error (aviso por falla de Claude)')
         if (!aviso.obsoleto) {
             // (b) Pasar a humano y (c) notificar a Karina con la derivación que ya existe
             if ((await marcarConversacionHumana()) !== 'obsoleto') {
@@ -3799,6 +3816,20 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         }
     }
 
+    // ── 12c-quater. Contacto directo con Karina (AB-COM-008) ─────────────────────────
+    // Punto único para todas las derivaciones del turno (##DERIVAR##, determinísticas, grupo grande, solicitud vigente, reserva fallida,
+    // promesa de equipo y respuesta inválida): solo agrega texto cuando este turno ya avisó a Karina. Va después de la validación final.
+    let contactoAparte: string | null = null
+    if (derivacionYaGestionada()) {
+        const idiomaContacto = idiomaDeContacto(assistantText)
+        const contacto = contactoKarina(idiomaContacto, assistantText)
+        if (contacto) {
+            if (assistantText === DERIVACION_HONESTA_TEXT) assistantText = T.derivacion(idiomaContacto)
+            if (mediaAlreadySent || assistantText.length + contacto.length + 2 > LIMITE_WHATSAPP) contactoAparte = contacto
+            else assistantText = `${assistantText.trim()}\n\n${contacto}`
+        }
+    }
+
     // ── 12d. Chequeo de carrera residual (lock pesimista, 4b) — solo lectura, antes de los efectos finales ──
     // Mientras construíamos este turno, pudo haber llegado otro mensaje del huésped que no alcanzamos a incluir. No reprocesamos
     // todo el flujo en esta misma invocación (Twilio espera respuesta en ~15s): solo queda la advertencia trazable; ese mensaje
@@ -3824,6 +3855,7 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         console.log(`[whatsapp-bot] turno obsoleto antes de enviar: se descarta la respuesta, no se guarda ni se envía conversation_id=${conversation.id} chars_descartados=${assistantText.length}`)
         return twimlEmpty()
     }
+    if (contactoAparte) await guardarYEnviarAlHuesped(contactoAparte, 'contacto_karina', 'Twilio send error (contacto)')
     envioAceptadoPorProveedor = entrega.aceptado // evidencia del envío: Twilio aceptó el mensaje (no es entrega ni lectura)
 
     // ── 14. Actualizar last_message_at (dato informativo; no es un efecto hacia el huésped) ──
