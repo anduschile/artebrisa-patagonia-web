@@ -23,7 +23,7 @@ import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
-import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, type NocheEnCurso } from './noche-en-curso.ts'
+import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, precisionFisica, sinClausulasNegadas, type NocheEnCurso, type PrecisionFisica, type SolicitudPropiaNoche } from './noche-en-curso.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { intencionDeReserva, datosDePropuesta, plazasDeFicha, type DatosMarcador } from './intencion-reserva.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
@@ -2275,6 +2275,21 @@ Deno.serve(async (req: Request) => {
     // AB-COM-009: noche en curso pedida en este turno (con lo comprobado por el servidor, sólo para el resumen a Karina)
     let nocheDelTurno: (NocheEnCurso & { verificacion: string[] }) | null = null
     const textosDeSesion = () => sessionMessages.filter(m => m.role === 'user').map(m => String(m.content ?? ''))
+    // B009-01: llegada de madrugada y salida ese mismo día, dicho por el huésped. Invalida cualquier otra operación de la sesión, salvo una
+    // estadía que el huésped pida DESPUÉS, con sus fechas (si empieza el mismo día de la llegada, escritas como fechas).
+    let precisionTurno: PrecisionFisica | null = null
+    const pedidaDespues = (checkIn: unknown, checkOut: unknown): boolean => {
+        if (!precisionTurno) return false
+        const despues = sessionMessages.slice(precisionTurno.indice + 1).filter(m => m.role === 'user')
+            .map(m => ({ role: 'user', content: sinClausulasNegadas(String(m.content ?? '')), created_at: String(m.created_at ?? '') }))
+        const f = extraerFicha(despues, getTodayInChile())
+        if (f.fechasAmbiguas || f.checkIn !== checkIn) return false
+        // Otra entrada: basta esa fecha. La del mismo día de la llegada exige que el huésped haya escrito también la salida.
+        return checkIn === precisionTurno.noche.llegada
+            // Pasado el check-out, «hoy» o «esta noche» ya no se confunden con la noche de la aclaración.
+            ? f.checkOut === checkOut && (f.fechasOrigen !== 'interpretado' || !ventanaNocheAnterior(new Date()))
+            : !f.checkOut || f.checkOut === checkOut
+    }
     // AB-COM-006: un mensaje sin señales de idioma («9th to 14th March?») conserva el idioma de la conversación en vez de asumir español.
     const idiomaHuesped = () => detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? 'es'
     let avisoKarinaEnviado = false
@@ -2423,6 +2438,10 @@ Deno.serve(async (req: Request) => {
             activeUnits.map(u => ({ code: u.code, name: u.name, unit_type: u.unit_type, base_price: u.base_price })),
             paraFicha(historyAsc.slice(0, sessionStart).filter(m => new Date(m.created_at).getTime() >= previosDesde)),
         )
+        precisionTurno = precisionFisica(sessionMessages)
+        if (precisionTurno && !pedidaDespues(fichaTurno.checkIn, fichaTurno.checkOut)) {
+            fichaTurno = { ...fichaTurno, checkIn: precisionTurno.noche.checkIn, checkOut: precisionTurno.noche.checkOut, fechasOrigen: 'interpretado', fechasAmbiguas: false }
+        }
         const bloqueCont = bloqueContinuidad(fichaTurno)
         if (bloqueCont) systemPrompt += `
 
@@ -2943,13 +2962,22 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
     // ── AB-COM-009: la noche en curso (llegada de madrugada) ────────────────────
     // No hay política para venderla desde el chat: no se cotiza, propone, reserva ni cobra. Se informa la interpretación y se deriva.
     const nocheDe = (checkIn: unknown, checkOut: unknown): NocheEnCurso | null =>
-        nocheEnCurso({ checkIn, checkOut, instante: new Date(), textos: textosDeSesion(), fichaCheckIn: fichaTurno?.fechasAmbiguas ? undefined : fichaTurno?.checkIn })
+        precisionTurno && typeof checkIn === 'string' && typeof checkOut === 'string' && !pedidaDespues(checkIn, checkOut) ? precisionTurno.noche : nocheEnCurso({ checkIn, checkOut, instante: new Date(), textos: textosDeSesion(), fichaCheckIn: fichaTurno?.fechasAmbiguas ? undefined : fichaTurno?.checkIn })
 
     async function atenderNocheEnCurso(noche: NocheEnCurso, data: { personas?: unknown; adultos?: unknown; ninos?: unknown }, idioma: Idioma): Promise<{ text: string; usedFallback: boolean }> {
         const textos = textosDeSesion()
         const guests = totalPersonas(conPersonasDeSesion(data)).total ?? (fichaTurno ? totalDeFicha(fichaTurno) : null)
-        const text = textoNocheEnCurso(idioma, noche, horasDichas(textos), guests, camasPedidas(textos))
-        if (derivacionTurnoHecha) return { text, usedFallback: false }
+        const responder = (propia: SolicitudPropiaNoche) => textoNocheEnCurso(idioma, noche, horasDichas(textos), guests, camasPedidas(textos), propia)
+        if (derivacionTurnoHecha) return { text: responder('sin_hallazgo'), usedFallback: false }
+
+        // B009-02 (AB-COM-006 A): solicitudes PENDIENTES de este mismo teléfono. Sólo lectura: no se crean, cambian ni cancelan.
+        const leidas = await leerAcotada<LecturaPropias>('solicitud_propia', LECTURA_MIN_MS, (signal) => leerSolicitudesPropias(supabase, phone, signal), () => ({ error: true }))
+        const propias = leidas.error ? [] : leidas.propias
+        const coincide = (s: SolicitudVigente) => s.check_in === noche.checkIn && s.check_out === noche.checkOut
+        const propia: SolicitudPropiaNoche = leidas.error ? 'no_verificada' : propias.length === 0 ? 'sin_hallazgo' : propias.every(coincide) ? 'pendiente' : 'incompatible'
+        const text = responder(propia)
+        const detallePropias = leidas.error ? 'No se pudo comprobar si el huésped tiene una solicitud pendiente'
+            : propias.map(s => `Solicitud PENDIENTE del huésped${coincide(s) ? '' : ' (INCOMPATIBLE con las fechas que indica: se conserva sin cambios)'}: ${activeUnits.find(u => u.id === s.unit_id)?.name ?? 'unidad'}, ${s.check_in} a ${s.check_out}, pago ${(s.payment_status ?? 'none') === 'none' ? 'sin registrar' : 'registrado o en curso'}${s.ocupacion_ajena ? ', con posible solapamiento' : ''}`).join(' / ')
 
         // Lectura informativa para Karina (nunca se ofrece al huésped): una lectura fallida no se interpreta como «libre».
         const rango = `${noche.checkIn} → ${noche.checkOut}`
@@ -2963,12 +2991,11 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
             libres.forEach((u, n) => verificacion.push(`Disponibilidad ${rango}: ${u.code} libre (leído ahora, no ofrecida)${precios[n].verificado ? `; tarifa ${formatCLP(precios[n].total)}` : '; tarifa NO verificada'}`))
         }
 
-        console.log(`[whatsapp-bot] noche_en_curso: derivación urgente conversation_id=${conversation.id}`)
         if ((await marcarConversacionHumana()) === 'obsoleto') return { text, usedFallback: false }
         derivacionTurnoHecha = true
         nocheDelTurno = { ...noche, verificacion }
-        reservaPagoTurno = 'sin_reserva_en_este_turno'
-        await notificarKarina(`URGENTE, llegada de madrugada (noche ${rango}). Último mensaje del huésped: "${body}"`, true, { tipo: 'llegada_madrugada' })
+        reservaPagoTurno = propias.length ? 'solicitud_vigente_verificada' : 'sin_reserva_en_este_turno'
+        await notificarKarina(`URGENTE, llegada de madrugada (noche ${rango}). Último mensaje del huésped: "${body}"`, true, { tipo: 'llegada_madrugada', detalle: detallePropias || undefined })
         return { text, usedFallback: false }
     }
 

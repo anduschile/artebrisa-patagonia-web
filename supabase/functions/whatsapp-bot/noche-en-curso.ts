@@ -8,6 +8,7 @@
 //  · La protección contra fechas pasadas no cambia para ningún otro caso.
 import type { Idioma } from './alternativas.ts'
 import { rangoLoc } from './alternativas.ts'
+import { fechasMencionadas } from './verificacion-comercial.ts'
 
 export const HORA_CHECK_OUT = 11
 const ZONA = 'America/Santiago' // la misma zona con que el bot calcula «hoy»
@@ -77,8 +78,8 @@ export function nocheEnCurso(e: { checkIn: unknown; checkOut: unknown; instante:
 
 // ── Horas físicas dichas por el huésped ──
 
-const VERBO_LLEGADA = /\b(?:lleg\w+|arriv\w+|ankomm\w*|ankunft|komme\w*|cheg\w+|check[- ]?in|entrada|entramos)\b/g
-const VERBO_SALIDA = /\b(?:sal(?:go|imos|ida|dre|dremos|ir)|me voy|nos vamos|leav\w+|depart\w*|abreise\w*|abfahr\w*|saio|saimos|saida|partida|check[- ]?out)\b/g
+const VERBO_LLEGADA = /\b(?:lleg\w+|arriv\w+|arrib\w+|we land|ankomm\w*|ankunft|komme\w*|cheg\w+|check[- ]?in|entrada|entramos)\b/g
+const VERBO_SALIDA = /\b(?:sal(?:go|imos|ida|dre|dremos|ir)|me voy|nos vamos|leav\w+|depart\w*|abreise\w*|reise\w*(?=[^;!?]*\bab\b)|abfahr\w*|saio|saimos|saida|partida|check[- ]?out)\b/g
 const HORA = /(?<![\d/.:-])([01]?\d|2[0-3])(?:\s*[:h]\s*([0-5]\d)|(?=\s*(?:a\.?\s?m\b|p\.?\s?m\b|uhr\b|hrs?\b|horas?\b)))(\s*p\.?\s?m\b)?|\b(?:a las|a la|at|um|as)\s+([01]?\d|2[0-3])(?:[.:h]([0-5]\d))?(?![\d/-]| de [a-z]{4,}(?<!tarde|noche|manana))(\s*p\.?\s?m\b|\s+de la (?:tarde|noche))?/g
 
 export interface Horas { llegada?: string; salida?: string }
@@ -103,22 +104,95 @@ export function horasDichas(textos: string[]): Horas {
     return out
 }
 
+// ── Precisión física (B009-01) ──
+
+const PALABRAS_HOY = /\b(?:hoy|today|heute|hoje|esta manana|this morning|esta manha|mismo dia|same day|same morning|selben tag|mesmo dia)\b/
+const OTRO_DIA = /(?<!(?:de la|esta|por la|en la|da|de) )\bmanana\b|\b(?:tomorrow|amanha)\b|(?<!heute )\bmorgen\b|\b(?:[2-9]|dos|two|zwei|duas|tres|three|drei)\s+(?:noches|nights|nachte|noites)\b/
+const SALIDA_PARTIDA = /\breise\w*\b.*\bab\b/
+const NIEGA = /\b(?:no|not|nicht|nao|kein\w*|never|nunca)\b/
+
+/** Cláusulas afirmativas del mensaje: ni preguntas ni negaciones. */
+const afirmadas = (texto: string) => (norm(texto).replace(/(\d)\.(?=\d\d)/g, '$1:').match(/[^.;,!?¿¡\n]+\??/g) ?? [])
+    .flatMap(c => c.split(/\s+(?:y|and|und|e)\s+/))
+    .filter(c => !c.trim().endsWith('?') && !NIEGA.test(c))
+
+/** El mensaje sin las cláusulas negadas («no del 30 al 31»): lo negado no cuenta como pedido. */
+export function sinClausulasNegadas(texto: string): string {
+    return (String(texto).match(/[^.;,!?¿¡\n]+[?]?/g) ?? []).filter(c => !NIEGA.test(norm(c))).join('. ')
+}
+
+export interface PrecisionFisica { noche: NocheEnCurso; /** posición del último mensaje que la sostiene */ indice: number }
+
+/**
+ * El huésped dijo que llega de madrugada Y se va ese mismo día. Se arma con sus mensajes escritos durante esa ventana (pueden ser varios);
+ * no depende de lo que interprete el modelo. La salida es «hoy», la fecha de hoy, o una hora hasta el check-out sin que se hable de otro día.
+ */
+export function precisionFisica(mensajes: Array<{ role: string; content: unknown; created_at?: unknown }>): PrecisionFisica | null {
+    let dia = '', llega = false, sale = false, previo: PrecisionFisica | null = null
+    for (let i = 0; i < mensajes.length; i++) {
+        const m = mensajes[i]
+        if (m.role !== 'user') continue
+        const v = ventanaNocheAnterior(String(m.created_at ?? ''))
+        if (!v) continue
+        if (v.hoy !== dia) { dia = v.hoy; llega = false; sale = false }
+        const texto = String(m.content ?? '')
+        const clausulas = afirmadas(texto)
+        const horas = horasDichas(clausulas)
+        const llegaAqui = (horas.llegada !== undefined && horas.llegada < '06:00')
+            || clausulas.some(c => c.match(VERBO_LLEGADA) !== null && mencionaMadrugada([c]))
+        if (llegaAqui) llega = true
+        const soloHoy = [...fechasMencionadas(texto)].every(f => f === v.hoy.slice(5) || f === v.ayer.slice(5))
+        const todas = horasDichas([clausulas.join(' ; ')])
+        const saleAqui = clausulas.some(c => (c.match(VERBO_SALIDA) !== null || SALIDA_PARTIDA.test(c))
+            && !OTRO_DIA.test(c) && (PALABRAS_HOY.test(c) || fechasMencionadas(c).has(v.hoy.slice(5))))
+            || (todas.salida !== undefined && todas.salida <= `${HORA_CHECK_OUT}:00` && llega && soloHoy && !OTRO_DIA.test(norm(texto)))
+        if (saleAqui) sale = true
+        if (llega && sale && (llegaAqui || saleAqui)) previo = { noche: { checkIn: v.ayer, checkOut: v.hoy, llegada: v.hoy }, indice: i }
+    }
+    return previo
+}
+
 // ── Textos ──
 
 const nombreDia = (f: string, i: Idioma) => new Intl.DateTimeFormat({ es: 'es-CL', en: 'en-GB', de: 'de-DE', pt: 'pt-BR' }[i], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${f}T00:00:00Z`))
 
+/** Lo que el servidor sabe de una solicitud PENDIENTE del propio huésped (B009-02). Nunca habla de reservas confirmadas ni de pagos. */
+export type SolicitudPropiaNoche = 'sin_hallazgo' | 'pendiente' | 'incompatible' | 'no_verificada'
+
+const AVISO_PROPIA: Record<Exclude<SolicitudPropiaNoche, 'sin_hallazgo'>, Record<Idioma, string>> = {
+    pendiente: {
+        es: 'Veo una solicitud tuya pendiente, todavía sin confirmar; el equipo la revisará, no envíes otra.',
+        en: 'I can see a pending request of yours, not confirmed yet; the team will review it, so please do not send another one.',
+        de: 'Ich sehe eine offene, noch nicht bestätigte Anfrage von Ihnen; das Team prüft sie, bitte senden Sie keine weitere.',
+        pt: 'Vejo uma solicitação sua pendente, ainda não confirmada; a equipe vai analisá-la, não envie outra.',
+    },
+    incompatible: {
+        es: 'Ojo: tienes una solicitud pendiente con fechas distintas a las que me indicas. No la cambié ni la cancelé; el equipo la revisará contigo.',
+        en: 'Please note: you have a pending request with dates different from the ones you just gave me. I have not changed or cancelled it; the team will review it with you.',
+        de: 'Hinweis: Sie haben eine offene Anfrage mit anderen Daten als den eben genannten. Ich habe sie weder geändert noch storniert; das Team prüft sie mit Ihnen.',
+        pt: 'Atenção: você tem uma solicitação pendente com datas diferentes das que me informou. Não a alterei nem cancelei; a equipe vai analisá-la com você.',
+    },
+    no_verificada: {
+        es: 'No pude comprobar si ya tienes una solicitud anterior; el equipo lo revisará.',
+        en: 'I could not check whether you already have an earlier request; the team will review it.',
+        de: 'Ich konnte nicht prüfen, ob Sie bereits eine frühere Anfrage haben; das Team prüft das.',
+        pt: 'Não consegui verificar se você já tem uma solicitação anterior; a equipe vai conferir.',
+    },
+}
+
 /** Respuesta fija al huésped: interpretación, derivación urgente y nada prometido. */
-export function textoNocheEnCurso(i: Idioma, n: NocheEnCurso, horas: Horas, personas: number | null, camas: number | null): string {
+export function textoNocheEnCurso(i: Idioma, n: NocheEnCurso, horas: Horas, personas: number | null, camas: number | null, propia: SolicitudPropiaNoche = 'sin_hallazgo'): string {
     const r = rangoLoc(n.checkIn, n.checkOut, i)
     const dia = nombreDia(n.llegada, i)
     const hora = horas.llegada ? { es: ` a las ${horas.llegada}`, en: ` at ${horas.llegada}`, de: ` um ${horas.llegada} Uhr`, pt: ` às ${horas.llegada}` }[i] : ''
     const gente = personas === null ? '' : { es: ` para ${personas} ${personas === 1 ? 'persona' : 'personas'}`, en: ` for ${personas} ${personas === 1 ? 'guest' : 'guests'}`, de: ` für ${personas} ${personas === 1 ? 'Person' : 'Personen'}`, pt: ` para ${personas} ${personas === 1 ? 'pessoa' : 'pessoas'}` }[i]
     const pedido = camas === null ? '' : { es: ` Anoté que necesitan ${camas} camas; todavía no está comprobado.`, en: ` I noted that you need ${camas} beds; this has not been checked yet.`, de: ` Ich habe notiert, dass Sie ${camas} Betten brauchen; das ist noch nicht geprüft.`, pt: ` Anotei que precisam de ${camas} camas; isso ainda não foi verificado.` }[i]
+    const aviso = propia === 'sin_hallazgo' ? '' : ` ${AVISO_PROPIA[propia][i]}`
     return {
-        es: `Entendido: llegando el ${dia}${hora}, tu estadía es ${r}${gente}. Como esa noche ya empezó, no puedo confirmarla ni reservarla desde el chat, así que la pasé como urgente al equipo de Arte Brisa. Por ahora no hay nada reservado ni garantizado.${pedido}`,
-        en: `Understood: arriving on ${dia}${hora}, your stay is ${r}${gente}. Because that night has already started, I can't confirm or book it from this chat, so I've passed it to the Arte Brisa team as urgent. Nothing is booked or guaranteed yet.${pedido}`,
-        de: `Verstanden: Bei Ankunft am ${dia}${hora} ist Ihr Aufenthalt ${r}${gente}. Da diese Nacht bereits begonnen hat, kann ich sie im Chat weder bestätigen noch buchen und habe sie als dringend an das Arte-Brisa-Team weitergegeben. Noch ist nichts gebucht oder zugesichert.${pedido}`,
-        pt: `Entendido: chegando em ${dia}${hora}, a sua estadia é ${r}${gente}. Como essa noite já começou, não posso confirmá-la nem reservá-la pelo chat, então encaminhei como urgente para a equipe da Arte Brisa. Por enquanto nada está reservado nem garantido.${pedido}`,
+        es: `Entendido: llegando el ${dia}${hora}, tu estadía es ${r}${gente}. Como esa noche ya empezó, no puedo confirmarla ni reservarla desde el chat, así que la pasé como urgente al equipo de Arte Brisa. Desde este chat no creé ninguna solicitud ni enlace de pago nuevo.${aviso}${pedido}`,
+        en: `Understood: arriving on ${dia}${hora}, your stay is ${r}${gente}. Because that night has already started, I can't confirm or book it from this chat, so I've passed it to the Arte Brisa team as urgent. I have not created any new request or payment link.${aviso}${pedido}`,
+        de: `Verstanden: Bei Ankunft am ${dia}${hora} ist Ihr Aufenthalt ${r}${gente}. Da diese Nacht bereits begonnen hat, kann ich sie im Chat weder bestätigen noch buchen und habe sie als dringend an das Arte-Brisa-Team weitergegeben. Ich habe keine neue Anfrage und keinen Zahlungslink erstellt.${aviso}${pedido}`,
+        pt: `Entendido: chegando em ${dia}${hora}, a sua estadia é ${r}${gente}. Como essa noite já começou, não posso confirmá-la nem reservá-la pelo chat, então encaminhei como urgente para a equipe da Arte Brisa. Não criei nenhuma solicitação nem link de pagamento novo.${aviso}${pedido}`,
     }[i]
 }
 

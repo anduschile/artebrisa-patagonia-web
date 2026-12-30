@@ -149,7 +149,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     if (ver.length === 0 || ver.some(l => /NO se pudo verificar/.test(l))) pendientes.push('verificar disponibilidad y tarifas actuales en el sistema')
     const cambio = f.cambios.fechas || f.cambios.personas || f.cambios.unidad
     let accion: string
-    if (ll) accion = 'URGENTE: contactar ahora al cliente y decidir si se le puede alojar en la noche en curso (no hay reserva ni pago)'
+    if (ll) accion = 'URGENTE: contactar ahora al cliente y decidir si se le puede alojar en la noche en curso (el bot no creó solicitud ni pago; antes de crear nada, revisar si ya existe una solicitud o reserva)'
     else if (e.motivo.tipo === 'grupo_grande') accion = 'Contactar al cliente y armar una combinación de unidades (el bot no verificó ni cotizó nada para este grupo)'
     else if (e.motivo.tipo === 'solicitud_vigente') accion = 'Escribir al cliente antes de que venza la retención y completar la solicitud existente (no crear otra)'
     else if (e.motivo.tipo === 'falla_servicio') accion = 'Responder cuanto antes al cliente: no recibió respuesta automática'

@@ -62,7 +62,8 @@ test('documentada: confirmar la noche 29→30 deriva a Karina en un turno, con t
     assert.match(r, /del 29 de diciembre de 2026 al 30 de diciembre de 2026/)
     assert.match(r, /para 2 personas/)
     assert.match(r, /2 camas; todavía no está comprobado/)
-    assert.match(r, /no hay nada reservado ni garantizado/i)
+    assert.match(r, /no creé ninguna solicitud ni enlace de pago nuevo/i)
+    assert.doesNotMatch(r, /no hay nada reservado/i)
     assert.match(r, /wa\.me\/56933333333/, 'contacto de Karina (AB-COM-008)')
     assert.doesNotMatch(r, /confirmas las fechas|\$\d/)
     assert.equal(b.conv().status, 'human')
@@ -165,10 +166,10 @@ test('horas y camas en cuatro idiomas', () => {
 // ── Cuatro idiomas ──
 
 const IDIOMAS = {
-    es: ['Hola, llegamos hoy de madrugada a las 01:30 y salimos hoy a las 11:00, somos 2 personas', /llegando el 30 de diciembre de 2026 a las 01:30[\s\S]*no hay nada reservado/],
-    en: ['Hello, we arrive tonight at 1:30 am and leave today at 11:00, we are 2 people, please', /arriving on 30 December 2026 at 01:30[\s\S]*Nothing is booked/],
-    de: ['Hallo, wir kommen heute Nacht um 1:30 Uhr an und reisen heute ab, wir sind 2 Personen, danke', /Ankunft am 30\. Dezember 2026 um 01:30[\s\S]*nichts gebucht/],
-    pt: ['Olá, chegamos esta noite às 01h30 e saímos hoje, somos 2 pessoas, obrigado', /chegando em 30 de dezembro de 2026 às 01:30[\s\S]*nada está reservado/],
+    es: ['Hola, llegamos hoy de madrugada a las 01:30 y salimos hoy a las 11:00, somos 2 personas', /llegando el 30 de diciembre de 2026 a las 01:30[\s\S]*no creé ninguna solicitud ni enlace de pago nuevo/],
+    en: ['Hello, we arrive tonight at 1:30 am and leave today at 11:00, we are 2 people, please', /arriving on 30 December 2026 at 01:30[\s\S]*I have not created any new request or payment link/],
+    de: ['Hallo, wir kommen heute Nacht um 1:30 Uhr an und reisen heute ab, wir sind 2 Personen, danke', /Ankunft am 30\. Dezember 2026 um 01:30[\s\S]*keine neue Anfrage und keinen Zahlungslink erstellt/],
+    pt: ['Olá, chegamos esta noite às 01h30 e saímos hoje, somos 2 pessoas, obrigado', /chegando em 30 de dezembro de 2026 às 01:30[\s\S]*Não criei nenhuma solicitação nem link de pagamento novo/],
 }
 for (const [idioma, [dice, esperado]] of Object.entries(IDIOMAS)) {
     test(`derivación de madrugada en ${idioma}`, async () => {
@@ -282,7 +283,7 @@ test('##RESERVA_LISTA## de la noche en curso: sin solicitud, retención ni enlac
     reloj('2026-12-30T00:40:00')
     const r = await b.turno('Llegamos a las 1:00, somos 2, a nombre de Prueba Interna, reserven',
         marcador('RESERVA_LISTA', { nombre: 'Prueba Interna', check_in: '2026-12-29', check_out: '2026-12-30', personas: 2, unidad_codigo: 'CAB2' }))
-    assert.match(r, /no hay nada reservado/i)
+    assert.match(r, /no creé ninguna solicitud ni enlace de pago nuevo/i)
     assert.doesNotMatch(r, /Ref\. |Reserva confirmada/)
     assert.equal(b.db.reservations.length, 0)
     b.sinEfectos()
@@ -301,6 +302,6 @@ test('propuesta firmada antes de medianoche y «sí» después: no crea nada y d
     assert.equal(b.db.reservations.length, 0)
     assert.equal(b.sent.other.filter(u => u.includes('create-payment')).length, 0)
     assert.equal(b.conv().status, 'human')
-    assert.match(b.guestMessages().at(-1), /no hay nada reservado/i)
+    assert.match(b.guestMessages().at(-1), /no creé ninguna solicitud ni enlace de pago nuevo/i)
     b.restore()
 })
