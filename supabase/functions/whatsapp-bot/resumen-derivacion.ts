@@ -24,6 +24,7 @@ export type TipoMotivo =
     | 'solicitud_vigente'     // el huésped ya tiene una solicitud que retiene las fechas (AB-COM-006)
     | 'llegada_madrugada'     // pide la noche que ya está en curso (AB-COM-009)
     | 'fechas_sin_resolver'   // la misma aclaración de fechas no bastó (AB-COM-009)
+    | 'noche_sin_acreditar'   // llega ya o en un rato y no quedó claro de qué noche habla (AB-COM-009)
     | 'otro'
 
 export interface MotivoDerivacion { tipo: TipoMotivo; detalle?: string }
@@ -78,6 +79,7 @@ const MOTIVO: Record<TipoMotivo, string> = {
     solicitud_vigente: 'El huésped tiene una solicitud vigente que retiene las fechas',
     llegada_madrugada: 'URGENTE: llegada de madrugada, pide la noche que ya está en curso. El bot no puede venderla',
     fechas_sin_resolver: 'No se pudieron resolver las fechas de la estadía tras pedir aclaración',
+    noche_sin_acreditar: 'URGENTE: llegada inminente, sin saber qué noche necesita ni qué día sale',
     otro: 'Consulta que el asistente automático no pudo resolver por sí solo',
 }
 
@@ -153,6 +155,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     else if (e.motivo.tipo === 'grupo_grande') accion = 'Contactar al cliente y armar una combinación de unidades (el bot no verificó ni cotizó nada para este grupo)'
     else if (e.motivo.tipo === 'solicitud_vigente') accion = 'Escribir al cliente antes de que venza la retención y completar la solicitud existente (no crear otra)'
     else if (e.motivo.tipo === 'falla_servicio') accion = 'Responder cuanto antes al cliente: no recibió respuesta automática'
+    else if (e.motivo.tipo === 'noche_sin_acreditar') accion = 'URGENTE: contactar ahora al cliente y aclarar qué noche necesita y qué día sale (el bot no creó solicitud ni pago; antes de crear nada, revisar si ya existe una solicitud o reserva)'
     else if (e.motivo.tipo === 'fechas_sin_resolver') accion = 'Aclarar las fechas directamente con el cliente y responder'
     else if (cambio) accion = 'El cliente cambió las condiciones de la estadía: volver a verificar disponibilidad y precio antes de confirmar cualquier cifra anterior'
     else if (pend.length > 0) accion = `Pedir al cliente: ${pend.join('; ')}`

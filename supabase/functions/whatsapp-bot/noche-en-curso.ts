@@ -152,6 +152,80 @@ export function precisionFisica(mensajes: Array<{ role: string; content: unknown
     return previo
 }
 
+// ── Llegada inminente sin noche acreditada (B009-03) ──
+
+const INMINENTE = /\b(?:al tiro|por llegar|ahora|en un rato|en un momento|en (?:unos )?(?:\d+ )?minutos|en una hora|enseguida|en seguida|pronto|recien|acabamos de|acabo de|vamos llegando|estamos llegando|estoy llegando|now|soon|shortly|in a (?:bit|while)|just arrived|arriving|gleich|jetzt|bald|soeben|agora|daqui a pouco|em breve|acabamos de)\b/
+
+export interface LlegadaSinAcreditar {
+    /** primer mensaje que la plantea */
+    indice: number
+    dicho: string
+    ventana: Ventana
+    /** dice «ahora / en un rato» o menciona una salida que no fija el día: ni siquiera la noche en curso se puede dar por cierta */
+    incierta: boolean
+}
+
+/**
+ * El huésped avisa que llega ya, en un rato o de madrugada, pero no queda dicho de qué noche habla ni cuándo sale. Se lee de sus propios
+ * mensajes; no depende del modelo. Quien llama decide si algo posterior lo aclaró (precisión física o fechas escritas).
+ */
+export function llegadaSinAcreditar(mensajes: Array<{ role: string; content: unknown; created_at?: unknown }>): LlegadaSinAcreditar | null {
+    for (let i = 0; i < mensajes.length; i++) {
+        const m = mensajes[i]
+        const v = m.role === 'user' ? ventanaNocheAnterior(String(m.created_at ?? '')) : null
+        if (!v) continue
+        const texto = String(m.content ?? '')
+        // Si nombra otro día (una fecha distinta, «mañana»), no habla de una llegada inminente.
+        if ([...fechasMencionadas(texto)].some(f => f !== v.hoy.slice(5) && f !== v.ayer.slice(5)) || OTRO_DIA.test(norm(texto))) continue
+        const clausulas = afirmadas(texto)
+        const conLlegada = clausulas.filter(c => c.match(VERBO_LLEGADA) !== null)
+        const hora = horasDichas(clausulas).llegada
+        if (conLlegada.some(c => INMINENTE.test(c) || mencionaMadrugada([c])) || (hora !== undefined && hora < '06:00')) {
+            const incierta = conLlegada.some(c => INMINENTE.test(c)) || clausulas.some(c => c.match(VERBO_SALIDA) !== null)
+            return { indice: i, dicho: texto.slice(0, 200), ventana: v, incierta }
+        }
+    }
+    return null
+}
+
+const INICIO_ACLARAR: Record<Idioma, string> = {
+    es: 'Antes de revisar disponibilidad necesito aclarar la noche',
+    en: 'Before checking availability I need to clarify the night',
+    de: 'Bevor ich die Verfügbarkeit prüfe, muss ich die Nacht klären',
+    pt: 'Antes de ver a disponibilidade preciso esclarecer a noite',
+}
+
+/** Pregunta única. No propone nada: un «sí» a este mensaje no autoriza ninguna reserva. */
+export function textoAclararNoche(i: Idioma, v: Ventana): string {
+    const [a, h] = [nombreDia(v.ayer, i), nombreDia(v.hoy, i)]
+    return {
+        es: `${INICIO_ACLARAR.es}: ¿necesitan dormir lo que queda de esta noche (la que empezó el ${a}) o alojar desde la noche del ${h}? Escríbanme la fecha de entrada y la de salida.`,
+        en: `${INICIO_ACLARAR.en}: do you need to sleep for the rest of tonight (the night that started on ${a}) or to stay from the night of ${h}? Please write the arrival and departure dates.`,
+        de: `${INICIO_ACLARAR.de}: Brauchen Sie ein Bett für den Rest dieser Nacht (sie begann am ${a}) oder ab der Nacht vom ${h}? Schreiben Sie mir bitte An- und Abreisedatum.`,
+        pt: `${INICIO_ACLARAR.pt}: precisam dormir o que resta desta noite (a que começou em ${a}) ou se hospedar a partir da noite de ${h}? Escrevam a data de entrada e a de saída.`,
+    }[i]
+}
+
+export function yaSePidioAclarar(respuestas: string[]): boolean {
+    return respuestas.some(r => Object.values(INICIO_ACLARAR).some(inicio => r.includes(inicio)))
+}
+
+/** Derivación conservando la duda: no afirma noche ni día de salida. */
+export function textoSinAcreditar(i: Idioma, personas: number | null, camas: number | null, propia: SolicitudPropiaNoche = 'sin_hallazgo'): string {
+    const aviso = propia === 'sin_hallazgo' ? '' : ` ${AVISO_PROPIA[propia][i]}`
+    const datos = [
+        personas === null ? '' : { es: `${personas} personas`, en: `${personas} guests`, de: `${personas} Personen`, pt: `${personas} pessoas` }[i],
+        camas === null ? '' : { es: `${camas} camas (sin comprobar)`, en: `${camas} beds (not checked)`, de: `${camas} Betten (nicht geprüft)`, pt: `${camas} camas (sem confirmação)` }[i],
+    ].filter(Boolean).join(', ')
+    const anotado = datos ? ` ${{ es: 'Anoté', en: 'Noted', de: 'Notiert', pt: 'Anotei' }[i]}: ${datos}.` : ''
+    return {
+        es: `Todavía no tengo claro qué noche necesitan ni qué día salen, así que no doy disponibilidad ni precio. Lo pasé como urgente al equipo de Arte Brisa para que lo aclare contigo. Desde este chat no creé ninguna solicitud ni enlace de pago nuevo.${anotado}${aviso}`,
+        en: `I still don't know for sure which night you need or which day you leave, so I'm not giving availability or prices. I've passed it to the Arte Brisa team as urgent so they can clarify it with you. I have not created any new request or payment link.${anotado}${aviso}`,
+        de: `Ich weiß noch nicht sicher, welche Nacht Sie brauchen und wann Sie abreisen, daher nenne ich weder Verfügbarkeit noch Preis. Ich habe es als dringend an das Arte-Brisa-Team weitergegeben, damit es das mit Ihnen klärt. Ich habe keine neue Anfrage und keinen Zahlungslink erstellt.${anotado}${aviso}`,
+        pt: `Ainda não sei ao certo de qual noite precisam nem em que dia saem, por isso não informo disponibilidade nem preço. Encaminhei como urgente para a equipe da Arte Brisa esclarecer com vocês. Não criei nenhuma solicitação nem link de pagamento novo.${anotado}${aviso}`,
+    }[i]
+}
+
 // ── Textos ──
 
 const nombreDia = (f: string, i: Idioma) => new Intl.DateTimeFormat({ es: 'es-CL', en: 'en-GB', de: 'de-DE', pt: 'pt-BR' }[i], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${f}T00:00:00Z`))
