@@ -23,6 +23,7 @@ import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
+import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, type NocheEnCurso } from './noche-en-curso.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { intencionDeReserva, datosDePropuesta, plazasDeFicha, type DatosMarcador } from './intencion-reserva.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
@@ -2271,6 +2272,9 @@ Deno.serve(async (req: Request) => {
     // interno (role 'system', que el historial del bot no lee) y lo usa en el correo; a WhatsApp va la versión corta en la misma variable
     // de la plantilla aprobada. UNA sola notificación por turno: las llamadas siguientes se omiten. Los logs no llevan datos personales.
     let fichaTurno: Ficha | null = null
+    // AB-COM-009: noche en curso pedida en este turno (con lo comprobado por el servidor, sólo para el resumen a Karina)
+    let nocheDelTurno: (NocheEnCurso & { verificacion: string[] }) | null = null
+    const textosDeSesion = () => sessionMessages.filter(m => m.role === 'user').map(m => String(m.content ?? ''))
     // AB-COM-006: un mensaje sin señales de idioma («9th to 14th March?») conserva el idioma de la conversación en vez de asumir español.
     const idiomaHuesped = () => detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? 'es'
     let avisoKarinaEnviado = false
@@ -2284,6 +2288,15 @@ Deno.serve(async (req: Request) => {
         avisoKarinaEnviado = true
         let resumen: ReturnType<typeof construirResumen> | null = null
         try {
+            // AB-COM-009: cualquier derivación durante la noche en curso (también por falla del servicio) conserva llegada, horas y noche.
+            const textos = textosDeSesion()
+            const ventana = ventanaNocheAnterior(new Date())
+            // Una hora de madrugada dicha para una estadía futura no es una llegada de hoy.
+            const entrada = fichaTurno?.checkIn
+            const noche = nocheDelTurno ?? (ventana && mencionaMadrugada(textos) && (!entrada || entrada === ventana.hoy || entrada === ventana.ayer)
+                ? { checkIn: ventana.ayer, checkOut: fichaTurno?.checkOut && fichaTurno.checkOut > ventana.hoy ? fichaTurno.checkOut : ventana.hoy, llegada: ventana.hoy, verificacion: [] }
+                : null)
+            const horas = horasDichas(textos)
             resumen = construirResumen({
                 ficha: fichaTurno ?? extraerFicha([], getTodayInChile()),
                 busquedas: [...busquedasDelTurno.values()],
@@ -2292,6 +2305,8 @@ Deno.serve(async (req: Request) => {
                 perfil: profileName || undefined,
                 telefono: phone,
                 reservaPago: reservaPagoTurno,
+                llegada: noche ? { ...noche, horaLlegada: horas.llegada, horaSalida: horas.salida } : undefined,
+                mensajes: noche || motivo.tipo === 'fechas_sin_resolver' ? textos.slice(-8) : undefined,
             })
         } catch (e) {
             console.error(`[whatsapp-bot] resumen_derivacion_fallo: ${errorSeguro(e)} conversation_id=${conversation.id}`)
@@ -2416,6 +2431,9 @@ ${bloqueCont}`
     } catch (e) {
         console.error(`[whatsapp-bot] continuidad_fallo: ${errorSeguro(e)} conversation_id=${conversation.id}`)
     }
+
+    const ventanaPrompt = ventanaNocheAnterior(new Date())
+    if (ventanaPrompt) systemPrompt += `\n\n${notaNocheEnCurso(ventanaPrompt)}`
 
     console.log(`[whatsapp-bot] prompt_stats: prompt_chars=${systemPrompt.length} disponibilidad_chars=${availabilityCtx.length} disponibilidad_lineas=${availabilityCtx.split('\n').length}`)
 
@@ -2908,10 +2926,50 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         }
     }
 
-    function fechasInvalidasTexto(tipo: string, e: ErrorEstadia, checkIn: unknown, checkOut: unknown, i: Idioma): { text: string; usedFallback: boolean } {
+    // AB-COM-009: se pregunta sólo lo que resuelve el motivo; si esa pregunta ya se hizo en el turno anterior, se deriva en vez de repetirla.
+    async function fechasInvalidasTexto(tipo: string, e: ErrorEstadia, checkIn: unknown, checkOut: unknown, i: Idioma): Promise<{ text: string; usedFallback: boolean }> {
         console.error(`[whatsapp-bot] ##${tipo}## fechas inválidas (${e}): check_in=${fechaSegura(checkIn)} check_out=${fechaSegura(checkOut)}`)
         console.log(`[whatsapp-bot] fechas inválidas, se pide confirmación al huésped (tipo=${tipo}, motivo=${e}, check_in=${fechaSegura(checkIn)}, check_out=${fechaSegura(checkOut)})`)
-        return { text: T.pedirFechas(i), usedFallback: true }
+        const ultimoAsistente = String([...sessionMessages].reverse().find(m => m.role === 'assistant')?.content ?? '')
+        if (!yaSePregunto(ultimoAsistente, e)) return { text: preguntaPorMotivo(i, e, checkIn, checkOut), usedFallback: true }
+        const text = T.derivacion(i)
+        if (derivacionTurnoHecha || (await marcarConversacionHumana()) === 'obsoleto') return { text, usedFallback: true }
+        derivacionTurnoHecha = true
+        reservaPagoTurno = 'sin_reserva_en_este_turno'
+        await notificarKarina(`El bot no pudo resolver las fechas (${e}). Último mensaje del huésped: "${body}"`, true, { tipo: 'fechas_sin_resolver', detalle: `Motivo del rechazo: ${e}; fechas consultadas: ${fechaSegura(checkIn)} → ${fechaSegura(checkOut)}` })
+        return { text, usedFallback: true }
+    }
+
+    // ── AB-COM-009: la noche en curso (llegada de madrugada) ────────────────────
+    // No hay política para venderla desde el chat: no se cotiza, propone, reserva ni cobra. Se informa la interpretación y se deriva.
+    const nocheDe = (checkIn: unknown, checkOut: unknown): NocheEnCurso | null =>
+        nocheEnCurso({ checkIn, checkOut, instante: new Date(), textos: textosDeSesion(), fichaCheckIn: fichaTurno?.fechasAmbiguas ? undefined : fichaTurno?.checkIn })
+
+    async function atenderNocheEnCurso(noche: NocheEnCurso, data: { personas?: unknown; adultos?: unknown; ninos?: unknown }, idioma: Idioma): Promise<{ text: string; usedFallback: boolean }> {
+        const textos = textosDeSesion()
+        const guests = totalPersonas(conPersonasDeSesion(data)).total ?? (fichaTurno ? totalDeFicha(fichaTurno) : null)
+        const text = textoNocheEnCurso(idioma, noche, horasDichas(textos), guests, camasPedidas(textos))
+        if (derivacionTurnoHecha) return { text, usedFallback: false }
+
+        // Lectura informativa para Karina (nunca se ofrece al huésped): una lectura fallida no se interpreta como «libre».
+        const rango = `${noche.checkIn} → ${noche.checkOut}`
+        const verificacion: string[] = []
+        const ocupadas = await leerOcupadas(noche.checkIn, noche.checkOut)
+        if (ocupadas.error) verificacion.push(`Disponibilidad ${rango}: NO se pudo verificar (error de lectura)`)
+        else {
+            const libres = activeUnits.filter(u => !ocupadas.occupied.has(u.id) && (guests === null || u.capacity_total >= guests))
+            if (libres.length === 0) verificacion.push(`Disponibilidad ${rango}: sin unidad libre${guests === null ? '' : ' con capacidad suficiente'} (leído ahora)`)
+            const precios = await Promise.all(libres.map(u => leerPrecio(u, noche.checkIn, noche.checkOut, false)))
+            libres.forEach((u, n) => verificacion.push(`Disponibilidad ${rango}: ${u.code} libre (leído ahora, no ofrecida)${precios[n].verificado ? `; tarifa ${formatCLP(precios[n].total)}` : '; tarifa NO verificada'}`))
+        }
+
+        console.log(`[whatsapp-bot] noche_en_curso: derivación urgente conversation_id=${conversation.id}`)
+        if ((await marcarConversacionHumana()) === 'obsoleto') return { text, usedFallback: false }
+        derivacionTurnoHecha = true
+        nocheDelTurno = { ...noche, verificacion }
+        reservaPagoTurno = 'sin_reserva_en_este_turno'
+        await notificarKarina(`URGENTE, llegada de madrugada (noche ${rango}). Último mensaje del huésped: "${body}"`, true, { tipo: 'llegada_madrugada' })
+        return { text, usedFallback: false }
     }
 
     const validarFechasTurno = (checkIn: unknown, checkOut: unknown): ErrorEstadia | null => {
@@ -3081,8 +3139,10 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
             return await derivarAHumanoDeterministico('COTIZAR', 'unit_code_invalido', T.derivacion(idioma))
         }
 
+        const noche = nocheDe(check_in, check_out)
+        if (noche) return await atenderNocheEnCurso(noche, data, idioma)
         const errFechas = validarFechasTurno(check_in, check_out)
-        if (errFechas) return fechasInvalidasTexto('COTIZAR', errFechas, check_in, check_out, idioma)
+        if (errFechas) return await fechasInvalidasTexto('COTIZAR', errFechas, check_in, check_out, idioma)
 
         data = conPersonasDeSesion(data)
         const personas = totalPersonas(data)
@@ -3190,8 +3250,10 @@ ${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
             return await derivarAHumanoDeterministico('LISTAR_PRECIOS', 'unit_code_invalido', T.derivacion(idioma))
         }
 
+        const noche = nocheDe(check_in, check_out)
+        if (noche) return await atenderNocheEnCurso(noche, data, idioma)
         const errFechas = validarFechasTurno(check_in, check_out)
-        if (errFechas) return fechasInvalidasTexto('LISTAR_PRECIOS', errFechas, check_in, check_out, idioma)
+        if (errFechas) return await fechasInvalidasTexto('LISTAR_PRECIOS', errFechas, check_in, check_out, idioma)
 
         data = conPersonasDeSesion(data)
         const personas = totalPersonas(data)
@@ -3474,8 +3536,10 @@ ${preguntaPersonas(idioma)}` : baseNinguna, usedFallback: false }
             return await derivarAHumanoDeterministico('VERIFICAR_DISPONIBILIDAD', 'unit_code_invalido', T.derivacion(idioma))
         }
 
+        const noche = nocheDe(check_in, check_out)
+        if (noche) return await atenderNocheEnCurso(noche, data, idioma)
         const errFechas = validarFechasTurno(check_in, check_out)
-        if (errFechas) return fechasInvalidasTexto('VERIFICAR_DISPONIBILIDAD', errFechas, check_in, check_out, idioma)
+        if (errFechas) return await fechasInvalidasTexto('VERIFICAR_DISPONIBILIDAD', errFechas, check_in, check_out, idioma)
 
         data = conPersonasDeSesion(data)
         const personas = totalPersonas(data)
@@ -3638,12 +3702,15 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
     // Lote 6.4C: sin un total de personas verificable (falta, desglose parcial o contradictorio) no se procesa la reserva: se pide aclarar el total
     // en lugar de completar con ceros; no se crea reserva, ni enlace de pago, ni derivación.
     const grupoReserva = parseResult.success ? totalPersonas(parseResult.data) : null
+    const nocheReserva = parseResult.success ? nocheDe(parseResult.data.check_in, parseResult.data.check_out) : null
     // AB-COM-006: si el huésped confirma lo que ya solicitó, no se intenta crear otra reserva ni se emite un enlace: se reconoce la existente.
     const unidadReserva = parseResult.success ? activeUnits.find(u => u.code === parseResult.data.unidad_codigo) : undefined
-    const propiaReserva: Decision = parseResult.success && unidadReserva && grupoReserva?.estado === 'ok'
+    const propiaReserva: Decision = parseResult.success && !nocheReserva && unidadReserva && grupoReserva?.estado === 'ok'
         ? await buscarSolicitudPropia(unidadReserva.id, parseResult.data.check_in, parseResult.data.check_out)
         : { tipo: 'ninguna' }
-    if (parseResult.success && grupoReserva !== null && grupoReserva.estado !== 'ok') {
+    if (parseResult.success && nocheReserva) {
+        assistantText = (await atenderNocheEnCurso(nocheReserva, parseResult.data, idiomaTurno(undefined))).text
+    } else if (parseResult.success && grupoReserva !== null && grupoReserva.estado !== 'ok') {
         console.warn(`[whatsapp-bot] ##RESERVA_LISTA## sin total de personas verificable (estado=${grupoReserva.estado}): se pide aclarar, no se crea reserva ni enlace de pago conversation_id=${conversation.id}`)
         assistantText = T.aclararPersonas(idiomaTurno(undefined))
     } else if (propiaReserva.tipo !== 'ninguna') {
@@ -3819,7 +3886,8 @@ ${preguntaPersonas(idioma)}` : base, usedFallback: false }
         const todayForValidation = getTodayInChile()
         console.log(`[whatsapp-bot] FECHA_MENCIONADA encontrada: ${fechaMencionada}`)
 
-        if (fechaMencionada < todayForValidation || fechaMencionada > addMonthsToDateString(todayForValidation, 18)) {
+        // AB-COM-009: mientras la noche de ayer sigue en curso, mencionarla no es un error de año.
+        if (fechaMencionada < (ventanaNocheAnterior(new Date())?.ayer ?? todayForValidation) || fechaMencionada > addMonthsToDateString(todayForValidation, 18)) {
             // Reemplazo total de la respuesta (no un parche puntual): perder contexto conversacional
             // es más seguro que dejar pasar una confirmación de disponibilidad con año mal calculado.
             assistantText = 'Creo que puede haber un malentendido con el año de esa fecha — ¿me confirmas el año exacto?'

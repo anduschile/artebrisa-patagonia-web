@@ -97,7 +97,7 @@ test('lista vacía con fechas pasadas: se piden las fechas (validación intacta)
     bot.claude.queue.push(claudeOk(listar({ check_in: ymdFromToday(-10), check_out: ymdFromToday(-7), unit_codes: [] })))
     await bot.send('hola')
     assert.equal(bot.claude.calls.length, 1)
-    assert.match(bot.guestMessages()[0], /¿Me confirmas las fechas exactas/)
+    assert.match(bot.guestMessages()[0], /La fecha de llegada que tengo ya pasó[\s\S]*¿Para qué día es la llegada\?/) // AB-COM-009: pregunta según el motivo
     assert.equal(bot.conv().status, 'bot')
     bot.restore()
 })

@@ -4,6 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { loadBot, claudeOk, claudeErr, ymdFromToday } from './helpers/bot-harness.mjs'
 import { auditarTextoComercial, totalPersonas, validarEstadia, fechasMencionadas, importesEnTexto, T } from '../supabase/functions/whatsapp-bot/verificacion-comercial.ts'
+import { preguntaPorMotivo } from '../supabase/functions/whatsapp-bot/noche-en-curso.ts'
 
 const IN = ymdFromToday(30), OUT = ymdFromToday(32) // 2 noches
 const marker = (name, obj) => `##${name}##${JSON.stringify(obj)}`
@@ -400,7 +401,7 @@ test('12b LISTAR con ninguna unidad libre que quepa (interruptor apagado): mensa
 
 // ── 13. Fechas relativas y ambiguas ──────────────────────────────────────────────────────────────────────────
 
-test('13 fechas inválidas, pasadas, ambiguas o fuera de rango: se piden las fechas, sin consultar ni cotizar', async () => {
+test('13 fechas inválidas, pasadas, ambiguas o fuera de rango: se pregunta según el motivo, sin consultar ni cotizar', async () => {
     const casos = {
         'check_in pasado': { check_in: ymdFromToday(-3), check_out: OUT },
         'salida antes de la llegada': { check_in: OUT, check_out: IN },
@@ -411,6 +412,8 @@ test('13 fechas inválidas, pasadas, ambiguas o fuera de rango: se piden las fec
         'más de 18 meses': { check_in: ymdFromToday(700), check_out: ymdFromToday(702) },
         'campos ausentes': { check_in: undefined, check_out: undefined },
     }
+    // AB-COM-009: se pregunta según el motivo del rechazo
+    const motivos = { 'check_in pasado': 'pasado', 'salida antes de la llegada': 'orden', 'misma fecha': 'orden', 'más de 18 meses': 'lejano' }
     for (const [nombre, f] of Object.entries(casos)) {
         for (const nom of ['COTIZAR', 'VERIFICAR_DISPONIBILIDAD']) {
             if (nom === 'VERIFICAR_DISPONIBILIDAD' && nombre === 'campos ausentes') continue // estructura inválida: lo trata el Guard 12b existente
@@ -418,7 +421,7 @@ test('13 fechas inválidas, pasadas, ambiguas o fuera de rango: se piden las fec
             bot.claude.queue.push(claudeOk(`##${nom}##${JSON.stringify({ unit_code: 'CAB2', ...f })}`))
             await bot.send('quiero reservar')
             assert.equal(bot.claude.calls.length, 1, `${nombre} ${nom}`)
-            assert.equal(bot.guestMessages()[0], T.pedirFechas('es'), `${nombre} ${nom}`)
+            assert.equal(bot.guestMessages()[0], preguntaPorMotivo('es', motivos[nombre] ?? 'formato', f.check_in, f.check_out), `${nombre} ${nom}`)
             assert.equal(bot.conv().status, 'bot')
             bot.restore()
         }

@@ -1,0 +1,177 @@
+// AB-COM-009 — Llegada de madrugada: la llegada física es HOY, pero la estadía es la noche comercial que empezó AYER.
+// Módulo puro (sin Deno, sin red, sin base de datos; se prueba en Node).
+//
+// Regla:
+//  · La noche «ayer → hoy» sigue en curso hasta la hora de check-out publicada (11:00). Desde esa hora, «ayer» es pasado sin excepciones.
+//  · Sólo dentro de esa ventana, y sólo si las palabras del huésped lo respaldan, una estadía que entra ayer se trata como «noche en curso».
+//  · No existe política para venderla desde el chat: se deriva a una persona con urgencia. Aquí nunca se autoriza reserva ni cobro.
+//  · La protección contra fechas pasadas no cambia para ningún otro caso.
+import type { Idioma } from './alternativas.ts'
+import { rangoLoc } from './alternativas.ts'
+
+export const HORA_CHECK_OUT = 11
+const ZONA = 'America/Santiago' // la misma zona con que el bot calcula «hoy»
+
+const norm = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+
+function partesChile(d: Date): { fecha: string; hora: number; reloj: string } {
+    const partes = new Intl.DateTimeFormat('en-CA', { timeZone: ZONA, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(d)
+    const g = (t: string) => partes.find(x => x.type === t)?.value ?? ''
+    return { fecha: `${g('year')}-${g('month')}-${g('day')}`, hora: Number(g('hour')), reloj: `${g('hour')}:${g('minute')}` }
+}
+
+const diaAnterior = (fecha: string) => new Date(Date.parse(`${fecha}T00:00:00Z`) - 86400000).toISOString().slice(0, 10)
+
+export interface Ventana { hoy: string; ayer: string; reloj: string }
+
+/** La noche de ayer sigue en curso en este instante; null desde la hora de check-out (o si el instante no es válido). */
+export function ventanaNocheAnterior(instante: Date | string): Ventana | null {
+    const d = new Date(instante)
+    if (isNaN(d.getTime())) return null
+    const p = partesChile(d)
+    return p.hora < HORA_CHECK_OUT ? { hoy: p.fecha, ayer: diaAnterior(p.fecha), reloj: p.reloj } : null
+}
+
+// ── Evidencia en las palabras del huésped ──
+
+const PALABRAS_MADRUGADA = /\b(?:madrugada|early hours|after midnight|past midnight|nach mitternacht|fruhen morgenstunden|de madrugada|depois da meia[- ]?noite|despues de (?:la )?medianoche|passada a meia[- ]?noite)\b/
+const PALABRAS_INMEDIATAS = /\b(?:esta noche|anoche|ahora mismo|tonight|last night|right now|heute nacht|letzte nacht|sofort|esta noite|ontem a noite|agora mesmo|ayer|yesterday|gestern|ontem)\b/
+const HORA_TEMPRANA = /\b0?[0-5][:h][0-5]\d\b|\b0?[0-5](?:[:.][0-5]\d)?\s*(?:a\.?\s?m\b|de la manana|in the morning|uhr (?:nachts|morgens|fruh)|da manha)|\b(?:a las|a la|as)\s+0?[0-5](?:[:.h][0-5]\d)?(?!\d|\s*(?:p\.?\s?m\b|de la tarde|de la noche|da tarde|da noite))/
+
+/** Señal fuerte de llegada de madrugada (basta para anotarlo en el resumen a una persona). */
+export function mencionaMadrugada(textos: string[]): boolean {
+    const t = norm(textos.join('\n'))
+    return PALABRAS_MADRUGADA.test(t) || HORA_TEMPRANA.test(t)
+}
+
+export interface NocheEnCurso {
+    /** noche comercial de la estadía pedida */
+    checkIn: string
+    checkOut: string
+    /** día en que el huésped llega físicamente (hoy) */
+    llegada: string
+}
+
+/**
+ * ¿La estadía pedida es la noche en curso? `fichaCheckIn` = entrada que dicen las palabras del huésped (no el modelo).
+ *  · entra ayer y sale hoy o después, con madrugada / «ahora» / la fecha de ayer dicha por el huésped;
+ *  · entrada y salida hoy, sólo si el huésped habló de llegar de madrugada;
+ *  · el modelo llevó «ayer» al año siguiente, pero el huésped dijo la fecha de ayer: vale lo dicho, sin desplazar el año.
+ */
+export function nocheEnCurso(e: { checkIn: unknown; checkOut: unknown; instante: Date | string; textos: string[]; fichaCheckIn?: string }): NocheEnCurso | null {
+    const v = ventanaNocheAnterior(e.instante)
+    const { checkIn, checkOut } = e
+    if (!v || typeof checkIn !== 'string' || typeof checkOut !== 'string') return null
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(checkIn) || !/^\d{4}-\d{2}-\d{2}$/.test(checkOut)) return null
+    const dijoAyer = e.fichaCheckIn === v.ayer
+    const respaldo = dijoAyer || mencionaMadrugada(e.textos) || PALABRAS_INMEDIATAS.test(norm(e.textos.join('\n')))
+    if (checkIn === v.ayer && checkOut >= v.hoy) return respaldo ? { checkIn, checkOut, llegada: v.hoy } : null
+    if (checkIn === v.hoy && checkOut === v.hoy && mencionaMadrugada(e.textos)) return { checkIn: v.ayer, checkOut: v.hoy, llegada: v.hoy }
+    const anioSiguiente = `${Number(v.ayer.slice(0, 4)) + 1}${v.ayer.slice(4)}`
+    if (dijoAyer && checkIn === anioSiguiente && !e.textos.join(' ').includes(anioSiguiente.slice(0, 4))) {
+        const salida = `${Number(checkOut.slice(0, 4)) - 1}${checkOut.slice(4)}`
+        return { checkIn: v.ayer, checkOut: salida > v.hoy ? salida : v.hoy, llegada: v.hoy }
+    }
+    return null
+}
+
+// ── Horas físicas dichas por el huésped ──
+
+const VERBO_LLEGADA = /\b(?:lleg\w+|arriv\w+|ankomm\w*|ankunft|komme\w*|cheg\w+|check[- ]?in|entrada|entramos)\b/g
+const VERBO_SALIDA = /\b(?:sal(?:go|imos|ida|dre|dremos|ir)|me voy|nos vamos|leav\w+|depart\w*|abreise\w*|abfahr\w*|saio|saimos|saida|partida|check[- ]?out)\b/g
+const HORA = /(?<![\d/.:-])([01]?\d|2[0-3])(?:\s*[:h]\s*([0-5]\d)|(?=\s*(?:a\.?\s?m\b|p\.?\s?m\b|uhr\b|hrs?\b|horas?\b)))(\s*p\.?\s?m\b)?|\b(?:a las|a la|at|um|as)\s+([01]?\d|2[0-3])(?:[.:h]([0-5]\d))?(?![\d/-]| de [a-z]{4,}(?<!tarde|noche|manana))(\s*p\.?\s?m\b|\s+de la (?:tarde|noche))?/g
+
+export interface Horas { llegada?: string; salida?: string }
+
+/** Hora de llegada y de salida que escribió el huésped; vale la última de cada una. Una hora sin verbo cercano no se atribuye. */
+export function horasDichas(textos: string[]): Horas {
+    const out: Horas = {}
+    for (const texto of textos) {
+        const t = norm(texto)
+        const marcas = [
+            ...[...t.matchAll(VERBO_LLEGADA)].map(x => ({ i: x.index ?? 0, tipo: 'llegada' as const })),
+            ...[...t.matchAll(VERBO_SALIDA)].map(x => ({ i: x.index ?? 0, tipo: 'salida' as const })),
+        ].sort((a, b) => a.i - b.i)
+        for (const x of t.matchAll(HORA)) {
+            const previa = marcas.filter(m => m.i < (x.index ?? 0)).pop()
+            if (!previa) continue
+            let h = Number(x[1] ?? x[4])
+            if ((x[3] ?? x[6]) && h < 12) h += 12
+            out[previa.tipo] = `${String(h).padStart(2, '0')}:${x[2] ?? x[5] ?? '00'}`
+        }
+    }
+    return out
+}
+
+// ── Textos ──
+
+const nombreDia = (f: string, i: Idioma) => new Intl.DateTimeFormat({ es: 'es-CL', en: 'en-GB', de: 'de-DE', pt: 'pt-BR' }[i], { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${f}T00:00:00Z`))
+
+/** Respuesta fija al huésped: interpretación, derivación urgente y nada prometido. */
+export function textoNocheEnCurso(i: Idioma, n: NocheEnCurso, horas: Horas, personas: number | null, camas: number | null): string {
+    const r = rangoLoc(n.checkIn, n.checkOut, i)
+    const dia = nombreDia(n.llegada, i)
+    const hora = horas.llegada ? { es: ` a las ${horas.llegada}`, en: ` at ${horas.llegada}`, de: ` um ${horas.llegada} Uhr`, pt: ` às ${horas.llegada}` }[i] : ''
+    const gente = personas === null ? '' : { es: ` para ${personas} ${personas === 1 ? 'persona' : 'personas'}`, en: ` for ${personas} ${personas === 1 ? 'guest' : 'guests'}`, de: ` für ${personas} ${personas === 1 ? 'Person' : 'Personen'}`, pt: ` para ${personas} ${personas === 1 ? 'pessoa' : 'pessoas'}` }[i]
+    const pedido = camas === null ? '' : { es: ` Anoté que necesitan ${camas} camas; todavía no está comprobado.`, en: ` I noted that you need ${camas} beds; this has not been checked yet.`, de: ` Ich habe notiert, dass Sie ${camas} Betten brauchen; das ist noch nicht geprüft.`, pt: ` Anotei que precisam de ${camas} camas; isso ainda não foi verificado.` }[i]
+    return {
+        es: `Entendido: llegando el ${dia}${hora}, tu estadía es ${r}${gente}. Como esa noche ya empezó, no puedo confirmarla ni reservarla desde el chat, así que la pasé como urgente al equipo de Arte Brisa. Por ahora no hay nada reservado ni garantizado.${pedido}`,
+        en: `Understood: arriving on ${dia}${hora}, your stay is ${r}${gente}. Because that night has already started, I can't confirm or book it from this chat, so I've passed it to the Arte Brisa team as urgent. Nothing is booked or guaranteed yet.${pedido}`,
+        de: `Verstanden: Bei Ankunft am ${dia}${hora} ist Ihr Aufenthalt ${r}${gente}. Da diese Nacht bereits begonnen hat, kann ich sie im Chat weder bestätigen noch buchen und habe sie als dringend an das Arte-Brisa-Team weitergegeben. Noch ist nichts gebucht oder zugesichert.${pedido}`,
+        pt: `Entendido: chegando em ${dia}${hora}, a sua estadia é ${r}${gente}. Como essa noite já começou, não posso confirmá-la nem reservá-la pelo chat, então encaminhei como urgente para a equipe da Arte Brisa. Por enquanto nada está reservado nem garantido.${pedido}`,
+    }[i]
+}
+
+export type MotivoFecha = 'formato' | 'orden' | 'pasado' | 'lejano'
+
+// Cada motivo abre siempre igual: así se reconoce que ya se preguntó y no se repite la misma pregunta.
+const INICIO: Record<MotivoFecha, Record<Idioma, string>> = {
+    formato: { es: 'No logré leer las fechas', en: "I couldn't read the dates", de: 'Ich konnte die Daten nicht lesen', pt: 'Não consegui ler as datas' },
+    orden: { es: 'La salida tiene que ser posterior a la llegada', en: 'The departure has to be after the arrival', de: 'Die Abreise muss nach der Anreise liegen', pt: 'A saída precisa ser depois da chegada' },
+    pasado: { es: 'La fecha de llegada que tengo ya pasó', en: 'The arrival date I have is already in the past', de: 'Das Anreisedatum, das ich habe, liegt in der Vergangenheit', pt: 'A data de chegada que tenho já passou' },
+    lejano: { es: 'Esa llegada está a más de 18 meses', en: 'That arrival is more than 18 months away', de: 'Diese Anreise liegt mehr als 18 Monate in der Zukunft', pt: 'Essa chegada está a mais de 18 meses' },
+}
+
+/** Pregunta sólo el dato que resuelve el motivo del rechazo. Las fechas sólo se citan si son válidas. */
+export function preguntaPorMotivo(i: Idioma, motivo: MotivoFecha, checkIn: unknown, checkOut: unknown): string {
+    const dia = (f: unknown) => typeof f === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(f) && !isNaN(Date.parse(`${f}T00:00:00Z`)) ? nombreDia(f, i) : null
+    const ci = dia(checkIn), co = dia(checkOut), a = INICIO[motivo][i]
+    const par = (f: string | null) => f ? ` (${f})` : ''
+    switch (motivo) {
+        case 'formato': return { es: `${a}. ¿Me escribes la llegada y la salida con día, mes y año?`, en: `${a}. Could you write the arrival and departure with day, month and year?`, de: `${a}. Schreiben Sie mir bitte An- und Abreise mit Tag, Monat und Jahr?`, pt: `${a}. Pode escrever a chegada e a saída com dia, mês e ano?` }[i]
+        case 'orden': return ci && checkIn === checkOut
+            ? { es: `${a}, y tengo ambas el ${ci}. ¿Qué día se van?`, en: `${a}, and I have both on ${ci}. What day are you leaving?`, de: `${a}, und ich habe beide am ${ci}. An welchem Tag reisen Sie ab?`, pt: `${a}, e tenho as duas em ${ci}. Em que dia vão sair?` }[i]
+            : { es: `${a}. Tengo llegada${par(ci)} y salida${par(co)}: ¿me confirmas cuál es cada una?`, en: `${a}. I have arrival${par(ci)} and departure${par(co)}: could you confirm which is which?`, de: `${a}. Ich habe Anreise${par(ci)} und Abreise${par(co)}: Was ist richtig?`, pt: `${a}. Tenho chegada${par(ci)} e saída${par(co)}: pode confirmar qual é qual?` }[i]
+        case 'pasado': return { es: `${a}${par(ci)}. ¿Para qué día es la llegada?`, en: `${a}${par(ci)}. What day are you arriving?`, de: `${a}${par(ci)}. An welchem Tag reisen Sie an?`, pt: `${a}${par(ci)}. Em que dia vão chegar?` }[i]
+        case 'lejano': return { es: `${a}${par(ci)}. ¿Me confirmas el año?`, en: `${a}${par(ci)}. Could you confirm the year?`, de: `${a}${par(ci)}. Können Sie das Jahr bestätigen?`, pt: `${a}${par(ci)}. Pode confirmar o ano?` }[i]
+    }
+}
+
+export function yaSePregunto(ultimoAsistente: string, motivo: MotivoFecha): boolean {
+    return Object.values(INICIO[motivo]).some(inicio => ultimoAsistente.includes(inicio))
+}
+
+/** Instrucción que se agrega al prompt sólo mientras la noche anterior sigue en curso. */
+export function notaNocheEnCurso(v: Ventana): string {
+    return [
+        '=== HORA ACTUAL: ANTES DEL CHECK-OUT ===',
+        `En Chile son las ${v.reloj} del ${v.hoy}. La noche del ${v.ayer} al ${v.hoy} sigue en curso hasta las ${HORA_CHECK_OUT}:00.`,
+        `- Si el huésped llega de madrugada o necesita alojarse ahora mismo, su estadía es check_in=${v.ayer} y check_out=${v.hoy} (o posterior). No la muevas a otra fecha ni a otro año. Emite el marcador con esas fechas: el sistema la deriva con urgencia; tú no la cotices ni afirmes disponibilidad.`,
+        `- Si no está claro si es para ahora o para la noche del ${v.hoy} en adelante, pregúntalo una sola vez antes de consultar fechas.`,
+        `- Si la memoria de la conversación dice «entrada ${v.hoy}» pero el huésped habló de llegar de madrugada, vale la noche del ${v.ayer}.`,
+        '- No vuelvas a pedir datos que el huésped ya dio.',
+    ].join('\n')
+}
+
+/** Camas que pidió el huésped (la última cantidad dicha). Es un requisito solicitado, no comprobado. */
+export function camasPedidas(textos: string[]): number | null {
+    const palabras: Record<string, number> = { una: 1, un: 1, one: 1, dos: 2, two: 2, zwei: 2, duas: 2, tres: 3, three: 3, drei: 3, cuatro: 4, four: 4, vier: 4, quatro: 4 }
+    let out: number | null = null
+    for (const texto of textos) {
+        for (const x of norm(texto).matchAll(new RegExp(`\\b(\\d{1,2}|${Object.keys(palabras).join('|')})\\s+(?:(?:separate|single|getrennte)\\s+)?(?:camas?|beds?|betten|einzelbetten)\\b`, 'g'))) {
+            const n = /^\d+$/.test(x[1]) ? Number(x[1]) : palabras[x[1]]
+            if (n >= 1 && n <= 20) out = n
+        }
+    }
+    return out
+}
