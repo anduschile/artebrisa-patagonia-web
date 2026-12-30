@@ -16,7 +16,7 @@ test('lista vacía y TODAS las unidades ocupadas: texto fijo, sin segunda llamad
     const bot = await loadBot()
     ;['u1', 'u2', 'u3'].forEach(u => occupy(bot, u))
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })))
-    await bot.send('Somos 8 personas')
+    await bot.send('¿Qué tienen libre?')
     assert.equal(bot.claude.calls.length, 1)
     assert.deepEqual(bot.guestMessages(), [SIN_DISPO_PREGUNTA]) // Lote 5: sin "personas" se pide el dato con naturalidad
     assert.equal(bot.conv().status, 'bot')
@@ -29,7 +29,7 @@ test('lista vacía con unidades libres: ignora al modelo, cotiza las libres; sin
     const bot = await loadBot()
     occupy(bot, 'u1') // CAB1 ocupada; CAB2 y TINY1 libres
     bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })), claudeOk('Tenemos la Cabaña 2 libre.'))
-    await bot.send('Somos 4 personas')
+    await bot.send('¿Qué tienen libre?')
     // Lote 6.4B: el marcador no trae el total confiable → no se afirma que alguna unidad sirva: lista determinística (libres + capacidad + valor) y pregunta.
     assert.equal(bot.claude.calls.length, 1)
     const msg = bot.guestMessages()[0]
@@ -39,6 +39,29 @@ test('lista vacía con unidades libres: ignora al modelo, cotiza las libres; sin
     assert.match(msg, /cuántas personas son en total/)
     assert.equal(bot.conv().status, 'bot')
     assert.equal(bot.joseAlerts().length, 0)
+    bot.restore()
+})
+
+// AB-COM-007 R6: la cantidad que el huésped ya dijo vale aunque el marcador no la traiga (no se vuelve a preguntar).
+test('lista vacía sin «personas» en el marcador: usa la cantidad dicha y filtra por capacidad', async () => {
+    const bot = await loadBot()
+    occupy(bot, 'u1')
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })))
+    await bot.send('Somos 4 personas')
+    const msg = bot.guestMessages()[0]
+    assert.match(msg, /Cabaña 2/)
+    assert.doesNotMatch(msg, /Tiny House 1 \(hasta|cuántas personas/)
+    bot.restore()
+})
+
+test('sin «personas» en el marcador, un grupo mayor que toda unidad ya informado sigue la derivación de grupo grande', async () => {
+    const bot = await loadBot()
+    ;['u1', 'u2', 'u3'].forEach(u => occupy(bot, u))
+    bot.claude.queue.push(claudeOk(listar({ check_in: IN, check_out: OUT, unit_codes: [] })))
+    await bot.send('Somos 8 personas')
+    assert.match(bot.guestMessages()[0], /grupo de 8 personas/)
+    assert.equal(bot.conv().status, 'human')
+    assert.equal(bot.db.reservations.length, 3)
     bot.restore()
 })
 
