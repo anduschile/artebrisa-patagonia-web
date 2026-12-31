@@ -152,9 +152,31 @@ export function precisionFisica(mensajes: Array<{ role: string; content: unknown
     return previo
 }
 
+/** ¿Algún mensaje del huésped dice que se va ESE día (B009-04)? Una hora de salida sin día no basta. */
+export function salidaDicha(textos: string[], checkOut: string, hoy: string): boolean {
+    return textos.some(t => afirmadas(t).some(c => (c.match(VERBO_SALIDA) !== null || SALIDA_PARTIDA.test(c))
+        && (fechasMencionadas(c).has(checkOut.slice(5)) || (checkOut === hoy && PALABRAS_HOY.test(c) && !OTRO_DIA.test(c)))))
+}
+
 // ── Llegada inminente sin noche acreditada (B009-03) ──
 
 const INMINENTE = /\b(?:al tiro|por llegar|ahora|en un rato|en un momento|en (?:unos )?(?:\d+ )?minutos|en una hora|enseguida|en seguida|pronto|recien|acabamos de|acabo de|vamos llegando|estamos llegando|estoy llegando|now|soon|shortly|in a (?:bit|while)|just arrived|arriving|gleich|jetzt|bald|soeben|agora|daqui a pouco|em breve|acabamos de)\b/
+
+// B009-05: la necesidad de alojarse ya también se dice sin verbo de llegada («necesitamos alojamiento para dormir ahora»).
+const NECESIDAD = /\b(?:alojamiento|alojar\w*|hospeda\w*|dormir|pieza|habitacion\w*|cama\w*|cabana\w*|donde quedarnos|sleep\w*|accommodation|place to stay|room|beds?|schlaf\w*|unterkunft|zimmer|bett\w*|quarto\w*)\b/
+const PARA_YA = /\b(?:ahora|ya mismo|al tiro|de inmediato|inmediatamente|right now|now|immediately|jetzt|sofort|agora)\b/
+const AHORA_DE_DISCURSO = /^\s*(?:(?:y|and|und|e)\s+)?(?:ahora(?!\s+mismo)|now|agora(?!\s+mesmo))\s+/ // «ahora quiero…» no es «para ahora»
+const YA_ESTAN = /\b(?:estamos (?:en|em|afuera|fuera|aqui|aca)|estoy (?:en|afuera|aqui|aca)|we(?: are|'re) (?:in|at|outside|here)|wir sind (?:in|am|vor|hier))\b/
+const PASAR_LA_NOCHE = /\b(?:dormir|sleep|schlafen|pasar la noche|pernoitar)\b/
+const OTRO_PLAZO = /\b(?:semana|finde|mes|week\w*|month|woche\w*|monat|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|january|february|march|april|june|july|august|september|october|november|december|januar|februar|marz|mai|juni|juli|oktober|dezember|janeiro|fevereiro|marco|maio|junho|julho|setembro|outubro|novembro|dezembro)\b/
+const PLAZO_DEBIL = /\b(?:pronto|soon|shortly|bald|em breve)\b/g
+
+function necesitaAlojarseYa(texto: string): boolean {
+    const t = norm(texto)
+    if (!NECESIDAD.test(t) || OTRO_PLAZO.test(t)) return false
+    const clausulas = norm(sinClausulasNegadas(texto)).split(/[.;,!?¿¡\n]+/)
+    return clausulas.some(c => PARA_YA.test(c.replace(AHORA_DE_DISCURSO, ''))) || (YA_ESTAN.test(t) && PASAR_LA_NOCHE.test(t))
+}
 
 export interface LlegadaSinAcreditar {
     /** primer mensaje que la plantea */
@@ -163,14 +185,16 @@ export interface LlegadaSinAcreditar {
     ventana: Ventana
     /** dice «ahora / en un rato» o menciona una salida que no fija el día: ni siquiera la noche en curso se puede dar por cierta */
     incierta: boolean
+    /** false si sólo dijo «pronto»: eso no contradice fechas futuras que el huésped ya haya escrito */
+    fuerte: boolean
 }
 
 /**
- * El huésped avisa que llega ya, en un rato o de madrugada, pero no queda dicho de qué noche habla ni cuándo sale. Se lee de sus propios
+ * El huésped avisa que llega o necesita alojarse ya, en un rato o de madrugada, pero no queda dicho de qué noche habla. Se lee de sus propios
  * mensajes; no depende del modelo. Quien llama decide si algo posterior lo aclaró (precisión física o fechas escritas).
  */
-export function llegadaSinAcreditar(mensajes: Array<{ role: string; content: unknown; created_at?: unknown }>): LlegadaSinAcreditar | null {
-    for (let i = 0; i < mensajes.length; i++) {
+export function llegadaSinAcreditar(mensajes: Array<{ role: string; content: unknown; created_at?: unknown }>, desde = 0): LlegadaSinAcreditar | null {
+    for (let i = desde; i < mensajes.length; i++) {
         const m = mensajes[i]
         const v = m.role === 'user' ? ventanaNocheAnterior(String(m.created_at ?? '')) : null
         if (!v) continue
@@ -180,9 +204,12 @@ export function llegadaSinAcreditar(mensajes: Array<{ role: string; content: unk
         const clausulas = afirmadas(texto)
         const conLlegada = clausulas.filter(c => c.match(VERBO_LLEGADA) !== null)
         const hora = horasDichas(clausulas).llegada
-        if (conLlegada.some(c => INMINENTE.test(c) || mencionaMadrugada([c])) || (hora !== undefined && hora < '06:00')) {
-            const incierta = conLlegada.some(c => INMINENTE.test(c)) || clausulas.some(c => c.match(VERBO_SALIDA) !== null)
-            return { indice: i, dicho: texto.slice(0, 200), ventana: v, incierta }
+        const deHora = hora !== undefined && hora < '06:00'
+        const porContexto = necesitaAlojarseYa(texto)
+        if (porContexto || deHora || conLlegada.some(c => INMINENTE.test(c) || mencionaMadrugada([c]))) {
+            const incierta = porContexto || conLlegada.some(c => INMINENTE.test(c)) || clausulas.some(c => c.match(VERBO_SALIDA) !== null)
+            const fuerte = porContexto || deHora || conLlegada.some(c => mencionaMadrugada([c]) || INMINENTE.test(c.replace(PLAZO_DEBIL, ' ')))
+            return { indice: i, dicho: texto.slice(0, 200), ventana: v, incierta, fuerte }
         }
     }
     return null
@@ -196,13 +223,15 @@ const INICIO_ACLARAR: Record<Idioma, string> = {
 }
 
 /** Pregunta única. No propone nada: un «sí» a este mensaje no autoriza ninguna reserva. */
-export function textoAclararNoche(i: Idioma, v: Ventana): string {
+export function textoAclararNoche(i: Idioma, v: Ventana, previas?: { checkIn: string; checkOut: string }): string {
     const [a, h] = [nombreDia(v.ayer, i), nombreDia(v.hoy, i)]
+    const r = previas ? rangoLoc(previas.checkIn, previas.checkOut, i) : ''
+    const antes = !previas ? '' : { es: ` Antes me indicaron una estadía ${r}; si se mantiene, escríbanme esas fechas.`, en: ` Earlier you gave me a stay ${r}; if it still applies, please write those dates.`, de: ` Zuvor haben Sie einen Aufenthalt ${r} genannt; falls er gilt, schreiben Sie mir bitte diese Daten.`, pt: ` Antes vocês indicaram uma estadia ${r}; se continua valendo, escrevam essas datas.` }[i]
     return {
-        es: `${INICIO_ACLARAR.es}: ¿necesitan dormir lo que queda de esta noche (la que empezó el ${a}) o alojar desde la noche del ${h}? Escríbanme la fecha de entrada y la de salida.`,
-        en: `${INICIO_ACLARAR.en}: do you need to sleep for the rest of tonight (the night that started on ${a}) or to stay from the night of ${h}? Please write the arrival and departure dates.`,
-        de: `${INICIO_ACLARAR.de}: Brauchen Sie ein Bett für den Rest dieser Nacht (sie begann am ${a}) oder ab der Nacht vom ${h}? Schreiben Sie mir bitte An- und Abreisedatum.`,
-        pt: `${INICIO_ACLARAR.pt}: precisam dormir o que resta desta noite (a que começou em ${a}) ou se hospedar a partir da noite de ${h}? Escrevam a data de entrada e a de saída.`,
+        es: `${INICIO_ACLARAR.es}: ¿necesitan dormir lo que queda de esta noche (la que empezó el ${a}) o alojar desde la noche del ${h}? Escríbanme la fecha de entrada y la de salida.${antes}`,
+        en: `${INICIO_ACLARAR.en}: do you need to sleep for the rest of tonight (the night that started on ${a}) or to stay from the night of ${h}? Please write the arrival and departure dates.${antes}`,
+        de: `${INICIO_ACLARAR.de}: Brauchen Sie ein Bett für den Rest dieser Nacht (sie begann am ${a}) oder ab der Nacht vom ${h}? Schreiben Sie mir bitte An- und Abreisedatum.${antes}`,
+        pt: `${INICIO_ACLARAR.pt}: precisam dormir o que resta desta noite (a que começou em ${a}) ou se hospedar a partir da noite de ${h}? Escrevam a data de entrada e a de saída.${antes}`,
     }[i]
 }
 
@@ -255,13 +284,23 @@ const AVISO_PROPIA: Record<Exclude<SolicitudPropiaNoche, 'sin_hallazgo'>, Record
 }
 
 /** Respuesta fija al huésped: interpretación, derivación urgente y nada prometido. */
-export function textoNocheEnCurso(i: Idioma, n: NocheEnCurso, horas: Horas, personas: number | null, camas: number | null, propia: SolicitudPropiaNoche = 'sin_hallazgo'): string {
+export function textoNocheEnCurso(i: Idioma, n: NocheEnCurso, horas: Horas, personas: number | null, camas: number | null, propia: SolicitudPropiaNoche = 'sin_hallazgo', salidaPendiente = false): string {
     const r = rangoLoc(n.checkIn, n.checkOut, i)
     const dia = nombreDia(n.llegada, i)
     const hora = horas.llegada ? { es: ` a las ${horas.llegada}`, en: ` at ${horas.llegada}`, de: ` um ${horas.llegada} Uhr`, pt: ` às ${horas.llegada}` }[i] : ''
     const gente = personas === null ? '' : { es: ` para ${personas} ${personas === 1 ? 'persona' : 'personas'}`, en: ` for ${personas} ${personas === 1 ? 'guest' : 'guests'}`, de: ` für ${personas} ${personas === 1 ? 'Person' : 'Personen'}`, pt: ` para ${personas} ${personas === 1 ? 'pessoa' : 'pessoas'}` }[i]
     const pedido = camas === null ? '' : { es: ` Anoté que necesitan ${camas} camas; todavía no está comprobado.`, en: ` I noted that you need ${camas} beds; this has not been checked yet.`, de: ` Ich habe notiert, dass Sie ${camas} Betten brauchen; das ist noch nicht geprüft.`, pt: ` Anotei que precisam de ${camas} camas; isso ainda não foi verificado.` }[i]
     const aviso = propia === 'sin_hallazgo' ? '' : ` ${AVISO_PROPIA[propia][i]}`
+    // B009-04: sin día de salida, la noche anterior es sólo una posibilidad y no se enuncia una estadía completa.
+    if (salidaPendiente) {
+        const a = nombreDia(n.checkIn, i)
+        return {
+            es: `Entendido: llegando el ${dia}${hora}${gente}. Puede que necesiten la noche que empezó el ${a}, pero es sólo una posibilidad: todavía falta confirmarlo y saber qué día salen. No puedo confirmar ni reservar desde el chat, así que lo pasé como urgente al equipo de Arte Brisa. Desde este chat no creé ninguna solicitud ni enlace de pago nuevo.${aviso}${pedido}`,
+            en: `Understood: arriving on ${dia}${hora}${gente}. You may need the night that started on ${a}, but that is only a possibility: it still has to be confirmed, and I don't know which day you leave. I can't confirm or book it from this chat, so I've passed it to the Arte Brisa team as urgent. I have not created any new request or payment link.${aviso}${pedido}`,
+            de: `Verstanden: Ankunft am ${dia}${hora}${gente}. Vielleicht brauchen Sie die Nacht, die am ${a} begonnen hat, aber das ist nur eine Möglichkeit: Es muss noch bestätigt werden, und der Abreisetag fehlt. Ich kann im Chat weder bestätigen noch buchen und habe es als dringend an das Arte-Brisa-Team weitergegeben. Ich habe keine neue Anfrage und keinen Zahlungslink erstellt.${aviso}${pedido}`,
+            pt: `Entendido: chegando em ${dia}${hora}${gente}. Talvez precisem da noite que começou em ${a}, mas é só uma possibilidade: ainda falta confirmar e saber em que dia saem. Não posso confirmar nem reservar pelo chat, então encaminhei como urgente para a equipe da Arte Brisa. Não criei nenhuma solicitação nem link de pagamento novo.${aviso}${pedido}`,
+        }[i]
+    }
     return {
         es: `Entendido: llegando el ${dia}${hora}, tu estadía es ${r}${gente}. Como esa noche ya empezó, no puedo confirmarla ni reservarla desde el chat, así que la pasé como urgente al equipo de Arte Brisa. Desde este chat no creé ninguna solicitud ni enlace de pago nuevo.${aviso}${pedido}`,
         en: `Understood: arriving on ${dia}${hora}, your stay is ${r}${gente}. Because that night has already started, I can't confirm or book it from this chat, so I've passed it to the Arte Brisa team as urgent. I have not created any new request or payment link.${aviso}${pedido}`,

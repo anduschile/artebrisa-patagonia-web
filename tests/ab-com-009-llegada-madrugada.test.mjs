@@ -184,11 +184,14 @@ for (const [idioma, [dice, esperado]] of Object.entries(IDIOMAS)) {
     })
 }
 
-test('salida el mismo día con contexto de madrugada se entiende como la noche anterior', async () => {
+// B009-04 (R4): sin día de salida la noche anterior es sólo una posibilidad; ya no se enuncia como estadía 29→30.
+test('madrugada sin día de salida: la noche anterior se plantea como posibilidad, no como estadía', async () => {
     const b = await bot()
     reloj('2026-12-30T00:40:00')
     const r = await b.turno('Llegamos de madrugada, somos 2', verificar('2026-12-30', '2026-12-30'))
-    assert.match(r, /del 29 de diciembre de 2026 al 30 de diciembre de 2026/)
+    assert.match(r, /noche que empezó el 29 de diciembre de 2026, pero es sólo una posibilidad/)
+    assert.match(r, /saber qué día salen/)
+    assert.doesNotMatch(r, /tu estadía es|al 30 de diciembre/)
     b.sinEfectos()
     b.restore()
 })
@@ -198,7 +201,9 @@ test('cambio de año: 1 de enero 00:30, noche 31-dic → 1-ene', async () => {
     reloj('2027-01-01T00:30:00')
     const r = await b.turno('Llegamos hoy a las 1:00, 2 personas', listar('2026-12-31', '2027-01-01'))
     assert.match(r, /31/)
-    assert.match(b.resumen(), /Noche comercial: 31 dic 2026 → 1 ene 2027/)
+    assert.match(b.resumen(), /Noche posible, NO acreditada: la que empezó el 31 dic 2026/)
+    assert.match(b.resumen(), /- día de salida/)
+    assert.doesNotMatch(b.resumen(), /Noche comercial:/)
     b.sinEfectos()
     b.restore()
 })

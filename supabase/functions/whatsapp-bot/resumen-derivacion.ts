@@ -48,7 +48,7 @@ export interface EntradaResumen {
     /** hoy (AAAA-MM-DD), para texto de vigencia; opcional */
     hoy?: string
     /** AB-COM-009: llegada de madrugada. Reemplaza las fechas de la ficha, que no distinguen llegada física de noche comercial */
-    llegada?: { checkIn: string; checkOut: string; llegada: string; horaLlegada?: string; horaSalida?: string; verificacion?: string[] }
+    llegada?: { checkIn: string; checkOut: string; llegada: string; horaLlegada?: string; horaSalida?: string; verificacion?: string[]; salidaPendiente?: boolean }
     /** mensajes del huésped tal como los escribió (correo y panel), para no perder datos que la ficha no interpreta */
     mensajes?: string[]
 }
@@ -114,8 +114,9 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     if (f.nombre) dado.push(`Nombre: ${f.nombre}`)
     if (ll) {
         dado.push(`Llegada física: ${fecha(ll.llegada)}${ll.horaLlegada ? ` a las ${ll.horaLlegada}` : ' (hora no informada)'}`)
-        if (ll.horaSalida) dado.push(`Salida: ${fecha(ll.checkOut)} a las ${ll.horaSalida}`)
-        interpretado.push(`Noche comercial: ${fecha(ll.checkIn)} → ${fecha(ll.checkOut)}`)
+        if (ll.horaSalida) dado.push(ll.salidaPendiente ? `Hora de salida: ${ll.horaSalida} (día no informado)` : `Salida: ${fecha(ll.checkOut)} a las ${ll.horaSalida}`)
+        // B009-04: sin día de salida no hay estadía que anotar, sólo una noche posible.
+        interpretado.push(ll.salidaPendiente ? `Noche posible, NO acreditada: la que empezó el ${fecha(ll.checkIn)}` : `Noche comercial: ${fecha(ll.checkIn)} → ${fecha(ll.checkOut)}`)
     } else if (f.checkIn && !f.fechasAmbiguas) {
         const t = `Fechas: ${fecha(f.checkIn)}${f.checkOut ? ` → ${fecha(f.checkOut)}${noches ? ` (${noches} noche${noches === 1 ? '' : 's'})` : ''}` : ' (salida pendiente)'}`
         ;(f.fechasOrigen === 'interpretado' ? interpretado : dado).push(t)
@@ -138,7 +139,10 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
             : 'No verificado por el sistema (no afirmar que hay reserva ni pago confirmados)'
 
     // ── Motivo ──
-    let motivo = MOTIVO[e.motivo.tipo]
+    const etiqueta = ll?.salidaPendiente && e.motivo.tipo === 'llegada_madrugada'
+        ? 'URGENTE: llegada de madrugada; falta confirmar qué noche necesita y qué día sale. El bot no puede venderla'
+        : MOTIVO[e.motivo.tipo]
+    let motivo = etiqueta
     // El detalle (nota del asistente o motivo que fijó el servidor) se conserva siempre: es el contrato previo del aviso a Karina.
     const detalle = e.motivo.detalle ? limpiar(e.motivo.detalle, 400) : ''
     if (detalle) motivo += e.motivo.tipo === 'solicitud_modelo' ? `. Nota del asistente (no verificada): ${detalle}` : `. ${detalle}`
@@ -147,11 +151,13 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     // ── Pendiente y próxima acción ──
     // con la llegada de madrugada resuelta, las fechas no están pendientes
     const pendientes = ll ? pend.filter(p => !p.startsWith('fecha')) : [...pend]
+    if (ll?.salidaPendiente) pendientes.unshift('día de salida', 'confirmar qué noche necesita')
     if (!f.nombre) pendientes.push('nombre del cliente (sólo necesario para reservar)')
     if (ver.length === 0 || ver.some(l => /NO se pudo verificar/.test(l))) pendientes.push('verificar disponibilidad y tarifas actuales en el sistema')
     const cambio = f.cambios.fechas || f.cambios.personas || f.cambios.unidad
     let accion: string
-    if (ll) accion = 'URGENTE: contactar ahora al cliente y decidir si se le puede alojar en la noche en curso (el bot no creó solicitud ni pago; antes de crear nada, revisar si ya existe una solicitud o reserva)'
+    if (ll?.salidaPendiente) accion = 'URGENTE: contactar ahora al cliente, confirmar qué noche necesita y qué día sale (el bot no creó solicitud ni pago; antes de crear nada, revisar si ya existe una solicitud o reserva)'
+    else if (ll) accion = 'URGENTE: contactar ahora al cliente y decidir si se le puede alojar en la noche en curso (el bot no creó solicitud ni pago; antes de crear nada, revisar si ya existe una solicitud o reserva)'
     else if (e.motivo.tipo === 'grupo_grande') accion = 'Contactar al cliente y armar una combinación de unidades (el bot no verificó ni cotizó nada para este grupo)'
     else if (e.motivo.tipo === 'solicitud_vigente') accion = 'Escribir al cliente antes de que venza la retención y completar la solicitud existente (no crear otra)'
     else if (e.motivo.tipo === 'falla_servicio') accion = 'Responder cuanto antes al cliente: no recibió respuesta automática'
@@ -188,7 +194,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
 
     // ── Versión corta: una variable de la plantilla de WhatsApp (sin saltos de línea ni tabuladores) ──
     const partes = [
-        ll ? `URGENTE madrugada: llega ${fecha(ll.llegada)}${ll.horaLlegada ? ` ${ll.horaLlegada}` : ''}, noche ${fecha(ll.checkIn)}→${fecha(ll.checkOut)}${ll.horaSalida ? `, sale ${ll.horaSalida}` : ''}` : null,
+        ll ? `URGENTE madrugada: llega ${fecha(ll.llegada)}${ll.horaLlegada ? ` ${ll.horaLlegada}` : ''}, ${ll.salidaPendiente ? `noche posible del ${fecha(ll.checkIn)} (salida sin confirmar)` : `noche ${fecha(ll.checkIn)}→${fecha(ll.checkOut)}`}${ll.horaSalida ? `, sale ${ll.horaSalida}` : ''}` : null,
         `Cliente: ${f.nombre ?? 'sin nombre'}`,
         IDIOMA[f.idioma] ?? 'español',
         ll ? null : f.checkIn && !f.fechasAmbiguas ? `${fecha(f.checkIn)}${f.checkOut ? `→${fecha(f.checkOut)}` : ' (salida pendiente)'}${noches ? ` ${noches}n` : ''}${f.fechasOrigen === 'interpretado' ? ' (interpretado)' : ''}` : 'fechas pendientes',
@@ -197,7 +203,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
         ll ? f.preferencias.find(p => / camas? \(/.test(` ${p}`)) ?? null : null,
         ver.length ? ver.slice(0, 2).map(l => l.replace(/^Disponibilidad /, 'Disp ').replace(' (verificado ahora)', '')).join(' / ') : 'Disp./precio NO verificados ahora',
         `Reserva/pago: ${e.reservaPago === 'solicitud_creada_pago_pendiente' ? 'pago pendiente' : e.reservaPago === 'solicitud_vigente_verificada' ? 'solicitud vigente' : e.reservaPago === 'sin_reserva_en_este_turno' ? 'sin reserva' : 'no verificado'}`,
-        `Motivo: ${limpiar(MOTIVO[e.motivo.tipo], 90)}${detalle ? ` — ${limpiar(detalle, 260)}` : ''}`,
+        `Motivo: ${limpiar(etiqueta, 90)}${detalle ? ` — ${limpiar(detalle, 260)}` : ''}`,
         pendientes.length ? `Falta: ${limpiar(pendientes.slice(0, 3).join('; '), 140)}` : null,
         `Acción: ${limpiar(accion, 110)}`,
     ].filter(Boolean) as string[]

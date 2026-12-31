@@ -76,7 +76,7 @@ for (const frase of FRASES) {
 
     escenario(`la duda sigue pasado el check-out: ${frase}`, async b => {
         await turno(b, frase, 'Cuéntame más.')
-        reloj('2026-12-30T01:30:00')
+        reloj('2026-12-30T11:05:00')
         const r = await turno(b, 'Quiero reservar, dos personas, Prueba Interna', marca('RESERVA_LISTA'))
         assert.match(r, PREGUNTA)
         sinEfectos(b)

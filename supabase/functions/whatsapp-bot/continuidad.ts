@@ -261,6 +261,8 @@ export function personasDelMensaje(texto: string): PersonasMensaje | null {
 
 const PREFIJO_NOMBRE = /(?:me llamo|mi nombre es|mi nombre completo es|mi nombre:|nombre completo:|nombre:|a nombre de|soy|my name is|my name's|name:|i am|i'm|ich heisse|ich heiße|ich bin|mein name ist|name ist|meu nome e|meu nome é|me chamo|eu sou|sou)\s+/giu
 const NO_NOMBRE = new Set(['hola', 'hello', 'hi', 'hallo', 'ola', 'olá', 'buenas', 'buenos', 'gracias', 'thanks', 'danke', 'obrigado', 'si', 'sí', 'no', 'ok', 'yes', 'ja', 'nein', 'sim', 'nao', 'não', 'un', 'una', 'the', 'here', 'from', 'de', 'el', 'la', 'looking', 'interested', 'travelling', 'traveling', 'chile', 'argentina', 'brasil', 'brazil', 'germany', 'alemania', 'alemanha', 'usa', 'espana', 'españa', 'por', 'para', 'turista', 'tourist', 'cliente', 'guest'])
+// AB-COM-009: un aviso de llegada («Llegamos pronto») contestado tras pedir el nombre no es un nombre.
+const AVISO_NO_NOMBRE = new Set(['llego', 'llegamos', 'llegando', 'estoy', 'estamos', 'salgo', 'salimos', 'necesito', 'necesitamos', 'quiero', 'queremos', 'vamos', 'desde', 'en', 'arriving', 'we', 'wir', 'chegamos', 'chego', 'precisamos'])
 const PALABRA_NOMBRE = /^\p{Lu}[\p{L}'’-]*$/u
 
 function limpiarNombre(s: string): string | null {
@@ -284,7 +286,7 @@ export function nombreDelMensaje(texto: string, asistantePreguntoNombre: boolean
         if (primero && !/\d/.test(primero) && !/[?!¿¡]/.test(primero)) {
             // acepta nombres en minúsculas sólo como respuesta directa de 1–4 palabras
             const palabras = primero.split(/\s+/)
-            if (palabras.length >= 1 && palabras.length <= 4 && palabras.every(p => /^[\p{L}'’.-]+$/u.test(p)) && !NO_NOMBRE.has(norm(palabras[0]))) {
+            if (palabras.length >= 1 && palabras.length <= 4 && palabras.every(p => /^[\p{L}'’.-]+$/u.test(p)) && !NO_NOMBRE.has(norm(palabras[0])) && !AVISO_NO_NOMBRE.has(norm(palabras[0]))) {
                 return palabras.map(p => p.charAt(0).toLocaleUpperCase() + p.slice(1)).join(' ')
             }
         }

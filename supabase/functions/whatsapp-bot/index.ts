@@ -23,7 +23,7 @@ import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
-import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, precisionFisica, sinClausulasNegadas, llegadaSinAcreditar, textoAclararNoche, textoSinAcreditar, yaSePidioAclarar, type LlegadaSinAcreditar, type NocheEnCurso, type PrecisionFisica, type SolicitudPropiaNoche } from './noche-en-curso.ts'
+import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, precisionFisica, sinClausulasNegadas, llegadaSinAcreditar, salidaDicha, textoAclararNoche, textoSinAcreditar, yaSePidioAclarar, type LlegadaSinAcreditar, type NocheEnCurso, type PrecisionFisica, type SolicitudPropiaNoche } from './noche-en-curso.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { intencionDeReserva, datosDePropuesta, plazasDeFicha, type DatosMarcador } from './intencion-reserva.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
@@ -2273,7 +2273,7 @@ Deno.serve(async (req: Request) => {
     // de la plantilla aprobada. UNA sola notificación por turno: las llamadas siguientes se omiten. Los logs no llevan datos personales.
     let fichaTurno: Ficha | null = null
     // AB-COM-009: noche en curso pedida en este turno (con lo comprobado por el servidor, sólo para el resumen a Karina)
-    let nocheDelTurno: (NocheEnCurso & { verificacion: string[] }) | null = null
+    let nocheDelTurno: (NocheEnCurso & { verificacion: string[]; salidaPendiente: boolean }) | null = null
     const textosDeSesion = () => sessionMessages.filter(m => m.role === 'user').map(m => String(m.content ?? ''))
     // B009-01: llegada de madrugada y salida ese mismo día, dicho por el huésped. Invalida cualquier otra operación de la sesión, salvo una
     // estadía que el huésped pida DESPUÉS, con sus fechas (si empieza el mismo día de la llegada, escritas como fechas).
@@ -2290,16 +2290,30 @@ Deno.serve(async (req: Request) => {
             ? f.checkOut === checkOut && (f.fechasOrigen !== 'interpretado' || !ventanaNocheAnterior(new Date()))
             : !f.checkOut || f.checkOut === checkOut
     }
-    // B009-03: llegada inminente sin noche acreditada. Mientras siga pendiente no se consulta, cotiza, propone ni reserva ninguna fecha.
+    // B009-03/05: llegada o necesidad inmediata sin noche acreditada. Mientras siga pendiente no se consulta, cotiza, propone ni reserva.
     let pendienteTurno: LlegadaSinAcreditar | null = null
+    // C009-01: fechas futuras que el huésped escribió (nunca las del modelo). «Pronto» no las borra; una señal inmediata pide resolverlas.
+    let previasTurno = null as { llegada: LlegadaSinAcreditar; checkIn: string; checkOut: string } | null // se asigna dentro de llegadaPendiente()
+    const fechasEscritas = (ms: typeof sessionMessages) => {
+        const f = extraerFicha(ms.filter(m => m.role === 'user')
+            .map(m => ({ role: 'user', content: sinClausulasNegadas(String(m.content ?? '')), created_at: String(m.created_at ?? '') })), getTodayInChile())
+        return !f.fechasAmbiguas && f.checkIn && f.checkOut && f.checkOut > f.checkIn && f.fechasOrigen !== 'interpretado'
+            ? { checkIn: f.checkIn, checkOut: f.checkOut } : null
+    }
     const llegadaPendiente = (): LlegadaSinAcreditar | null => {
-        const p = llegadaSinAcreditar(sessionMessages)
-        if (!p) return null
-        // La aclaran fechas de entrada y salida escritas por el huésped (no «hoy» ni deducidas), en ese mensaje o después.
-        const desde = sessionMessages.slice(p.indice).filter(m => m.role === 'user')
-            .map(m => ({ role: 'user', content: sinClausulasNegadas(String(m.content ?? '')), created_at: String(m.created_at ?? '') }))
-        const f = extraerFicha(desde, getTodayInChile())
-        return !f.fechasAmbiguas && f.checkIn && f.checkOut && f.checkOut > f.checkIn && f.fechasOrigen !== 'interpretado' ? null : p
+        let yaAclarada = false
+        for (let p = llegadaSinAcreditar(sessionMessages); p; p = llegadaSinAcreditar(sessionMessages, p.indice + 1)) {
+            // La aclaran fechas de entrada y salida escritas por el huésped (no «hoy» ni deducidas), en ese mensaje o después.
+            if (fechasEscritas(sessionMessages.slice(p.indice))) { yaAclarada = true; continue }
+            const antes = fechasEscritas(sessionMessages.slice(0, p.indice))
+            const futura = antes && antes.checkIn > p.ventana.hoy ? antes : null
+            if (futura) {
+                previasTurno = { llegada: p, ...futura }
+                if (!p.fuerte) continue
+            } else if (yaAclarada) continue // ya aclaró la noche: avisar después que viene en camino no la reabre
+            return p
+        }
+        return null
     }
     // AB-COM-006: un mensaje sin señales de idioma («9th to 14th March?») conserva el idioma de la conversación en vez de asumir español.
     const idiomaHuesped = () => detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? 'es'
@@ -2319,9 +2333,11 @@ Deno.serve(async (req: Request) => {
             const ventana = ventanaNocheAnterior(new Date())
             // Una hora de madrugada dicha para una estadía futura no es una llegada de hoy.
             const entrada = fichaTurno?.checkIn
-            const noche = nocheDelTurno ?? (!pendienteTurno && ventana && mencionaMadrugada(textos) && (!entrada || entrada === ventana.hoy || entrada === ventana.ayer)
-                ? { checkIn: ventana.ayer, checkOut: fichaTurno?.checkOut && fichaTurno.checkOut > ventana.hoy ? fichaTurno.checkOut : ventana.hoy, llegada: ventana.hoy, verificacion: [] }
-                : null)
+            let noche = nocheDelTurno
+            if (!noche && !pendienteTurno && ventana && mencionaMadrugada(textos) && (!entrada || entrada === ventana.hoy || entrada === ventana.ayer)) {
+                const posible = { checkIn: ventana.ayer, checkOut: fichaTurno?.checkOut && fichaTurno.checkOut > ventana.hoy ? fichaTurno.checkOut : ventana.hoy, llegada: ventana.hoy }
+                noche = { ...posible, verificacion: [], salidaPendiente: !salidaAcreditada(posible) }
+            }
             const horas = horasDichas(textos)
             resumen = construirResumen({
                 ficha: fichaTurno ?? extraerFicha([], getTodayInChile()),
@@ -2977,23 +2993,30 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
     const nocheDe = (checkIn: unknown, checkOut: unknown): NocheEnCurso | null =>
         precisionTurno && typeof checkIn === 'string' && typeof checkOut === 'string' && !pedidaDespues(checkIn, checkOut) ? precisionTurno.noche : nocheEnCurso({ checkIn, checkOut, instante: new Date(), textos: textosDeSesion(), fichaCheckIn: fichaTurno?.fechasAmbiguas ? undefined : fichaTurno?.checkIn })
 
+    // B009-04: la salida sólo está acreditada si el huésped dijo el día; llegar de madrugada no la fija.
+    function salidaAcreditada(n: NocheEnCurso): boolean {
+        if (precisionTurno && n.checkOut === precisionTurno.noche.checkOut) return true
+        return fechasEscritas(sessionMessages)?.checkOut === n.checkOut || salidaDicha(textosDeSesion(), n.checkOut, n.llegada)
+    }
+
     async function atenderNocheEnCurso(noche: NocheEnCurso, data: { personas?: unknown; adultos?: unknown; ninos?: unknown }, idioma: Idioma): Promise<{ text: string; usedFallback: boolean }> {
         const textos = textosDeSesion()
         const guests = totalPersonas(conPersonasDeSesion(data)).total ?? (fichaTurno ? totalDeFicha(fichaTurno) : null)
-        const responder = (propia: SolicitudPropiaNoche) => textoNocheEnCurso(idioma, noche, horasDichas(textos), guests, camasPedidas(textos), propia)
+        const salidaPendiente = !salidaAcreditada(noche)
+        const responder = (propia: SolicitudPropiaNoche) => textoNocheEnCurso(idioma, noche, horasDichas(textos), guests, camasPedidas(textos), propia, salidaPendiente)
         if (derivacionTurnoHecha) return { text: responder('sin_hallazgo'), usedFallback: false }
 
         // B009-02 (AB-COM-006 A): solicitudes PENDIENTES de este mismo teléfono. Sólo lectura: no se crean, cambian ni cancelan.
         const leidas = await leerAcotada<LecturaPropias>('solicitud_propia', LECTURA_MIN_MS, (signal) => leerSolicitudesPropias(supabase, phone, signal), () => ({ error: true }))
         const propias = leidas.error ? [] : leidas.propias
-        const coincide = (s: SolicitudVigente) => s.check_in === noche.checkIn && s.check_out === noche.checkOut
+        const coincide = (s: SolicitudVigente) => s.check_in === noche.checkIn && (salidaPendiente || s.check_out === noche.checkOut)
         const propia: SolicitudPropiaNoche = leidas.error ? 'no_verificada' : propias.length === 0 ? 'sin_hallazgo' : propias.every(coincide) ? 'pendiente' : 'incompatible'
         const text = responder(propia)
         const detallePropias = leidas.error ? 'No se pudo comprobar si el huésped tiene una solicitud pendiente'
             : propias.map(s => `Solicitud PENDIENTE del huésped${coincide(s) ? '' : ' (INCOMPATIBLE con las fechas que indica: se conserva sin cambios)'}: ${activeUnits.find(u => u.id === s.unit_id)?.name ?? 'unidad'}, ${s.check_in} a ${s.check_out}, pago ${(s.payment_status ?? 'none') === 'none' ? 'sin registrar' : 'registrado o en curso'}${s.ocupacion_ajena ? ', con posible solapamiento' : ''}`).join(' / ')
 
         // Lectura informativa para Karina (nunca se ofrece al huésped): una lectura fallida no se interpreta como «libre».
-        const rango = `${noche.checkIn} → ${noche.checkOut}`
+        const rango = salidaPendiente ? `noche posible del ${noche.checkIn}, sin acreditar` : `${noche.checkIn} → ${noche.checkOut}`
         const verificacion: string[] = []
         const ocupadas = await leerOcupadas(noche.checkIn, noche.checkOut)
         if (ocupadas.error) verificacion.push(`Disponibilidad ${rango}: NO se pudo verificar (error de lectura)`)
@@ -3006,9 +3029,9 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
 
         if ((await marcarConversacionHumana()) === 'obsoleto') return { text, usedFallback: false }
         derivacionTurnoHecha = true
-        nocheDelTurno = { ...noche, verificacion }
+        nocheDelTurno = { ...noche, verificacion, salidaPendiente }
         reservaPagoTurno = propias.length ? 'solicitud_vigente_verificada' : 'sin_reserva_en_este_turno'
-        await notificarKarina(`URGENTE, llegada de madrugada (noche ${rango}). Último mensaje del huésped: "${body}"`, true, { tipo: 'llegada_madrugada', detalle: detallePropias || undefined })
+        await notificarKarina(`URGENTE, llegada de madrugada (${salidaPendiente ? rango : `noche ${rango}`}). Último mensaje del huésped: "${body}"`, true, { tipo: 'llegada_madrugada', detalle: detallePropias || undefined })
         return { text, usedFallback: false }
     }
 
@@ -3027,6 +3050,7 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         const detalle = [
             `Dicho por el huésped: «${p.dicho}»${hora ? ` (hora de llegada ${hora})` : ''}`,
             `Interpretación posible, NO acreditada: noche ${p.ventana.ayer} → ${p.ventana.hoy}, o desde ${p.ventana.hoy}`,
+            ...(previasTurno ? [`Fechas que escribió antes (contradicción por resolver): ${previasTurno.checkIn} a ${previasTurno.checkOut}`] : []),
             'Pendiente: qué noche necesita y día de salida',
             ...(leidas.error ? ['No se pudo comprobar si tiene una solicitud pendiente'] : propias.map(s => `Solicitud PENDIENTE del huésped (se conserva sin cambios): ${s.check_in} a ${s.check_out}`)),
         ].join(' / ')
@@ -3272,17 +3296,21 @@ ${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
     // ── B009-03: barrera previa a cualquier marcador ──
     // Se pregunta una sola vez; si sigue sin aclararse, se deriva con la duda a la vista. Los marcadores de fechas ya pasadas y los de la
     // noche en curso con llegada de madrugada sin más, siguen su camino de siempre (ninguno cotiza ni crea nada).
-    if (pendienteTurno) {
-        const { ayer, hoy } = pendienteTurno.ventana
+    // Con fechas futuras escritas y sólo un «pronto», la barrera actúa únicamente si el modelo mueve la entrada a ayer u hoy.
+    const enDuda = pendienteTurno ?? previasTurno?.llegada
+    if (enDuda) {
+        const { ayer, hoy } = enDuda.ventana
         const marcador = /##(?:COTIZAR|LISTAR_PRECIOS|VERIFICAR_DISPONIBILIDAD|RESERVA_LISTA)##\s*(\{[^}]*\})?/.exec(assistantText)
         const entrada = /"check_in"\s*:\s*"([^"]*)"/.exec(marcador?.[1] ?? '')?.[1]
         const salida = /"check_out"\s*:\s*"([^"]*)"/.exec(marcador?.[1] ?? '')?.[1]
         const enCurso = entrada === ayer || (entrada === hoy && salida === hoy)
-        const preguntado = yaSePidioAclarar(sessionMessages.slice(pendienteTurno.indice + 1).filter(m => m.role === 'assistant').map(m => String(m.content ?? '')))
-        if (preguntado ? marcador !== null || !assistantText.includes('##DERIVAR##') : enCurso && pendienteTurno.incierta) {
-            assistantText = await derivarSinAcreditar(pendienteTurno, idiomaTurno(undefined))
+        const preguntado = yaSePidioAclarar(sessionMessages.slice(enDuda.indice + 1).filter(m => m.role === 'assistant').map(m => String(m.content ?? '')))
+        const inmediata = entrada !== undefined && entrada >= ayer && entrada <= hoy
+        if (!pendienteTurno && !inmediata) { /* fechas futuras ya escritas: flujo normal */ }
+        else if (preguntado ? marcador !== null || !assistantText.includes('##DERIVAR##') : enCurso && enDuda.incierta) {
+            assistantText = await derivarSinAcreditar(enDuda, idiomaTurno(undefined))
         } else if (marcador && !enCurso && !(entrada !== undefined && entrada < ayer)) {
-            assistantText = textoAclararNoche(idiomaTurno(undefined), pendienteTurno.ventana)
+            assistantText = textoAclararNoche(idiomaTurno(undefined), enDuda.ventana, previasTurno ?? undefined)
         }
     }
 
