@@ -158,6 +158,35 @@ export function salidaDicha(textos: string[], checkOut: string, hoy: string): bo
         && (fechasMencionadas(c).has(checkOut.slice(5)) || (checkOut === hoy && PALABRAS_HOY.test(c) && !OTRO_DIA.test(c)))))
 }
 
+// ── Salida nueva que contradice las fechas ya escritas (B009-06) ──
+
+const DIA_SIGUIENTE = /(?<!(?:de la|esta|por la|en la|da|de) )\bmanana\b|\b(?:tomorrow|amanha)\b|(?<!heute )\bmorgen\b/
+const ESTA_NOCHE = /\b(?:esta noche|tonight|heute nacht|esta noite)\b/
+// «salimos hoy de Santiago / hacia Natales» habla del viaje, no de dejar el alojamiento
+const SALIDA_DE_VIAJE = /\b(?:sal\w+|leav\w+|depart\w*|saimos|saio)\b(?:\s+(?:hoy|today|hoje|manana|tomorrow))?\s+(?:de|desde|from|hacia|para|rumbo|to|for)\b(?!\s+(?:la (?:cabana|habitacion)|ahi|alla|there|the (?:cabin|room)))/
+
+export const hablaDeSalida = (texto: string) => afirmadas(texto).some(c => c.match(VERBO_SALIDA) !== null || SALIDA_PARTIDA.test(c))
+
+/** ¿El mensaje fija un día de salida distinto del que el huésped había escrito? Preguntas, negaciones y salidas de viaje no cuentan. */
+export function salidaIncompatible(texto: string, checkOut: string, hoy: string): boolean {
+    const maniana = new Date(Date.parse(`${hoy}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
+    return afirmadas(texto).some(c => {
+        if ((c.match(VERBO_SALIDA) === null && !SALIDA_PARTIDA.test(c)) || SALIDA_DE_VIAJE.test(c)) return false
+        const fechas = fechasMencionadas(c)
+        if (fechas.size > 0) return !fechas.has(checkOut.slice(5))
+        if (DIA_SIGUIENTE.test(c)) return checkOut !== maniana
+        return (PALABRAS_HOY.test(c) || ESTA_NOCHE.test(c)) && checkOut !== hoy
+    })
+}
+
+/** Día y ventana de un mensaje, también fuera del horario de la noche en curso. */
+export function momentoDeMensaje(instante: Date | string): Ventana | null {
+    const d = new Date(instante)
+    if (isNaN(d.getTime())) return null
+    const p = partesChile(d)
+    return { hoy: p.fecha, ayer: diaAnterior(p.fecha), reloj: p.reloj }
+}
+
 // ── Llegada inminente sin noche acreditada (B009-03) ──
 
 const INMINENTE = /\b(?:al tiro|por llegar|ahora|en un rato|en un momento|en (?:unos )?(?:\d+ )?minutos|en una hora|enseguida|en seguida|pronto|recien|acabamos de|acabo de|vamos llegando|estamos llegando|estoy llegando|now|soon|shortly|in a (?:bit|while)|just arrived|arriving|gleich|jetzt|bald|soeben|agora|daqui a pouco|em breve|acabamos de)\b/
@@ -223,7 +252,18 @@ const INICIO_ACLARAR: Record<Idioma, string> = {
 }
 
 /** Pregunta única. No propone nada: un «sí» a este mensaje no autoriza ninguna reserva. */
-export function textoAclararNoche(i: Idioma, v: Ventana, previas?: { checkIn: string; checkOut: string }): string {
+export function textoAclararNoche(i: Idioma, v: Ventana, previas?: { checkIn: string; checkOut: string }, incompatible?: string): string {
+    // Contradicción: se citan las dos cosas y no se elige ninguna.
+    if (previas && incompatible !== undefined) {
+        const antes = rangoLoc(previas.checkIn, previas.checkOut, i)
+        const nuevo = incompatible.replace(/[\s#<>«»]+/g, ' ').trim()
+        return {
+            es: `${INICIO_ACLARAR.es}: antes me indicaron una estadía ${antes}, pero ahora me dicen «${nuevo}» y no coincide. No he cambiado ni confirmado nada. Escríbanme de nuevo la fecha de entrada y la de salida.`,
+            en: `${INICIO_ACLARAR.en}: earlier you gave me a stay ${antes}, but now you say «${nuevo}», which does not match. I have not changed or confirmed anything. Please write the arrival and departure dates again.`,
+            de: `${INICIO_ACLARAR.de}: Zuvor haben Sie einen Aufenthalt ${antes} genannt, jetzt schreiben Sie «${nuevo}», das passt nicht zusammen. Ich habe nichts geändert oder bestätigt. Schreiben Sie mir bitte An- und Abreisedatum erneut.`,
+            pt: `${INICIO_ACLARAR.pt}: antes vocês indicaram uma estadia ${antes}, mas agora dizem «${nuevo}», e não coincide. Não alterei nem confirmei nada. Escrevam de novo a data de entrada e a de saída.`,
+        }[i]
+    }
     const [a, h] = [nombreDia(v.ayer, i), nombreDia(v.hoy, i)]
     const r = previas ? rangoLoc(previas.checkIn, previas.checkOut, i) : ''
     const antes = !previas ? '' : { es: ` Antes me indicaron una estadía ${r}; si se mantiene, escríbanme esas fechas.`, en: ` Earlier you gave me a stay ${r}; if it still applies, please write those dates.`, de: ` Zuvor haben Sie einen Aufenthalt ${r} genannt; falls er gilt, schreiben Sie mir bitte diese Daten.`, pt: ` Antes vocês indicaram uma estadia ${r}; se continua valendo, escrevam essas datas.` }[i]

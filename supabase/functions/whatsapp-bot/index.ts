@@ -23,7 +23,7 @@ import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
-import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, precisionFisica, sinClausulasNegadas, llegadaSinAcreditar, salidaDicha, textoAclararNoche, textoSinAcreditar, yaSePidioAclarar, type LlegadaSinAcreditar, type NocheEnCurso, type PrecisionFisica, type SolicitudPropiaNoche } from './noche-en-curso.ts'
+import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, precisionFisica, sinClausulasNegadas, llegadaSinAcreditar, salidaDicha, salidaIncompatible, hablaDeSalida, momentoDeMensaje, textoAclararNoche, textoSinAcreditar, yaSePidioAclarar, type LlegadaSinAcreditar, type NocheEnCurso, type PrecisionFisica, type SolicitudPropiaNoche } from './noche-en-curso.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { intencionDeReserva, datosDePropuesta, plazasDeFicha, type DatosMarcador } from './intencion-reserva.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
@@ -2294,11 +2294,15 @@ Deno.serve(async (req: Request) => {
     let pendienteTurno: LlegadaSinAcreditar | null = null
     // C009-01: fechas futuras que el huésped escribió (nunca las del modelo). «Pronto» no las borra; una señal inmediata pide resolverlas.
     let previasTurno = null as { llegada: LlegadaSinAcreditar; checkIn: string; checkOut: string } | null // se asigna dentro de llegadaPendiente()
+    // Vale el último momento en que quedaron escritas: un «hoy» o «mañana» posterior no borra lo que el huésped ya aclaró.
     const fechasEscritas = (ms: typeof sessionMessages) => {
-        const f = extraerFicha(ms.filter(m => m.role === 'user')
-            .map(m => ({ role: 'user', content: sinClausulasNegadas(String(m.content ?? '')), created_at: String(m.created_at ?? '') })), getTodayInChile())
-        return !f.fechasAmbiguas && f.checkIn && f.checkOut && f.checkOut > f.checkIn && f.fechasOrigen !== 'interpretado'
-            ? { checkIn: f.checkIn, checkOut: f.checkOut } : null
+        const dichos = ms.filter(m => m.role === 'user')
+            .map(m => ({ role: 'user', content: sinClausulasNegadas(String(m.content ?? '')), created_at: String(m.created_at ?? '') }))
+        for (let k = dichos.length; k > 0; k--) {
+            const f = extraerFicha(dichos.slice(0, k), getTodayInChile())
+            if (!f.fechasAmbiguas && f.checkIn && f.checkOut && f.checkOut > f.checkIn && f.fechasOrigen !== 'interpretado') return { checkIn: f.checkIn, checkOut: f.checkOut }
+        }
+        return null
     }
     const llegadaPendiente = (): LlegadaSinAcreditar | null => {
         let yaAclarada = false
@@ -2315,6 +2319,23 @@ Deno.serve(async (req: Request) => {
         }
         return null
     }
+    // B009-06: una salida nueva que no calza con las fechas escritas reabre la duda, también después de una aclaración y aunque la estadía
+    // empiece hoy. La resuelve escribir otra vez entrada y salida; un «sí» no. Se evalúa en la noche en curso o tras una duda anterior.
+    const contradiccionDeSalida = (): { llegada: LlegadaSinAcreditar; checkIn: string; checkOut: string } | null => {
+        const primeraDuda = llegadaSinAcreditar(sessionMessages)?.indice
+        for (let i = 0; i < sessionMessages.length; i++) {
+            const m = sessionMessages[i]
+            const enVentana = ventanaNocheAnterior(String(m.created_at ?? ''))
+            if (m.role !== 'user' || (!enVentana && !(primeraDuda !== undefined && primeraDuda < i))) continue
+            const v = enVentana ?? momentoDeMensaje(String(m.created_at ?? ''))
+            const texto = String(m.content ?? '')
+            const antes = v && hablaDeSalida(texto) && !fechasEscritas([m]) ? fechasEscritas(sessionMessages.slice(0, i)) : null
+            if (!v || !antes || !salidaIncompatible(texto, antes.checkOut, v.hoy) || fechasEscritas(sessionMessages.slice(i))) continue
+            return { llegada: { indice: i, dicho: texto.slice(0, 200), ventana: v, incierta: true, fuerte: true }, ...antes }
+        }
+        return null
+    }
+    let salidaContradicha = false
     // AB-COM-006: un mensaje sin señales de idioma («9th to 14th March?») conserva el idioma de la conversación en vez de asumir español.
     const idiomaHuesped = () => detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? 'es'
     let avisoKarinaEnviado = false
@@ -2469,7 +2490,13 @@ Deno.serve(async (req: Request) => {
         if (precisionTurno && !pedidaDespues(fichaTurno.checkIn, fichaTurno.checkOut)) {
             fichaTurno = { ...fichaTurno, checkIn: precisionTurno.noche.checkIn, checkOut: precisionTurno.noche.checkOut, fechasOrigen: 'interpretado', fechasAmbiguas: false }
         }
-        pendienteTurno = precisionTurno ? null : llegadaPendiente()
+        const contra = contradiccionDeSalida()
+        // Si el mismo mensaje sostiene la precisión física (B009-01), manda la precisión: deriva la noche en curso sin vender.
+        if (contra && (!precisionTurno || contra.llegada.indice > precisionTurno.indice)) {
+            previasTurno = contra
+            pendienteTurno = contra.llegada
+            salidaContradicha = true
+        } else pendienteTurno = precisionTurno ? null : llegadaPendiente()
         if (pendienteTurno) fichaTurno = { ...fichaTurno, checkIn: undefined, checkOut: undefined, fechasOrigen: undefined }
         const bloqueCont = bloqueContinuidad(fichaTurno)
         if (bloqueCont) systemPrompt += `
@@ -3306,11 +3333,13 @@ ${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
         const enCurso = entrada === ayer || (entrada === hoy && salida === hoy)
         const preguntado = yaSePidioAclarar(sessionMessages.slice(enDuda.indice + 1).filter(m => m.role === 'assistant').map(m => String(m.content ?? '')))
         const inmediata = entrada !== undefined && entrada >= ayer && entrada <= hoy
+        // La contradicción recién dicha se pregunta aunque el modelo responda sin marcador.
+        const recienContradicha = salidaContradicha && !sessionMessages.slice(enDuda.indice + 1).some(m => m.role === 'user') && !assistantText.includes('##DERIVAR##')
         if (!pendienteTurno && !inmediata) { /* fechas futuras ya escritas: flujo normal */ }
         else if (preguntado ? marcador !== null || !assistantText.includes('##DERIVAR##') : enCurso && enDuda.incierta) {
             assistantText = await derivarSinAcreditar(enDuda, idiomaTurno(undefined))
-        } else if (marcador && !enCurso && !(entrada !== undefined && entrada < ayer)) {
-            assistantText = textoAclararNoche(idiomaTurno(undefined), enDuda.ventana, previasTurno ?? undefined)
+        } else if (recienContradicha || (marcador && !enCurso && !(entrada !== undefined && entrada < ayer))) {
+            assistantText = textoAclararNoche(idiomaTurno(undefined), enDuda.ventana, previasTurno ?? undefined, salidaContradicha ? enDuda.dicho : undefined)
         }
     }
 
