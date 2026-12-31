@@ -165,18 +165,55 @@ const ESTA_NOCHE = /\b(?:esta noche|tonight|heute nacht|esta noite)\b/
 // «salimos hoy de Santiago / hacia Natales» habla del viaje, no de dejar el alojamiento
 const SALIDA_DE_VIAJE = /\b(?:sal\w+|leav\w+|depart\w*|saimos|saio)\b(?:\s+(?:hoy|today|hoje|manana|tomorrow))?\s+(?:de|desde|from|hacia|para|rumbo|to|for)\b(?!\s+(?:la (?:cabana|habitacion)|ahi|alla|there|the (?:cabin|room)))/
 
-export const hablaDeSalida = (texto: string) => afirmadas(texto).some(c => c.match(VERBO_SALIDA) !== null || SALIDA_PARTIDA.test(c))
+const hablaDeSalida = (texto: string) => afirmadas(texto).some(c => c.match(VERBO_SALIDA) !== null || SALIDA_PARTIDA.test(c))
+const VAN_A_QUEDARSE = /\b(?:nos vamos|me voy) a (?:quedar|alojar|hospedar)/
 
 /** ¿El mensaje fija un día de salida distinto del que el huésped había escrito? Preguntas, negaciones y salidas de viaje no cuentan. */
 export function salidaIncompatible(texto: string, checkOut: string, hoy: string): boolean {
     const maniana = new Date(Date.parse(`${hoy}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
     return afirmadas(texto).some(c => {
-        if ((c.match(VERBO_SALIDA) === null && !SALIDA_PARTIDA.test(c)) || SALIDA_DE_VIAJE.test(c)) return false
+        if ((c.match(VERBO_SALIDA) === null && !SALIDA_PARTIDA.test(c)) || SALIDA_DE_VIAJE.test(c) || VAN_A_QUEDARSE.test(c)) return false
         const fechas = fechasMencionadas(c)
         if (fechas.size > 0) return !fechas.has(checkOut.slice(5))
         if (DIA_SIGUIENTE.test(c)) return checkOut !== maniana
         return (PALABRAS_HOY.test(c) || ESTA_NOCHE.test(c)) && checkOut !== hoy
     })
+}
+
+// B009-08: cambios de alcance o duración que no usan un verbo de salida.
+const SOLO_HASTA = /\b(?:(?:solo|solamente|nomas|nada mas|quedamos|quedaremos|quedariamos|only|just|stay\w*|nur|bleiben|so|somente|apenas|ficamos|ficaremos)\s+(?:(?:sera|es)\s+)?(?:hasta|until|till|bis|ate)\s+(?:el\s+|o\s+dia\s+|the\s+)?([^.;!?\n]+)|(?:hasta|ate)\s+(hoy|hoje)\s+(?:no mas|nomas|solamente))/
+const UNAS = '(?:una?|uma?|one|a|eine?|dos|two|zwei|duas|tres|three|drei|\\d{1,2})'
+const NOCHES = '(?:noches?|nights?|nacht|nachte|noites?)'
+const MAS_O_MENOS_NOCHES = new RegExp(`\\b(?:${UNAS}\\s+)?${NOCHES}\\s+(?:a\\s+)?(?:menos|mas(?!\\s+o\\s+menos)|less|fewer|more|weniger|mehr|mais)\\b|\\b(?:menos|fewer|weniger)\\s+${NOCHES}\\b|\\bacortar\\b|\\bshorten\\b|\\bverkurzen\\b|\\bencurtar\\b`)
+const SOLO_N_NOCHES = new RegExp(`\\b(?:solo|solamente|mejor|only|just|nur|somente|apenas)\\s+(${UNAS})\\s+${NOCHES}\\b`)
+const NUMERO: Record<string, number> = { un: 1, una: 1, um: 1, uma: 1, one: 1, a: 1, ein: 1, eine: 1, dos: 2, two: 2, zwei: 2, duas: 2, tres: 3, three: 3, drei: 3 }
+const sinNegadas = (texto: string) => norm(sinClausulasNegadas(texto.replace(/\bno m[aá]s\b/gi, 'nomas'))) // «hasta hoy no más» no niega nada
+
+export const hablaDeCambio = (texto: string) => {
+    const t = sinNegadas(texto)
+    return hablaDeSalida(texto) || SOLO_HASTA.test(t) || MAS_O_MENOS_NOCHES.test(t) || SOLO_N_NOCHES.test(t)
+}
+
+/**
+ * ¿El mensaje restringe o cambia la estadía escrita sin decir cuál es la nueva? No calcula fechas: sólo marca que hay que aclarar.
+ * `fechasNuevas`: el mismo mensaje trae un rango distinto del anterior, que explica el cambio de noches.
+ */
+export function cambioIncompatible(texto: string, estadia: { checkIn: string; checkOut: string }, hoy: string, fechasNuevas: boolean): boolean {
+    if (salidaIncompatible(texto, estadia.checkOut, hoy)) return true
+    const t = sinNegadas(texto)
+    const hasta = SOLO_HASTA.exec(t)
+    if (hasta) {
+        const dia = hasta[1] ?? hasta[2]
+        const maniana = new Date(Date.parse(`${hoy}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
+        const fechas = fechasMencionadas(dia)
+        if (fechas.size > 0 ? !fechas.has(estadia.checkOut.slice(5))
+            : DIA_SIGUIENTE.test(dia) ? estadia.checkOut !== maniana
+                : (PALABRAS_HOY.test(dia) || ESTA_NOCHE.test(dia)) && estadia.checkOut !== hoy) return true
+    }
+    if (fechasNuevas) return false
+    if (MAS_O_MENOS_NOCHES.test(t)) return true
+    const n = SOLO_N_NOCHES.exec(t)?.[1]
+    return n !== undefined && (NUMERO[n] ?? Number(n)) !== (Date.parse(estadia.checkOut) - Date.parse(estadia.checkIn)) / 86400000
 }
 
 /** Día y ventana de un mensaje, también fuera del horario de la noche en curso. */
@@ -200,11 +237,15 @@ const PASAR_LA_NOCHE = /\b(?:dormir|sleep|schlafen|pasar la noche|pernoitar)\b/
 const OTRO_PLAZO = /\b(?:semana|finde|mes|week\w*|month|woche\w*|monat|enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre|january|february|march|april|june|july|august|september|october|november|december|januar|februar|marz|mai|juni|juli|oktober|dezember|janeiro|fevereiro|marco|maio|junho|julho|setembro|outubro|novembro|dezembro)\b/
 const PLAZO_DEBIL = /\b(?:pronto|soon|shortly|bald|em breve)\b/g
 
+// «reserva la cabaña ahora», «book it now»: ahí «ahora» es cuándo reservar o pagar, no cuándo alojarse.
+const ORDEN_DE_COMPRA = /\b(?:book|reserv\w+|buch\w+|pay|pag(?:o|ar|amos)|confirm\w*|bezahl\w*)\b/
+const AHORA_ES_LA_ESTADIA = /\b(?:para (?:ahora|ya|agora)|for (?:right )?now|fur jetzt|dormir|sleep|schlafen|pernoitar)\b/
+
 function necesitaAlojarseYa(texto: string): boolean {
     const t = norm(texto)
     if (!NECESIDAD.test(t) || OTRO_PLAZO.test(t)) return false
     const clausulas = norm(sinClausulasNegadas(texto)).split(/[.;,!?¿¡\n]+/)
-    return clausulas.some(c => PARA_YA.test(c.replace(AHORA_DE_DISCURSO, ''))) || (YA_ESTAN.test(t) && PASAR_LA_NOCHE.test(t))
+    return clausulas.some(c => PARA_YA.test(c.replace(AHORA_DE_DISCURSO, '')) && (!ORDEN_DE_COMPRA.test(c) || AHORA_ES_LA_ESTADIA.test(c))) || (YA_ESTAN.test(t) && PASAR_LA_NOCHE.test(t))
 }
 
 export interface LlegadaSinAcreditar {

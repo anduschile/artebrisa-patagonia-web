@@ -23,7 +23,7 @@ import { crearPresupuestoTurno } from './turn-budget.ts'
 import { leerPaginasCompletas, conPlazo, esErrorTransitorio, ErrorLectura } from './lectura-completa.ts'
 import { codigoErrorTwilio, tipoErrorClaude, resumenBloquesClaude, errorSeguro, motivoSeguro, unidadSegura, unidadesSeguras, fechaSegura, marcadorSeguro } from './log-seguro.ts'
 import { T, promedioNoche, validarEstadia, totalPersonas, precioValido, auditarTextoComercial, NOTA_VERIFICACION_OBLIGATORIA, type ConsultaVerificada, type ErrorEstadia } from './verificacion-comercial.ts'
-import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, precisionFisica, sinClausulasNegadas, llegadaSinAcreditar, salidaDicha, salidaIncompatible, hablaDeSalida, momentoDeMensaje, textoAclararNoche, textoSinAcreditar, yaSePidioAclarar, type LlegadaSinAcreditar, type NocheEnCurso, type PrecisionFisica, type SolicitudPropiaNoche } from './noche-en-curso.ts'
+import { ventanaNocheAnterior, nocheEnCurso, mencionaMadrugada, horasDichas, camasPedidas, textoNocheEnCurso, preguntaPorMotivo, yaSePregunto, notaNocheEnCurso, precisionFisica, sinClausulasNegadas, llegadaSinAcreditar, salidaDicha, cambioIncompatible, hablaDeCambio, momentoDeMensaje, textoAclararNoche, textoSinAcreditar, yaSePidioAclarar, type LlegadaSinAcreditar, type NocheEnCurso, type PrecisionFisica, type SolicitudPropiaNoche } from './noche-en-curso.ts'
 import { extraerFicha, bloqueContinuidad, preguntaEdadesFaltantes, totalDeFicha, type Ficha } from './continuidad.ts'
 import { intencionDeReserva, datosDePropuesta, plazasDeFicha, type DatosMarcador } from './intencion-reserva.ts'
 import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeSinReserva } from './cierre-conversacion.ts'
@@ -2319,7 +2319,7 @@ Deno.serve(async (req: Request) => {
         }
         return null
     }
-    // B009-06: una salida nueva que no calza con las fechas escritas reabre la duda, también después de una aclaración y aunque la estadía
+    // B009-06/07/08: una salida o duración nueva que no calza con las fechas escritas reabre la duda, también después de una aclaración y aunque la estadía
     // empiece hoy. La resuelve escribir otra vez entrada y salida; un «sí» no. Se evalúa en la noche en curso o tras una duda anterior.
     const contradiccionDeSalida = (): { llegada: LlegadaSinAcreditar; checkIn: string; checkOut: string } | null => {
         const primeraDuda = llegadaSinAcreditar(sessionMessages)?.indice
@@ -2329,8 +2329,13 @@ Deno.serve(async (req: Request) => {
             if (m.role !== 'user' || (!enVentana && !(primeraDuda !== undefined && primeraDuda < i))) continue
             const v = enVentana ?? momentoDeMensaje(String(m.created_at ?? ''))
             const texto = String(m.content ?? '')
-            const antes = v && hablaDeSalida(texto) && !fechasEscritas([m]) ? fechasEscritas(sessionMessages.slice(0, i)) : null
-            if (!v || !antes || !salidaIncompatible(texto, antes.checkOut, v.hoy) || fechasEscritas(sessionMessages.slice(i))) continue
+            if (!v || !hablaDeCambio(texto)) continue
+            // B009-07: un rango completo en el mismo mensaje no aclara nada si ese mensaje además lo contradice.
+            const propias = fechasEscritas([m]), previas = fechasEscritas(sessionMessages.slice(0, i))
+            const antes = propias ?? previas
+            const fechasNuevas = !!propias && !!previas && (propias.checkIn !== previas.checkIn || propias.checkOut !== previas.checkOut)
+            // Sólo la aclara lo que se escriba DESPUÉS.
+            if (!antes || !cambioIncompatible(texto, antes, v.hoy, fechasNuevas) || fechasEscritas(sessionMessages.slice(i + 1))) continue
             return { llegada: { indice: i, dicho: texto.slice(0, 200), ventana: v, incierta: true, fuerte: true }, ...antes }
         }
         return null
