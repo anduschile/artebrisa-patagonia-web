@@ -51,7 +51,11 @@ export interface EntradaResumen {
     llegada?: { checkIn: string; checkOut: string; llegada: string; horaLlegada?: string; horaSalida?: string; verificacion?: string[]; salidaPendiente?: boolean }
     /** mensajes del huésped tal como los escribió (correo y panel), para no perder datos que la ficha no interpreta */
     mensajes?: string[]
+    /** AB-COM-009 R7: llegada inmediata sin noche acreditada. Lo dicho y lo interpretado van por separado; no se completa ninguna fecha */
+    llegadaEnDuda?: LlegadaEnDuda
 }
+
+export interface LlegadaEnDuda { dicho: string; horaLlegada?: string; personas: number | null; camas: number | null; ayer: string; hoy: string }
 
 export interface ResumenDerivacion {
     /** completo, multilínea: correo y panel */
@@ -60,6 +64,8 @@ export interface ResumenDerivacion {
     corto: string
     /** HTML escapado del texto completo */
     html: string
+    /** asunto del correo, sólo cuando no es el de siempre */
+    asunto?: string
 }
 
 const IDIOMA: Record<string, string> = { es: 'español', en: 'inglés', de: 'alemán', pt: 'portugués' }
@@ -106,12 +112,18 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     const total = totalDeFicha(f)
     const pend = pendientesDeFicha(f)
     const ll = e.llegada
+    const duda = e.llegadaEnDuda
     const ver = [...verificado(e.busquedas), ...(ll?.verificacion ?? [])]
 
     // ── Proporcionado / interpretado ──
     const dado: string[] = []
     const interpretado: string[] = []
     if (f.nombre) dado.push(`Nombre: ${f.nombre}`)
+    if (duda) {
+        dado.push(`Llegada expresada (textual): «${limpiar(duda.dicho, 200)}»`)
+        if (duda.horaLlegada) dado.push(`Hora de llegada: ${duda.horaLlegada}`)
+        interpretado.push(`Llegada inmediata; noche NO acreditada: podría ser la que empezó el ${fecha(duda.ayer)} o desde el ${fecha(duda.hoy)}`)
+    }
     if (ll) {
         dado.push(`Llegada física: ${fecha(ll.llegada)}${ll.horaLlegada ? ` a las ${ll.horaLlegada}` : ' (hora no informada)'}`)
         if (ll.horaSalida) dado.push(ll.salidaPendiente ? `Hora de salida: ${ll.horaSalida} (día no informado)` : `Salida: ${fecha(ll.checkOut)} a las ${ll.horaSalida}`)
@@ -126,6 +138,8 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
         if (f.ninos !== undefined) dado.push(`Niños: ${f.ninos}${(f.ninos ?? 0) > 0 && !f.edadesNinos ? ' (edades no informadas)' : f.edades ? ` (edades: ${f.edades.join(', ')})` : ''}`)
         if (total !== null) dado.push(`Total de huéspedes: ${total}`)
     }
+    if (duda && (total === null || f.personasAmbiguas) && duda.personas !== null) dado.push(`Total de huéspedes: ${duda.personas}`)
+    if (duda && duda.camas !== null && !f.preferencias.some(p => / camas? \(/.test(` ${p}`))) dado.push(`Camas solicitadas: ${duda.camas} (sin comprobar)`)
     if (f.unidad) dado.push(`Unidad de interés: ${f.unidad.name} (mencionada por el cliente)`)
     if (f.preferencias.length) dado.push(`Preferencias: ${f.preferencias.join(', ')}`)
 
@@ -152,6 +166,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     // con la llegada de madrugada resuelta, las fechas no están pendientes
     const pendientes = ll ? pend.filter(p => !p.startsWith('fecha')) : [...pend]
     if (ll?.salidaPendiente) pendientes.unshift('día de salida', 'confirmar qué noche necesita')
+    if (duda) pendientes.splice(0, pendientes.length, 'noche que necesita', 'día de salida', ...pendientes.filter(p => !p.startsWith('fecha')))
     if (!f.nombre) pendientes.push('nombre del cliente (sólo necesario para reservar)')
     if (ver.length === 0 || ver.some(l => /NO se pudo verificar/.test(l))) pendientes.push('verificar disponibilidad y tarifas actuales en el sistema')
     const cambio = f.cambios.fechas || f.cambios.personas || f.cambios.unidad
@@ -170,6 +185,7 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
     else accion = 'Responder al cliente y, si desea reservar, confirmar sus datos y gestionar la reserva (todavía no hay reserva ni pago confirmados)'
 
     const lineas: string[] = [
+        ...(duda ? ['URGENTE: LLEGADA INMEDIATA'] : []),
         'RESUMEN PARA ATENCIÓN HUMANA',
         `Cliente: ${f.nombre ?? 'nombre no informado'}${e.perfil ? ` · perfil de WhatsApp: ${limpiar(e.perfil, 60)}` : ''}${e.telefono ? ` · ${e.telefono}` : ''}`,
         `Idioma: ${IDIOMA[f.idioma] ?? 'español'}`,
@@ -207,9 +223,23 @@ export function construirResumen(e: EntradaResumen): ResumenDerivacion {
         pendientes.length ? `Falta: ${limpiar(pendientes.slice(0, 3).join('; '), 140)}` : null,
         `Acción: ${limpiar(accion, 110)}`,
     ].filter(Boolean) as string[]
-    const corto = limpiar(partes.join(' | '), 700)
+    // R7: la plantilla corta empieza por la urgencia y los datos dichos, para que el recorte a 700 caracteres no los pierda.
+    const personas = duda?.personas ?? total
+    const corto = limpiar((duda ? [
+        'URGENTE: llegada inmediata',
+        `Dijo: «${limpiar(duda.dicho, 160)}»`,
+        duda.horaLlegada ? `Hora de llegada: ${duda.horaLlegada}` : null,
+        personas !== null ? `${personas} pers.` : 'personas pendientes',
+        duda.camas !== null ? `pide ${duda.camas} cama${duda.camas > 1 ? 's' : ''} (sin comprobar)` : null,
+        'Noche y día de salida: PENDIENTES',
+        `Cliente: ${f.nombre ?? 'sin nombre'}`,
+        IDIOMA[f.idioma] ?? 'español',
+        `Reserva/pago: ${e.reservaPago === 'solicitud_vigente_verificada' ? 'solicitud vigente' : 'sin reserva'}`,
+        detalle ? limpiar(detalle, 160) : null,
+        'Acción: contactar al cliente y aclarar noche y salida',
+    ].filter(Boolean) as string[] : partes).join(' | '), 700)
 
     const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
     const html = `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5">${esc(texto).split('\n').map(l => l === '' ? '<br>' : /^[A-ZÁÉÍÓÚ ]{6,}(:.*)?$/.test(l) && !l.startsWith('-') ? `<strong>${l}</strong>` : l).join('<br>')}</div>`
-    return { texto, corto, html }
+    return { texto, corto, html, ...(duda ? { asunto: 'URGENTE: llegada inmediata. Chat requiere atención humana' } : {}) }
 }

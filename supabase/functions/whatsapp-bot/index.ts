@@ -30,7 +30,7 @@ import { detectarCierre, mensajeCierre, pideNoReservar, preguntaPrecio, mensajeS
 import { emitirPropuesta, leerPropuesta, esAfirmacion, nombreSeguro, idDeSolicitud, type Operacion, type Propuesta } from './autorizacion-reserva.ts'
 import { decidirSolicitudPropia, mismoTelefono, textoPedirDatos, textoInformar, textoRevisar, detalleParaKarina, type Decision, type SolicitudVigente } from './solicitud-propia.ts'
 import { numeroContactoPasajeros, enlaceWhatsapp, bloqueContacto, AVISO_FALLA_TECNICA, LIMITE_WHATSAPP, esPortuguesInequivoco } from './contacto-karina.ts'
-import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo } from './resumen-derivacion.ts'
+import { construirResumen, esTipoMotivo, type MotivoDerivacion, type TipoMotivo, type LlegadaEnDuda } from './resumen-derivacion.ts'
 import { busquedaBotHabilitada, claveBusqueda, registrarBusquedasBot, type BusquedaBot } from './search-log.ts'
 
 // ── Constants ──────────────────────────────────────────────────────────────
@@ -1887,7 +1887,7 @@ async function notificarDerivacionAKarina(
     notificationText: string,
     sendEmail = true,
     // Lote 6.6: cuerpo del correo con el resumen estructurado (texto + HTML ya escapado). Sin él, el correo histórico de siempre.
-    resumenCorreo?: { texto: string; html: string }
+    resumenCorreo?: { texto: string; html: string; asunto?: string }
 ): Promise<void> {
     if (sendEmail) {
         try {
@@ -1902,7 +1902,7 @@ async function notificarDerivacionAKarina(
                     body: JSON.stringify({
                         from: SENDER_EMAIL,
                         to: [RECIPIENT_EMAIL],
-                        subject: 'Chat requiere atención humana',
+                        subject: resumenCorreo?.asunto ?? 'Chat requiere atención humana',
                         text: resumenCorreo ? `El chat con ${displayName} (${phone}) requiere atención humana.\n\n${resumenCorreo.texto}` : `El chat con ${displayName} (${phone}) requiere atención humana.\n\nÚltimo mensaje: "${notificationText}"`,
                         html: resumenCorreo ? `<p>El chat con <strong>${escapeHtml(displayName)}</strong> (${escapeHtml(phone)}) requiere atención humana.</p>${resumenCorreo.html}` : `<p>El chat con <strong>${displayName}</strong> (${phone}) requiere atención humana.</p><p>Último mensaje: <em>${notificationText}</em></p>`,
                     }),
@@ -2345,7 +2345,7 @@ Deno.serve(async (req: Request) => {
     const idiomaHuesped = () => detectarIdiomaConSenal(body) ?? fichaTurno?.idioma ?? 'es'
     let avisoKarinaEnviado = false
     let reservaPagoTurno: 'solicitud_creada_pago_pendiente' | 'solicitud_vigente_verificada' | 'sin_reserva_en_este_turno' | undefined
-    async function notificarKarina(texto: string, sendEmail = true, motivo: MotivoDerivacion = { tipo: 'otro' }): Promise<void> {
+    async function notificarKarina(texto: string, sendEmail = true, motivo: MotivoDerivacion = { tipo: 'otro' }, llegadaEnDuda?: LlegadaEnDuda): Promise<void> {
         derivacionNotificadaEnTurno = true
         if (avisoKarinaEnviado) {
             console.log(`[whatsapp-bot] aviso a Karina omitido: ya se avisó en este turno conversation_id=${conversation.id}`)
@@ -2374,6 +2374,7 @@ Deno.serve(async (req: Request) => {
                 telefono: phone,
                 reservaPago: reservaPagoTurno,
                 llegada: noche ? { ...noche, horaLlegada: horas.llegada, horaSalida: horas.salida } : undefined,
+                llegadaEnDuda,
                 mensajes: noche || motivo.tipo === 'fechas_sin_resolver' || motivo.tipo === 'noche_sin_acreditar' ? textos.slice(-8) : undefined,
             })
         } catch (e) {
@@ -2398,7 +2399,7 @@ Deno.serve(async (req: Request) => {
             console.warn(`[whatsapp-bot] turno obsoleto: aviso a Karina descartado conversation_id=${conversation.id}`)
             return
         }
-        await notificarDerivacionAKarina(profileName || phone, phone, conversation.id, resumen ? resumen.corto : texto, sendEmail, resumen ? { texto: resumen.texto, html: resumen.html } : undefined)
+        await notificarDerivacionAKarina(profileName || phone, phone, conversation.id, resumen ? resumen.corto : texto, sendEmail, resumen ? { texto: resumen.texto, html: resumen.html, asunto: resumen.asunto } : undefined)
     }
 
     const statusAfterLock = await leerEstadoConversacion()
@@ -3068,7 +3069,8 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
     }
 
     // B009-03: derivación cuando no se consiguió acreditar la noche. Lo dicho, lo posible y lo pendiente van por separado.
-    async function derivarSinAcreditar(p: LlegadaSinAcreditar, idioma: Idioma): Promise<string> {
+    // `directa` (R7): el modelo pidió derivar él mismo; el resumen lleva la llegada en duda aparte y nada de lo que el modelo escribió.
+    async function derivarSinAcreditar(p: LlegadaSinAcreditar, idioma: Idioma, directa = false): Promise<string> {
         const textos = textosDeSesion()
         const guests = fichaTurno ? totalDeFicha(fichaTurno) : null
         const leidas = await leerAcotada<LecturaPropias>('solicitud_propia', LECTURA_MIN_MS, (signal) => leerSolicitudesPropias(supabase, phone, signal), () => ({ error: true }))
@@ -3079,14 +3081,17 @@ ${NOTA_VERIFICACION_OBLIGATORIA}`,
         derivacionTurnoHecha = true
         reservaPagoTurno = propias.length ? 'solicitud_vigente_verificada' : 'sin_reserva_en_este_turno'
         const hora = horasDichas(textos).llegada
+        const enDudaResumen = directa ? { dicho: llegadaSinAcreditar(sessionMessages)?.dicho ?? p.dicho, horaLlegada: hora, personas: guests, camas: camasPedidas(textos), ayer: p.ventana.ayer, hoy: p.ventana.hoy } : undefined
         const detalle = [
-            `Dicho por el huésped: «${p.dicho}»${hora ? ` (hora de llegada ${hora})` : ''}`,
-            `Interpretación posible, NO acreditada: noche ${p.ventana.ayer} → ${p.ventana.hoy}, o desde ${p.ventana.hoy}`,
+            ...(directa ? [] : [
+                `Dicho por el huésped: «${p.dicho}»${hora ? ` (hora de llegada ${hora})` : ''}`,
+                `Interpretación posible, NO acreditada: noche ${p.ventana.ayer} → ${p.ventana.hoy}, o desde ${p.ventana.hoy}`,
+            ]),
             ...(previasTurno ? [`Fechas que escribió antes (contradicción por resolver): ${previasTurno.checkIn} a ${previasTurno.checkOut}`] : []),
-            'Pendiente: qué noche necesita y día de salida',
+            ...(directa ? [] : ['Pendiente: qué noche necesita y día de salida']),
             ...(leidas.error ? ['No se pudo comprobar si tiene una solicitud pendiente'] : propias.map(s => `Solicitud PENDIENTE del huésped (se conserva sin cambios): ${s.check_in} a ${s.check_out}`)),
         ].join(' / ')
-        await notificarKarina(`URGENTE, llegada sin noche acreditada. Último mensaje del huésped: "${body}"`, true, { tipo: 'noche_sin_acreditar', detalle })
+        await notificarKarina(`URGENTE, llegada sin noche acreditada. Último mensaje del huésped: "${body}"`, true, { tipo: 'noche_sin_acreditar', detalle }, enDudaResumen)
         return text
     }
 
@@ -3330,7 +3335,13 @@ ${preguntaPersonas(idioma)}` : baseCot, usedFallback: false }
     // noche en curso con llegada de madrugada sin más, siguen su camino de siempre (ninguno cotiza ni crea nada).
     // Con fechas futuras escritas y sólo un «pronto», la barrera actúa únicamente si el modelo mueve la entrada a ayer u hoy.
     const enDuda = pendienteTurno ?? previasTurno?.llegada
-    if (enDuda) {
+    // R7: con una llegada inmediata en duda, una derivación pedida por el modelo se cumple, pero con el texto y el aviso del servidor:
+    // el modelo puede afirmar fechas que nadie acreditó y su derivación no marca urgencia. Un cambio sobre una estadía futura no es una llegada.
+    const derivaConLlegadaEnDuda = !!pendienteTurno && assistantText.includes('##DERIVAR##') && llegadaSinAcreditar(sessionMessages) !== null
+        && (!salidaContradicha || previasTurno!.checkIn <= pendienteTurno.ventana.hoy || llegadaSinAcreditar([sessionMessages[pendienteTurno.indice]]) !== null)
+    if (derivaConLlegadaEnDuda) {
+        assistantText = await derivarSinAcreditar(pendienteTurno!, idiomaTurno(undefined), true)
+    } else if (enDuda) {
         const { ayer, hoy } = enDuda.ventana
         const marcador = /##(?:COTIZAR|LISTAR_PRECIOS|VERIFICAR_DISPONIBILIDAD|RESERVA_LISTA)##\s*(\{[^}]*\})?/.exec(assistantText)
         const entrada = /"check_in"\s*:\s*"([^"]*)"/.exec(marcador?.[1] ?? '')?.[1]
