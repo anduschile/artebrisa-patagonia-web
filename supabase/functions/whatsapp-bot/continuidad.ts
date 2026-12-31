@@ -12,6 +12,7 @@
 import type { Idioma } from './alternativas.ts'
 import { detectarIdiomaConSenal } from './response-validator.ts'
 import { unidadesMencionadas, esFechaReal, type UnidadCatalogo } from './verificacion-comercial.ts'
+import { ventanaNocheAnterior, camasPedidas } from './noche-en-curso.ts'
 
 export type Origen = 'explicito' | 'interpretado'
 
@@ -133,15 +134,18 @@ function normalizarFechasIngles(t0: string, hoy: string): { t: string; anioIncoh
 }
 
 /** Fechas que un único mensaje del huésped expresa. `ambiguas`: más de un rango distinto (no se elige ninguno). */
-export function fechasDelMensaje(texto: string, hoy: string): FechasMensaje {
-    const { t, anioIncoherente } = normalizarFechasIngles(norm(texto), hoy)
+export function fechasDelMensaje(texto: string, hoy: string, desde: string = hoy): FechasMensaje {
+    // AB-COM-009: `desde` es «ayer» mientras esa noche sigue en curso, para no llevar al año siguiente la fecha que el huésped escribió.
+    // Las expresiones relativas («hoy», «mañana») siguen contándose desde `hoy`.
+    const { t, anioIncoherente } = normalizarFechasIngles(norm(texto), desde)
     if (anioIncoherente) return { origen: 'explicito', ambiguas: true }
     const rangos = new Set<string>()
     let origen: Origen = 'explicito'
 
     const agregar = (d1: number, m1: number | null, d2: number, m2: number) => {
         const mi = m1 ?? m2
-        const inn = proximaFecha(d1, mi, hoy)
+        if (d1 === d2 && mi === m2) return // AB-COM-009: entrada y salida el mismo día no es una estadía de un año
+        const inn = proximaFecha(d1, mi, desde)
         if (!inn) return
         const out = proximaFecha(d2, m2, sumarDias(inn, 1))
         if (out) rangos.add(`${inn}|${out}`)
@@ -155,7 +159,7 @@ export function fechasDelMensaje(texto: string, hoy: string): FechasMensaje {
     for (const x of t.matchAll(r2)) agregar(Number(x[2]), MES[x[1]], Number(x[4]), x[3] ? MES[x[3]] : MES[x[1]])
     // ISO: dos fechas
     const iso = [...t.matchAll(/\b(\d{4})-(\d{2})-(\d{2})\b/g)].map(x => x[0]).filter(esFechaReal)
-    if (iso.length >= 2) { const [a, b] = iso.slice(0, 2); if (a < b && a >= hoy) rangos.add(`${a}|${b}`) }
+    if (iso.length >= 2) { const [a, b] = iso.slice(0, 2); if (a < b && a >= desde) rangos.add(`${a}|${b}`) }
     // d/m al d/m
     const dm = [...t.matchAll(/\b(\d{1,2})[\/\-.](\d{1,2})(?:[\/\-.](\d{2,4}))?\b/g)]
         .filter(x => !/^\d{4}-/.test(x[0]) && Number(x[2]) >= 1 && Number(x[2]) <= 12 && Number(x[1]) >= 1 && Number(x[1]) <= 31)
@@ -175,9 +179,9 @@ export function fechasDelMensaje(texto: string, hoy: string): FechasMensaje {
 
     // Fecha de entrada suelta («el 10 de enero», «January 10», «mañana»)
     const sueltas = new Set<string>()
-    for (const x of t.matchAll(new RegExp(`\\b(\\d{1,2})(?:\\.|st|nd|rd|th|o|º)?\\s*${DE}(${MES_RE})\\b`, 'g'))) { const f = proximaFecha(Number(x[1]), MES[x[2]], hoy); if (f) sueltas.add(f) }
-    for (const x of t.matchAll(new RegExp(`\\b(${MES_RE})\\.?\\s*(\\d{1,2})(?:st|nd|rd|th)?\\b`, 'g'))) { const f = proximaFecha(Number(x[2]), MES[x[1]], hoy); if (f) sueltas.add(f) }
-    for (const x of t.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)) if (esFechaReal(x[0]) && x[0] >= hoy) sueltas.add(x[0])
+    for (const x of t.matchAll(new RegExp(`\\b(\\d{1,2})(?:\\.|st|nd|rd|th|o|º)?\\s*${DE}(${MES_RE})\\b`, 'g'))) { const f = proximaFecha(Number(x[1]), MES[x[2]], desde); if (f) sueltas.add(f) }
+    for (const x of t.matchAll(new RegExp(`\\b(${MES_RE})\\.?\\s*(\\d{1,2})(?:st|nd|rd|th)?\\b`, 'g'))) { const f = proximaFecha(Number(x[2]), MES[x[1]], desde); if (f) sueltas.add(f) }
+    for (const x of t.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)) if (esFechaReal(x[0]) && x[0] >= desde) sueltas.add(x[0])
     if (sueltas.size === 0) {
         // Relativas (sólo si no hay fecha de calendario): pasado mañana antes que mañana.
         if (/\b(pasado manana|day after tomorrow|ubermorgen|uebermorgen|depois de amanha)\b/.test(t)) { sueltas.add(sumarDias(hoy, 2)); origen = 'interpretado' }
@@ -257,6 +261,8 @@ export function personasDelMensaje(texto: string): PersonasMensaje | null {
 
 const PREFIJO_NOMBRE = /(?:me llamo|mi nombre es|mi nombre completo es|mi nombre:|nombre completo:|nombre:|a nombre de|soy|my name is|my name's|name:|i am|i'm|ich heisse|ich heiße|ich bin|mein name ist|name ist|meu nome e|meu nome é|me chamo|eu sou|sou)\s+/giu
 const NO_NOMBRE = new Set(['hola', 'hello', 'hi', 'hallo', 'ola', 'olá', 'buenas', 'buenos', 'gracias', 'thanks', 'danke', 'obrigado', 'si', 'sí', 'no', 'ok', 'yes', 'ja', 'nein', 'sim', 'nao', 'não', 'un', 'una', 'the', 'here', 'from', 'de', 'el', 'la', 'looking', 'interested', 'travelling', 'traveling', 'chile', 'argentina', 'brasil', 'brazil', 'germany', 'alemania', 'alemanha', 'usa', 'espana', 'españa', 'por', 'para', 'turista', 'tourist', 'cliente', 'guest'])
+// AB-COM-009: un aviso de llegada («Llegamos pronto») contestado tras pedir el nombre no es un nombre.
+const AVISO_NO_NOMBRE = new Set(['llego', 'llegamos', 'llegando', 'estoy', 'estamos', 'salgo', 'salimos', 'necesito', 'necesitamos', 'quiero', 'queremos', 'vamos', 'desde', 'en', 'arriving', 'we', 'wir', 'chegamos', 'chego', 'precisamos'])
 const PALABRA_NOMBRE = /^\p{Lu}[\p{L}'’-]*$/u
 
 function limpiarNombre(s: string): string | null {
@@ -280,7 +286,7 @@ export function nombreDelMensaje(texto: string, asistantePreguntoNombre: boolean
         if (primero && !/\d/.test(primero) && !/[?!¿¡]/.test(primero)) {
             // acepta nombres en minúsculas sólo como respuesta directa de 1–4 palabras
             const palabras = primero.split(/\s+/)
-            if (palabras.length >= 1 && palabras.length <= 4 && palabras.every(p => /^[\p{L}'’.-]+$/u.test(p)) && !NO_NOMBRE.has(norm(palabras[0]))) {
+            if (palabras.length >= 1 && palabras.length <= 4 && palabras.every(p => /^[\p{L}'’.-]+$/u.test(p)) && !NO_NOMBRE.has(norm(palabras[0])) && !AVISO_NO_NOMBRE.has(norm(palabras[0]))) {
                 return palabras.map(p => p.charAt(0).toLocaleUpperCase() + p.slice(1)).join(' ')
             }
         }
@@ -512,7 +518,7 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
             // fechas
             // «mañana» se interpreta respecto del día comercial en que se ESCRIBIÓ el mensaje (created_at), no del turno actual
             const hoyMensaje = fechaComercialDe(m.created_at) ?? hoy
-            const f = fechasDelMensaje(texto, hoyMensaje)
+            const f = fechasDelMensaje(texto, hoyMensaje, (m.created_at && ventanaNocheAnterior(m.created_at)?.ayer) || hoyMensaje)
             if (f) {
                 if (f.ambiguas) {
                     ficha.fechasAmbiguas = true
@@ -597,6 +603,8 @@ export function extraerFicha(mensajes: MensajeHistorial[], hoy: string, unidades
         }
     } catch { /* la ficha es una ayuda: un error de extracción nunca interrumpe el turno */ }
 
+    const camas = camasPedidas(mensajes.filter(m => m.role === 'user').map(m => String(m.content ?? '')))
+    if (camas !== null) prefs.add(`${camas} cama${camas > 1 ? 's' : ''} (solicitado, sin comprobar)`)
     ficha.preferencias = [...prefs]
     const ultimosUsuario = mensajes.filter(m => m.role === 'user').slice(-3).map(m => m.content).join('\n')
     ficha.idioma = (detectarIdiomaConSenal(ultimosUsuario) ?? ultimoIdiomaConocido([...previos, ...mensajes])) as Idioma
